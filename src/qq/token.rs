@@ -11,12 +11,27 @@ use tracing::{error, info, warn};
 struct TokenResp {
     #[serde(default)]
     access_token: String,
-    #[serde(default)]
+    /// QQ 实测返回字符串形式（"expires_in":"6821"），兼容 string/number
+    #[serde(default, deserialize_with = "de_i64_flex")]
     expires_in: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_i64_flex")]
     code: i64,
     #[serde(default)]
     message: String,
+}
+
+/// QQ 官方接口会把数字字段返回成字符串（如 "expires_in":"6821"）——数字/字符串都收。
+/// pub 供 api.rs SendResp 等结构复用。
+pub fn de_i64_flex<'de, D>(d: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    match v {
+        serde_json::Value::Number(n) => Ok(n.as_i64().unwrap_or(0)),
+        serde_json::Value::String(s) => s.trim().parse::<i64>().map_err(serde::de::Error::custom),
+        _ => Ok(0),
+    }
 }
 
 const TOKEN_URL: &str = "https://api.bot.qq.com/app/getAppAccessToken";

@@ -53,7 +53,7 @@ pub struct SendResp {
     #[allow(dead_code)]
     #[serde(default)]
     timestamp: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::qq::token::de_i64_flex")]
     code: i64,
     #[serde(default)]
     message: String,
