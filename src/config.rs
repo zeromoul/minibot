@@ -125,6 +125,12 @@ pub struct AgentCfg {
     /// 最大并发子 Agent 数
     #[serde(default = "d_max_sub")]
     pub max_subagents: usize,
+    /// Planner 同层节点最大并发数（1 = 串行执行）
+    #[serde(default = "d_max_parallel")]
+    pub max_parallel_nodes: usize,
+    /// Read 类工具全局并发上限
+    #[serde(default = "d_max_read")]
+    pub max_read_concurrency: usize,
     /// 子 Agent 硬中断后残留清理宽限（秒）
     #[serde(default = "d_kill_grace")]
     pub kill_grace_secs: u64,
@@ -138,6 +144,8 @@ impl Default for AgentCfg {
             max_react_steps: d_max_steps(),
             tool_timeout_secs: d_tool_timeout(),
             max_subagents: d_max_sub(),
+            max_parallel_nodes: d_max_parallel(),
+            max_read_concurrency: d_max_read(),
             kill_grace_secs: d_kill_grace(),
             evolve_every_tasks: d_evolve_every(),
         }
@@ -223,6 +231,14 @@ fn d_tool_timeout() -> u64 {
     30
 }
 fn d_max_sub() -> usize {
+    4
+}
+
+fn d_max_parallel() -> usize {
+    4
+}
+
+fn d_max_read() -> usize {
     4
 }
 fn d_kill_grace() -> u64 {

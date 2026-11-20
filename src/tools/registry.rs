@@ -2,7 +2,8 @@
 //! - Tool trait + ToolRegistry：内置工具 + MCP 工具统一命名空间（mcp:<server>:<tool>）。
 //! - dispatch：参数校验 → guard 白名单/循环/熔断 → 并发闸门 → 超时 → 审计 → 规范化输出。
 //!
-//! 并发：write 类工具串行（Mutex 闸门），read 类并发上限 MAX_READ_CONCURRENCY。
+//! 并发：write 类工具串行（Mutex 闸门），read 类并发上限由 Registry::new 传入
+//! （config [agent] max_read_concurrency，默认 4）。
 use crate::config::{Config, GuardCfg};
 use crate::error::{AppError, AppResult};
 use crate::guard::{Guard, Verdict};
@@ -18,7 +19,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-pub const MAX_READ_CONCURRENCY: usize = 4;
 pub const WRITE_SERIAL_GATE: &str = "write";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,13 +69,13 @@ pub struct Registry {
 }
 
 impl Registry {
-    pub fn new(_guard_cfg: &GuardCfg) -> Self {
+    pub fn new(_guard_cfg: &GuardCfg, max_read_concurrency: usize) -> Self {
         Self {
             tools: HashMap::new(),
             defs: HashMap::new(),
             guard: Guard::new(),
             write_gate: tokio::sync::Mutex::new(()),
-            read_permits: Arc::new(tokio::sync::Semaphore::new(MAX_READ_CONCURRENCY)),
+            read_permits: Arc::new(tokio::sync::Semaphore::new(max_read_concurrency.max(1))),
             inflight: AtomicUsize::new(0),
         }
     }
@@ -227,7 +227,7 @@ impl Registry {
             }
         }
 
-        // 4. 并发闸门：Read 用 owned permit（≤MAX_READ_CONCURRENCY 并发）；
+        // 4. 并发闸门：Read 用 owned permit（≤配置的 max_read_concurrency 并发）；
         //    Write/Irreversible 先锁 write_gate 再取 1 个 permit（等效串行）。
         self.inflight.fetch_add(1, Ordering::Relaxed);
         let exec = async {

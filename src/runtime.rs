@@ -225,7 +225,7 @@ impl Runtime {
         let llm = Arc::new(LlmClient::new(&cfg.llm));
         let embedder = Arc::new(Embedder::from_cfg(&cfg.llm));
 
-        let mut reg = Registry::new(&cfg.guard);
+        let mut reg = Registry::new(&cfg.guard, cfg.agent.max_read_concurrency);
         // 内置工具 + MCP 接入集中在 tools::builtin（新增工具只改那里）
         tools::builtin::register_all(
             &mut reg,
@@ -592,6 +592,7 @@ impl Runtime {
             conversation_id: conv_id.to_string(),
         };
         let mut planner = Planner::new(exec, llm, ctx, experiences);
+        planner.set_max_parallel(self.cfg.agent.max_parallel_nodes);
         // 技能命中：把指令包注入目标（规划任务同样支持 skill）
         let goal_owned = match self.skills.match_skill(goal) {
             Some(s) => {

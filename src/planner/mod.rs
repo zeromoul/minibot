@@ -264,6 +264,8 @@ pub struct Planner<E: ToolExecutor, L: LlmBridge> {
     experiences: Vec<String>,
     /// 累计 token 预算计数（原子：同层节点并发执行时共享累加）。
     tokens_used: AtomicU64,
+    /// 同层节点最大并发数（可配置，默认 MAX_PARALLEL_NODES=4；1=串行）。
+    max_parallel: usize,
 }
 
 impl<E: ToolExecutor, L: LlmBridge> Planner<E, L> {
@@ -279,7 +281,13 @@ impl<E: ToolExecutor, L: LlmBridge> Planner<E, L> {
             ctx,
             experiences,
             tokens_used: AtomicU64::new(0),
+            max_parallel: MAX_PARALLEL_NODES,
         }
+    }
+
+    /// 设置同层节点最大并发数（config [agent] max_parallel_nodes；0 视为 1）。
+    pub fn set_max_parallel(&mut self, n: usize) {
+        self.max_parallel = n.max(1);
     }
 
     fn fnv1a(&self, s: &str) -> u64 {
@@ -461,7 +469,7 @@ impl<E: ToolExecutor, L: LlmBridge> Planner<E, L> {
                                 })
                             })
                     })
-                    .take(MAX_PARALLEL_NODES)
+                    .take(self.max_parallel)
                     .collect();
                 if ready.is_empty() {
                     break 'levels;
