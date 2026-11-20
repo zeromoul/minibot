@@ -7,3 +7,6 @@
 /test_out.txt
 config.toml
 config..toml
+/minibot.db*
+*.db-shm
+*.db-wal

@@ -5,7 +5,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 #[derive(Debug, Deserialize)]
 struct TokenResp {
@@ -50,15 +50,29 @@ impl TokenManager {
         let resp = self
             .client
             .post(TOKEN_URL)
+            .header("User-Agent", "minibot/0.1")
             .json(&serde_json::json!({ "appId": self.app_id, "clientSecret": self.app_secret }))
             .timeout(Duration::from_secs(15))
             .send()
             .await
             .map_err(|e| format!("getAppAccessToken 请求失败: {e}"))?;
-        let body: TokenResp = resp
-            .json()
+        let status = resp.status();
+        let raw = resp
+            .text()
             .await
-            .map_err(|e| format!("getAppAccessToken 解析失败: {e}"))?;
+            .map_err(|e| format!("getAppAccessToken 读响应失败: {e}"))?;
+        let body: TokenResp = serde_json::from_str(&raw).map_err(|e| {
+            // 打出原始响应，便于定位（密钥错误/未实名/网关 HTML 错误页等）
+            error!(
+                status = %status,
+                body = %crate::logging::truncate(&raw, 400),
+                "getAppAccessToken 响应非预期 JSON: {e}"
+            );
+            format!(
+                "getAppAccessToken 解析失败(status={status}): body={}",
+                crate::logging::truncate(&raw, 200)
+            )
+        })?;
         if body.code != 0 || body.access_token.is_empty() {
             warn!(code = body.code, %body.message, "QQ token 获取失败");
             return Err(format!(

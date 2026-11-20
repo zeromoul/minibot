@@ -440,7 +440,7 @@ impl AgentStore {
                 )
                 .map_err(|e| AppError::db(format!("reap query: {e}")))?;
 
-            st.query_map([], |r| r.get::<_, String>(0))
+            st.query_map(rusqlite::params![now], |r| r.get::<_, String>(0))
                 .map_err(|e| AppError::db(format!("reap map: {e}")))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| AppError::db(format!("reap collect: {e}")))?
