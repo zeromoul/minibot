@@ -9,7 +9,7 @@ use crate::guard::{Guard, Verdict};
 use crate::store::db::Db;
 
 /// 确认回调：高风险工具（Write/Irreversible）调用前询问调用方，返回 true 才放行。
-pub type ConfirmHook<'a> = &'a (dyn Fn(&str, &str) -> AppResult<bool> + Sync);
+pub type ConfirmHook<'a> = &'a (dyn Fn(&str, &str) -> AppResult<bool> + Send + Sync);
 use crate::tools::schema::validate;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -131,6 +131,11 @@ impl Registry {
         let mut v: Vec<&ToolDef> = self.defs.values().collect();
         v.sort_by(|a, b| a.name.cmp(&b.name));
         v
+    }
+
+    /// 查询工具副作用级别（未知工具 → None）。
+    pub fn side_effect_of(&self, tool: &str) -> Option<SideEffect> {
+        self.defs.get(tool).map(|d| d.side_effect)
     }
 
     pub fn llm_functions(&self) -> Vec<Value> {

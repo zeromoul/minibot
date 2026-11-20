@@ -228,21 +228,42 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
     tool!(
         reg,
         "shell",
-        "在本机执行一条 shell 命令并返回输出（仅限管理员授权流程使用）",
+        "在本机执行一条 shell 命令并返回结构化输出（exit/stdout/stderr 分离；cwd 可选，必须取自允许目录；仅限管理员授权流程使用）",
         SideEffect::Irreversible,
         Some(SHELL_TIMEOUT_SECS),
         json!({
             "type":"object",
             "required":["command"],
-            "properties":{"command":{"type":"string"}}
+            "properties":{
+                "command":{"type":"string"},
+                "cwd":{"type":"string","description":"可选：工作目录，必须是 shell_allow_dirs 白名单中的目录，默认取第一个"}
+            }
         }),
-        deps = [cwd = cfg.guard.shell_allow_dirs.first().cloned()],
+        deps = [allow_dirs = cfg.guard.shell_allow_dirs.clone()],
         |args| {
             let command = args
                 .get("command")
                 .and_then(Value::as_str)
                 .ok_or_else(|| AppError::ParamError("缺少 command 参数".into()))?
                 .to_string();
+            // cwd 白名单校验：显式传入必须命中 allow_dirs（容忍尾部斜杠差异），
+            // 未传则默认第一个允许目录；均不在白名单时不设 cwd（继承进程目录）。
+            let cwd = match args.get("cwd").and_then(Value::as_str) {
+                Some(c) => {
+                    let norm = c.trim_end_matches(['/', '\\']);
+                    if allow_dirs
+                        .iter()
+                        .any(|d| d.trim_end_matches(['/', '\\']) == norm)
+                    {
+                        Some(norm.to_string())
+                    } else {
+                        return Err(AppError::GuardDeny(format!(
+                            "cwd 不在 shell_allow_dirs 白名单内: {c}"
+                        )));
+                    }
+                }
+                None => allow_dirs.first().cloned(),
+            };
             let mut cmd = if cfg!(windows) {
                 let mut c = tokio::process::Command::new("cmd");
                 c.args(["/C", &command]);
@@ -260,16 +281,25 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
                 .await
                 .map_err(|_| AppError::Timeout(format!("shell 超时 {SHELL_TIMEOUT_SECS}s")))?
                 .map_err(AppError::io_msg)?;
-            let text = format!(
-                "exit={} stdout={} stderr={}",
-                out.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr),
-            )
-            .chars()
-            .take(SHELL_OUT_MAX_CHARS)
-            .collect::<String>();
-            Ok(Value::String(text))
+            // stdout/stderr 各自截断，exit code 永远保留（修审计缺口④）
+            let mut stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let mut stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            let mut truncated = false;
+            if stdout.chars().count() > 3000 {
+                stdout = stdout.chars().take(3000).collect();
+                truncated = true;
+            }
+            if stderr.chars().count() > 1500 {
+                stderr = stderr.chars().take(1500).collect();
+                truncated = true;
+            }
+            Ok(json!({
+                "exit": out.status.code().unwrap_or(-1),
+                "success": out.status.success(),
+                "truncated": truncated,
+                "stdout": stdout,
+                "stderr": stderr,
+            }))
         }
     );
 

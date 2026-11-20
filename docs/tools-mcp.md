@@ -27,8 +27,16 @@ Streamable HTTP（POST + `Mcp-Session-Id`/`MCP-Protocol-Version` 头，SSE data:
   一份 schema 三处消费，杜绝 LLM 参数漂移进执行层。
 - **守卫前置**：guard.check_tool_call 在任何执行前拒绝（白名单/熔断 Open/同一 (tool,args_hash)×3 循环），
   熔断阈值复用 guard 常量（5 失败/10min → Open 300s，measured from src/guard/mod.rs）。
-- **写钩子**：非 Read 工具执行前过 `confirm_hook: Option<&dyn Fn(&str,&str)->AppResult<bool>>`，
-  IM 场景由 agent 层回推 `[CONFIRM_HOOK]` 等用户回复（返回 false → E_GUARD，审计留痕）。
+- **写钩子（已接线）**：非 Read 工具执行前过 `confirm_hook: Option<ConfirmHook>`；
+  IM 场景完整链路已落地——dispatch 确认钩子在 `src/confirm.rs::PendingConfirms` 注册
+  待确认项（conv+user 维度，TTL=QQ 被动窗口 5 分钟），QQ 推送
+  「⚠️ 工具 X 需要你确认：回复 confirm <确认码> / cancel」；用户下一条消息
+  在 runtime 事件循环里短路处理（LLM 之前）：`confirm <码>`/`confirm`（唯一待确认项）
+  → 取出待执行项走 dispatch（放行路径与 execute 共用同一角色 allowlist，shell 仍需 admin）
+  → 回复 ✅/❌ 结果；`cancel`/`取消` → 丢弃。同 conv+user 只保留最新一条。
+- **shell 输出契约**：`{exit, success, truncated, stdout, stderr}` 结构化返回，
+  stdout/stderr 各自截断（3000/1500），exit code 永远保留；
+  `cwd` 参数可选，必须命中 `guard.shell_allow_dirs` 白名单，默认取第一个允许目录。
 - **MCP 隔离**：每 server 一个 `Arc<AsyncMutex<McpClient>>`（同 server 串行），
   池在 runtime 启动时 `McpPool::from_config` 建立并 `set_pool()` 注入静态槽；
   桥接体 `McpBackedTool` 只持名字，运行期查池，server 死了报 `E_MCP` 而非崩进程。
@@ -40,7 +48,8 @@ Streamable HTTP（POST + `Mcp-Session-Id`/`MCP-Protocol-Version` 头，SSE data:
 | `src/tools/schema.rs` | `validate(instance:&Value, schema:&Value)->Result<(),String>`——type/required/properties/enum/minimum/maximum/items 子集校验 + 单测 |
 | `src/tools/registry.rs` | `SideEffect`、`ToolDef{..}+to_llm_function()`、`trait Tool{run(args)->Pin<Box<dyn Future<Output=AppResult<Value>>>>}`、`Registry::new/register/register_mcp_tools/list/llm_functions/dispatch/allowlist`、`args_hash()`(DefaultHasher 16hex)；常量 `MAX_READ_CONCURRENCY=4` |
 | `src/tools/mcp.rs` | `McpClient::{connect_stdio/connect_http/initialize/list_tools/call_tool/shutdown(&mut self)/server_version}`；`McpToolDef{name,description,input_schema}`；常量 `PROTOCOL_VERSION="2025-06-18"`, `IO_TIMEOUT_MS=30_000`, `STDIO_KILL_GRACE_MS=3000`, `MAX_TOOLS_PAGES=16` |
-| `src/tools/mcp_pool.rs` | `McpPool::{from_config/get/servers/shutdown}`、`McpBackedTool::new(server, tool_name)`、`set_pool()`；错误路径：池未装配/服务器未连 → `AppError::Mcp` |
+| `src/tools/mcp_pool.rs` | `McpPool::{from_config/get/servers/shutdown}`、`call_mcp_tool(server, tool_name, args)`（桥接纯函数）、`set_pool()`；错误路径：池未装配/服务器未连 → `AppError::Mcp` |
+| `src/confirm.rs` | `PendingConfirms::{register/approve/approve_latest/cancel/peek}`、`Pending{tool,args,trace_id,msg_id,token,created_ms}`、常量 `CONFIRM_TTL_MS=5*60_000`；4 单测 |
 | `src/lib.rs` | 已加 `pub mod tools;`（measured，m00152） |
 
 内置工具注册入口（runtime 装配段，其他成员按此签名实现 Box<dyn Tool>）：

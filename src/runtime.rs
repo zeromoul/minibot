@@ -15,6 +15,7 @@ use tracing::{error, info, warn};
 
 use crate::agent::Supervisor;
 use crate::config::Config;
+use crate::confirm::PendingConfirms;
 use crate::context::budget::estimate_tokens;
 use crate::context::compress::Compression;
 use crate::context::embedder::Embedder;
@@ -28,7 +29,7 @@ use crate::qq::gateway::QqEvent;
 use crate::skills;
 use crate::store::db::Db;
 use crate::tools;
-use crate::tools::registry::Registry;
+use crate::tools::registry::{Registry, SideEffect};
 
 const WINDOW_TOKEN_BUDGET: usize = 4000;
 
@@ -36,15 +37,48 @@ const WINDOW_TOKEN_BUDGET: usize = 4000;
 // planner 适配层：ToolExecutor / LlmBridge
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// 确认钩子闭包：注册待确认项并触发 QQ 提示，返回 false 让 dispatch 走拒绝路径。
+type ConfirmClosure = Box<dyn Fn(&str, &str) -> AppResult<bool> + Send + Sync>;
+
+/// 确认提示发送器：(conv_id, msg_id, tool, token) → 异步发 QQ 提示。
+pub type ConfirmSender = Arc<
+    dyn Fn(
+            String,
+            String,
+            String,
+            String,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
 struct RuntimeExecutor {
     reg: Arc<Registry>,
     db: Arc<Db>,
     cfg: Arc<Config>,
+    pending: Arc<PendingConfirms>,
+    confirm_sender: ConfirmSender,
 }
 
 /// 仅管理员可用的工具：非 admin 用户（不在 guard.admin_openids）的
 /// allowlist 会被剔除这些工具，从 guard 白名单层硬拒。
 const ADMIN_ONLY_TOOLS: &[&str] = &["shell"];
+
+/// 角色 → allowlist：admin（guard.admin_openids 白名单）拿全集（空 override 语义）；
+/// 其他用户剔除 ADMIN_ONLY_TOOLS。execute 与确认放行路径共用。
+fn allow_for(cfg: &Config, reg: &Registry, user_openid: &str) -> Vec<String> {
+    let is_admin = !cfg.guard.admin_openids.is_empty()
+        && cfg.guard.admin_openids.iter().any(|a| a == user_openid);
+    if is_admin {
+        Vec::new()
+    } else {
+        reg.list()
+            .into_iter()
+            .filter(|d| !ADMIN_ONLY_TOOLS.contains(&d.name.as_str()))
+            .map(|d| d.name.clone())
+            .collect()
+    }
+}
 
 impl ToolExecutor for RuntimeExecutor {
     fn execute(
@@ -60,26 +94,37 @@ impl ToolExecutor for RuntimeExecutor {
             let args: Value = serde_json::from_str(&args_json)
                 .map_err(|e| AppError::ParamError(format!("args json: {e}")))?;
             let trace_id = format!("{}-{}", ctx.session_id, ctx.msg_id);
-            // 角色 → allowlist：admin（扫码绑定的 user_openid 或配置白名单）拿全集；
-            // 其他用户剔除 ADMIN_ONLY_TOOLS。空 override = 全集（registry 语义）。
-            let is_admin = !self.cfg.guard.admin_openids.is_empty()
-                && self
-                    .cfg
-                    .guard
-                    .admin_openids
-                    .iter()
-                    .any(|a| a == &ctx.user_openid);
-            let allow: Vec<String> = if is_admin {
-                Vec::new()
+            let allow = allow_for(&self.cfg, &self.reg, &ctx.user_openid);
+            // Write/Irreversible 工具 → 注册待确认项 + 发 QQ 确认提示；
+            // dispatch 确认钩子返回 false 后以 AWAIT_CONFIRM 标记返回。
+            let hook: Option<ConfirmClosure> = if self
+                .reg
+                .side_effect_of(&tool)
+                .map(|s| s != SideEffect::Read)
+                .unwrap_or(false)
+            {
+                let pending = self.pending.clone();
+                let conv = ctx.conversation_id.clone();
+                let user = ctx.user_openid.clone();
+                let tid = trace_id.clone();
+                let mid = ctx.msg_id.clone();
+                let sender = self.confirm_sender.clone();
+                Some(Box::new(move |t: &str, a: &str| {
+                    let args_v: Value = serde_json::from_str(a).unwrap_or(Value::Null);
+                    let token = pending.register(&conv, &user, t, args_v, &tid, &mid, Db::now_ms());
+                    let sender = sender.clone();
+                    let (conv2, mid2, t2, token2) =
+                        (conv.clone(), mid.clone(), t.to_string(), token.clone());
+                    tokio::spawn(async move {
+                        sender(conv2, mid2, t2, token2).await;
+                    });
+                    Ok(false)
+                }))
             } else {
-                self.reg
-                    .list()
-                    .into_iter()
-                    .filter(|d| !ADMIN_ONLY_TOOLS.contains(&d.name.as_str()))
-                    .map(|d| d.name.clone())
-                    .collect()
+                None
             };
-            let v = self
+            let hook_ref = hook.as_deref();
+            let v = match self
                 .reg
                 .dispatch(
                     &tool,
@@ -90,9 +135,16 @@ impl ToolExecutor for RuntimeExecutor {
                     &self.cfg,
                     &self.db,
                     &allow,
-                    None,
+                    hook_ref,
                 )
-                .await?;
+                .await
+            {
+                Ok(v) => v,
+                Err(AppError::GuardDeny(e)) if e.starts_with("用户未确认") => {
+                    return Err(AppError::GuardDeny(format!("AWAIT_CONFIRM:{tool}")));
+                }
+                Err(e) => return Err(e),
+            };
             Ok(match v {
                 Value::String(s) => s,
                 other => other.to_string(),
@@ -160,6 +212,10 @@ pub struct Runtime {
     pub llm: Arc<LlmClient>,
     embedder: Arc<Embedder>,
     skills: skills::SharedSkills,
+    /// Write/Irreversible 工具的待确认队列（conv+user 维度，TTL 5min）。
+    pending: Arc<PendingConfirms>,
+    /// 确认提示发送器（用 api 组装，execute 里 tokio::spawn 调用）。
+    confirm_sender: ConfirmSender,
 }
 
 impl Runtime {
@@ -181,6 +237,19 @@ impl Runtime {
         )
         .await?;
 
+        let confirm_sender: ConfirmSender = {
+            let api = api.clone();
+            Arc::new(move |conv, msg_id, tool, token| {
+                let api = api.clone();
+                Box::pin(async move {
+                    let text = format!(
+                        "⚠️ 工具 {tool} 需要你确认后才会执行：\n回复「confirm {token}」执行，回复「cancel」取消（5 分钟内有效）"
+                    );
+                    let _ = send_once(&api, &conv, &msg_id, &text).await;
+                })
+            })
+        };
+
         Ok(Arc::new(Self {
             cfg,
             db,
@@ -189,6 +258,8 @@ impl Runtime {
             llm,
             embedder,
             skills: Arc::new(skills::SkillSet::load_dir(&skills::skills_dir())),
+            pending: Arc::new(PendingConfirms::new()),
+            confirm_sender,
         }))
     }
 
@@ -275,6 +346,79 @@ impl Runtime {
         ) {
             warn!("限频命中 user={user_openid}，静默丢弃");
             return Ok(()); // 静默，避免回复风暴
+        }
+
+        // 4.5) 确认链短路：confirm <码> / confirm / cancel —— 在 LLM 之前处理
+        let lower = content.to_lowercase();
+        if lower == "cancel" || lower == "取消" || lower.starts_with("confirm") {
+            let now = Db::now_ms();
+            if lower == "cancel" || lower == "取消" {
+                let had = self.pending.cancel(&conv_id, &user_openid).is_some();
+                self.reply(
+                    &conv_id,
+                    &msg_id,
+                    if had {
+                        "已取消待确认的执行请求。"
+                    } else {
+                        "当前没有待确认的请求。"
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+            let token = lower
+                .strip_prefix("confirm")
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let approved = if token.is_empty() {
+                self.pending.approve_latest(&conv_id, &user_openid, now)
+            } else {
+                self.pending.approve(&conv_id, &user_openid, &token, now)
+            };
+            match approved {
+                Some(p) => {
+                    // 放行路径与 execute 同一角色 allowlist（shell 仍需 admin）
+                    let allow = allow_for(&self.cfg, &self.reg, &user_openid);
+                    let trace = format!("{conv_id}-{msg_id}");
+                    let res = self
+                        .reg
+                        .dispatch(
+                            &p.tool,
+                            p.args,
+                            "main",
+                            &trace,
+                            Some(&msg_id),
+                            &self.cfg,
+                            &self.db,
+                            &allow,
+                            None, // 已人工确认，不再走确认钩子
+                        )
+                        .await;
+                    let text = match res {
+                        Ok(v) => format!(
+                            "✅ 已执行 {}：\n{}",
+                            p.tool,
+                            crate::logging::truncate(&value_brief(&v), 1200)
+                        ),
+                        Err(e) => format!(
+                            "❌ 执行 {} 失败：{}",
+                            p.tool,
+                            crate::logging::truncate(&e.to_string(), 600)
+                        ),
+                    };
+                    self.reply(&conv_id, &msg_id, &text).await?;
+                }
+                None => {
+                    self.reply(
+                        &conv_id,
+                        &msg_id,
+                        "没有匹配的待确认请求（确认码错误或已超过 5 分钟，请重新发起）。",
+                    )
+                    .await?;
+                }
+            }
+            return Ok(());
         }
 
         // 5) 防护闸 P1：输入分类（注入特征 → 只回复固定话术，禁止走工具）
@@ -426,6 +570,8 @@ impl Runtime {
             reg: self.reg.clone(),
             db: self.db.clone(),
             cfg: self.cfg.clone(),
+            pending: self.pending.clone(),
+            confirm_sender: self.confirm_sender.clone(),
         });
         let llm = Arc::new(RuntimeLlm {
             llm: self.llm.clone(),
@@ -481,47 +627,52 @@ impl Runtime {
 
     /// 发送回复：group:/c2c: 前缀路由；带 msg_id+msg_seq 走被动 5min 窗口，失败重试一次。
     async fn reply(&self, conv_id: &str, msg_id: &str, seg: &str) -> AppResult<()> {
-        let passive = !msg_id.is_empty();
         for attempt in 0..2 {
-            let res = if let Some(target) = conv_id.strip_prefix("group:") {
-                self.api
-                    .send_group(
-                        target,
-                        &SendMsg {
-                            msg_type: 0,
-                            content: Some(seg.to_string()),
-                            msg_id: passive.then(|| msg_id.to_string()),
-                            msg_seq: Some((attempt as u32) + 1),
-                            media: None,
-                        },
-                    )
-                    .await
-            } else if let Some(target) = conv_id.strip_prefix("c2c:") {
-                self.api
-                    .send_c2c(
-                        target,
-                        &SendMsg {
-                            msg_type: 0,
-                            content: Some(seg.to_string()),
-                            msg_id: passive.then(|| msg_id.to_string()),
-                            msg_seq: Some((attempt as u32) + 1),
-                            media: None,
-                        },
-                    )
-                    .await
-            } else {
-                return Err(AppError::Config(format!("未知会话前缀: {conv_id}")));
-            };
-            match res {
+            match send_once(&self.api, conv_id, msg_id, seg).await {
                 Ok(_) => return Ok(()),
                 Err(e) if attempt == 0 => {
                     warn!("发送失败（{e}），500ms 后重试一次");
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
-                Err(e) => return Err(AppError::QqApi(format!("发送失败: {e}"))),
+                Err(e) => return Err(e),
             }
         }
         Ok(())
+    }
+}
+
+/// 全局发送序号：QQ 按 msg_id+msg_seq 去重，所有发送统一递增避免撞号。
+static SEND_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 单次发送（无重试）：reply 的重试层与 confirm 提示共用。
+async fn send_once(api: &QqApi, conv_id: &str, msg_id: &str, seg: &str) -> AppResult<()> {
+    use std::sync::atomic::Ordering;
+    let passive = !msg_id.is_empty();
+    let seq = SEND_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let msg = SendMsg {
+        msg_type: 0,
+        content: Some(seg.to_string()),
+        msg_id: passive.then(|| msg_id.to_string()),
+        msg_seq: Some(seq),
+        media: None,
+    };
+    let res = if let Some(target) = conv_id.strip_prefix("group:") {
+        api.send_group(target, &msg).await
+    } else if let Some(target) = conv_id.strip_prefix("c2c:") {
+        api.send_c2c(target, &msg).await
+    } else {
+        return Err(AppError::Config(format!("未知会话前缀: {conv_id}")));
+    };
+    res.map(|_| ())
+        .map_err(|e| AppError::QqApi(format!("发送失败: {e}")))
+}
+
+/// 把 dispatch 的成功 envelope 压成给用户看的简短文本。
+fn value_brief(v: &Value) -> String {
+    match v.get("data") {
+        Some(d) if d.is_string() => d.as_str().unwrap_or("").to_string(),
+        Some(d) => serde_json::to_string_pretty(d).unwrap_or_else(|_| d.to_string()),
+        None => serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()),
     }
 }
 
