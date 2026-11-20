@@ -784,6 +784,20 @@ impl Runtime {
             info!("worker 任务 {task_key} 占坑失败（已被中断或重派），跳过");
             return Ok(());
         }
+        // 心跳续租：任务执行超过 LEASE_TTL(30s) 也不会被 reap_orphans 误判孤儿。
+        // 续租失败（任务被中断/终结）即停止 ticker。
+        let hb_store = self.sup.store.clone();
+        let hb_key = task_key.to_string();
+        let hb_owner = worker.to_string();
+        let hb = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(crate::agent::HEARTBEAT_EVERY);
+            loop {
+                tick.tick().await;
+                if !matches!(hb_store.renew_lease(&hb_key, &hb_owner), Ok(true)) {
+                    break;
+                }
+            }
+        });
         let payload: DispatchPayload = serde_json::from_value(env.payload.clone())
             .map_err(|e| AppError::ParamError(format!("DispatchPayload 解析: {e}")))?;
         // 默认工具集 = 全集 − ADMIN_ONLY（防递归派生/越权）；payload 显式白名单优先
@@ -809,6 +823,7 @@ impl Runtime {
             )
             .await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
+        hb.abort();
         match result {
             Ok(answer) => {
                 let (rev2, _, _) = self

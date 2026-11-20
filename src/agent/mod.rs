@@ -177,6 +177,7 @@ impl Role {
 }
 
 /// 信封 + 任务持久化操作。全部经 Db 单写者（WAL）。
+#[derive(Clone)]
 pub struct AgentStore {
     db: Arc<Db>,
 }
@@ -360,6 +361,21 @@ impl AgentStore {
                 rusqlite::params![until, Db::now_ms(), task_key, expected_revision],
             )
             .map_err(|e| AppError::db(format!("heartbeat: {e}")))?;
+        Ok(n > 0)
+    }
+
+    /// 执行中租约续期：按 owner+Running 续 lease（不占 revision，供心跳 ticker 调用）。
+    /// 返回 false = 任务已不是本 owner 的 Running（被中断/终结/重派），调用方应停止续租。
+    pub fn renew_lease(&self, task_key: &str, owner: &str) -> Result<bool, AppError> {
+        let conn = self.db.lock();
+        let until = Db::now_ms() + LEASE_TTL.as_millis() as i64;
+        let n = conn
+            .execute(
+                "UPDATE tasks SET lease_until=?1, updated_ts=?2
+                 WHERE task_key=?3 AND owner=?4 AND status='Running'",
+                rusqlite::params![until, Db::now_ms(), task_key, owner],
+            )
+            .map_err(|e| AppError::db(format!("renew_lease: {e}")))?;
         Ok(n > 0)
     }
 
@@ -718,6 +734,44 @@ mod tests {
             .unwrap();
         assert_eq!(sup.store.purge_tasks(-1).unwrap(), 1);
         assert!(sup.store.get_task("t1").unwrap().is_none());
+    }
+
+    #[test]
+    fn renew_lease_extends_running_only() {
+        let (_p, db) = tmp_db();
+        let sup = Supervisor::new(db, "supervisor");
+        let payload = DispatchPayload {
+            goal: "g".into(),
+            context_refs: vec![],
+            tool_allowlist: vec![],
+            write_scope: vec![],
+            budget: Budget::default(),
+        };
+        sup.dispatch("t1", "t", "g", &payload, "worker-1", "c1", "tr1")
+            .unwrap();
+        // 错 owner / 非 Running → false
+        assert!(!sup.store.renew_lease("t1", "worker-2").unwrap());
+        // Running + 正 owner → true，lease 续到未来
+        let (rev, _, _) = sup.store.get_task("t1").unwrap().unwrap();
+        sup.store
+            .transition(
+                "t1",
+                rev,
+                TaskStatus::Running,
+                Some("worker-1"),
+                Some(Db::now_ms() - 1000), // 已过期的租约
+                None,
+            )
+            .unwrap();
+        assert!(sup.store.renew_lease("t1", "worker-1").unwrap());
+        let (_, status, _) = sup.store.get_task("t1").unwrap().unwrap();
+        assert_eq!(status, TaskStatus::Running);
+        // 终结后 → false
+        let (rev2, _, _) = sup.store.get_task("t1").unwrap().unwrap();
+        sup.store
+            .transition("t1", rev2, TaskStatus::Cancelled, None, None, None)
+            .unwrap();
+        assert!(!sup.store.renew_lease("t1", "worker-1").unwrap());
     }
 
     #[test]
