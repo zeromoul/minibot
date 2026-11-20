@@ -342,7 +342,34 @@ impl Runtime {
             }
         }
         let content = content.trim().to_string();
-        if content.is_empty() {
+        // 3.5) 多模态：下载消息附件图片（≤3 张，每张 ≤10MB），转 OpenAI 协议 image_url 分段
+        let mut images: Vec<(String, String)> = Vec::new(); // (mime, base64)
+        for att in
+            ev.d.get("attachments")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().take(3).cloned().collect::<Vec<_>>())
+                .unwrap_or_default()
+        {
+            let ct = att
+                .get("content_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let Some(url) = att.get("url").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !ct.starts_with("image") && !url.contains("multimedia") {
+                continue;
+            }
+            match self.api.download_image(url).await {
+                Ok((bytes, mime)) => {
+                    use base64::Engine as _;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    images.push((mime, b64));
+                }
+                Err(e) => warn!(error = %e, "附件图片下载失败（跳过）"),
+            }
+        }
+        if content.is_empty() && images.is_empty() {
             return Ok(());
         }
         let msg_id = if ev.msg_id.is_empty() {
@@ -357,7 +384,7 @@ impl Runtime {
         let t0 = std::time::Instant::now();
         tracing::info!(
             event = %ev.id, t = %ev.t, conv = %conv_id, user = %user_openid, msg_id = %msg_id,
-            content = %crate::logging::truncate(&content, 200),
+            content = %crate::logging::truncate(&content, 200), imgs = images.len(),
             "收到消息"
         );
 
@@ -468,8 +495,13 @@ impl Runtime {
             return Ok(());
         }
 
-        // 6) 短期记忆：原文落库 + 触发压缩
-        self.append_short_term(&conv_id, "user", &content, &msg_id)?;
+        // 6) 短期记忆：原文落库（图片只存标记，不存 base64） + 触发压缩
+        let log_content = if images.is_empty() {
+            content.clone()
+        } else {
+            format!("{content}[图片×{}]", images.len())
+        };
+        self.append_short_term(&conv_id, "user", &log_content, &msg_id)?;
         let _ = Compression::new(&self.db)
             .maybe_compress(&conv_id, self.cfg.memory.short_max_msgs, Some(&self.llm))
             .await;
@@ -488,7 +520,7 @@ impl Runtime {
             self.run_planner(&content, &conv_id, &user_openid, &msg_id, &trace_id, None)
                 .await?
         } else {
-            self.direct_reply(&content, &conv_id, &trace_id, &mem_text)
+            self.direct_reply(&content, &conv_id, &trace_id, &mem_text, images)
                 .await?
         };
 
@@ -543,6 +575,7 @@ impl Runtime {
         conv_id: &str,
         trace_id: &str,
         mem_text: &str,
+        images: Vec<(String, String)>,
     ) -> AppResult<String> {
         let window = Compression::new(&self.db)
             .window_segment(conv_id, WINDOW_TOKEN_BUDGET)
@@ -576,7 +609,19 @@ impl Runtime {
                 format!("{skill_text}\n\n")
             }
         );
-        let msgs = vec![json!({"role": "user", "content": prompt})];
+        // 多模态：有图片时 user 消息走 OpenAI content 分段（text + image_url）
+        let msgs = if images.is_empty() {
+            vec![json!({"role": "user", "content": prompt})]
+        } else {
+            let mut parts = vec![json!({"type": "text", "text": prompt})];
+            for (mime, b64) in images {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": {"url": format!("data:{mime};base64,{b64}")}
+                }));
+            }
+            vec![json!({"role": "user", "content": parts})]
+        };
         self.llm
             .complete(kind, &msgs, false, conv_id, trace_id, &self.db)
             .await

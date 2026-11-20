@@ -115,6 +115,49 @@ impl QqApi {
             .await
     }
 
+    /// 下载消息附件图片（官方事件 attachments[].url 为完整多媒体地址，带 rkey）。
+    /// 返回 (字节, MIME)；单文件上限 10MB；MIME 优先取响应头，缺失按魔数嗅探。
+    pub async fn download_image(&self, url: &str) -> Result<(Vec<u8>, String), String> {
+        let resp = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| format!("附件下载失败: {e}"))?;
+        let mime_hdr = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("附件读取失败: {e}"))?;
+        if bytes.len() > 10 * 1024 * 1024 {
+            return Err(format!("附件过大: {} bytes (>10MB)", bytes.len()));
+        }
+        let mime = if mime_hdr.starts_with("image/") {
+            mime_hdr
+        } else if bytes.starts_with(&[0xFF, 0xD8]) {
+            "image/jpeg".into()
+        } else if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+            "image/png".into()
+        } else if bytes.starts_with(b"GIF8") {
+            "image/gif".into()
+        } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            "image/webp".into()
+        } else {
+            return Err("附件不是图片".into());
+        };
+        debug!(bytes = bytes.len(), mime = %mime, "附件图片下载完成");
+        Ok((bytes.to_vec(), mime))
+    }
+
     /// 单聊消息发送。
     pub async fn send_c2c(&self, user_openid: &str, msg: &SendMsg) -> Result<SendResp, String> {
         self.send(&format!("/v2/users/{user_openid}/messages"), msg)
