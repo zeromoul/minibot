@@ -617,61 +617,6 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
         }
     );
 
-    tool!(
-        reg,
-        "send_markdown",
-        "发送 Markdown 富文本消息（msg_type=2；需要 bot 有 markdown 权限，无权限平台会拒绝 40034xxx）",
-        SideEffect::Write,
-        None,
-        json!({
-            "type":"object",
-            "required":["conversation_id","content"],
-            "properties":{
-                "conversation_id":{"type":"string","description":"会话 ID：c2c:用户openid 或 group:群openid"},
-                "content":{"type":"string","description":"Markdown 源文本"},
-                "msg_id":{"type":"string","description":"被动回复时传来源 msg_id；不传=主动消息（受频控）"}
-            }
-        }),
-        deps = [api3 = api.clone()],
-        |args| {
-            let conv = args
-                .get("conversation_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| AppError::ParamError("缺少 conversation_id 参数".into()))?
-                .to_string();
-            let md = args
-                .get("content")
-                .and_then(Value::as_str)
-                .ok_or_else(|| AppError::ParamError("缺少 content 参数".into()))?
-                .to_string();
-            let msg_id = args
-                .get("msg_id")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let seq = AGENT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-            let msg = crate::qq::api::SendMsg {
-                msg_type: 2,
-                content: None,
-                msg_id,
-                msg_seq: Some(seq as u32),
-                media: None,
-                markdown: Some(json!({"content": md})),
-                keyboard: None,
-            };
-            let res = if let Some(t) = conv.strip_prefix("c2c:") {
-                api3.send_c2c(t, &msg).await
-            } else if let Some(t) = conv.strip_prefix("group:") {
-                api3.send_group(t, &msg).await
-            } else {
-                return Err(AppError::ParamError(format!("未知会话前缀: {conv}")));
-            };
-            match res {
-                Ok(r) => Ok(json!({"sent": true, "message_id": r.id})),
-                Err(e) => Ok(json!({"sent": false, "error": e})),
-            }
-        }
-    );
-
     // ── MCP 服务器接入（stdio / http），命名空间 mcp:<server>:<tool>，纯配置零代码 ──
     if !cfg.mcp.is_empty() {
         let pool = Arc::new(McpPool::from_config(&cfg.mcp, 30_000).await?);
