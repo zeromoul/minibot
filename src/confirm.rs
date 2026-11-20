@@ -102,6 +102,49 @@ impl PendingConfirms {
     }
 }
 
+/// 永久授权持久层（SQLite grants 表）：确认卡片「永久允许」按钮写入，
+/// RuntimeExecutor 判定命中即跳过确认钩子直接执行。按 conv+user+tool 唯一。
+pub struct ConfirmGrants {
+    db: std::sync::Arc<crate::store::db::Db>,
+}
+
+impl ConfirmGrants {
+    pub fn new(db: std::sync::Arc<crate::store::db::Db>) -> Self {
+        Self { db }
+    }
+
+    /// 是否已永久授权（命中即免确认）。
+    pub fn is_granted(&self, conv: &str, user: &str, tool: &str) -> bool {
+        self.db
+            .lock()
+            .query_row(
+                "SELECT 1 FROM grants WHERE conv_id=?1 AND user_id=?2 AND tool=?3",
+                rusqlite::params![conv, user, tool],
+                |_| Ok(()),
+            )
+            .is_ok()
+    }
+
+    /// 写入永久授权（重复写无害，UNIQUE 冲突忽略）。
+    pub fn grant(&self, conv: &str, user: &str, tool: &str) {
+        let _ = self.db.lock().execute(
+            "INSERT OR IGNORE INTO grants(conv_id, user_id, tool, ts) VALUES(?1, ?2, ?3, ?4)",
+            rusqlite::params![conv, user, tool, crate::store::db::Db::now_ms()],
+        );
+    }
+    /// 撤销永久授权；返回是否确实存在过。
+    pub fn revoke(&self, conv: &str, user: &str, tool: &str) -> bool {
+        self.db
+            .lock()
+            .execute(
+                "DELETE FROM grants WHERE conv_id=?1 AND user_id=?2 AND tool=?3",
+                rusqlite::params![conv, user, tool],
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +193,25 @@ mod tests {
         // alice 可取消
         assert!(pc.cancel("g", "alice").is_some());
         assert!(pc.cancel("g", "alice").is_none());
+    }
+
+    #[test]
+    fn grants_persist_and_revoke() {
+        let (_path, db) = crate::testutil::tmp_db("confirm_grants");
+        let g = ConfirmGrants::new(db);
+        assert!(!g.is_granted("c1", "u1", "shell"));
+        g.grant("c1", "u1", "shell");
+        assert!(g.is_granted("c1", "u1", "shell"));
+        // 重复写无害
+        g.grant("c1", "u1", "shell");
+        assert!(g.is_granted("c1", "u1", "shell"));
+        // 其他 conv/user/tool 不受影响
+        assert!(!g.is_granted("c1", "u1", "files_write"));
+        assert!(!g.is_granted("c2", "u1", "shell"));
+        assert!(!g.is_granted("c1", "u2", "shell"));
+        // 撤销后失效，再撤销返回 false
+        assert!(g.revoke("c1", "u1", "shell"));
+        assert!(!g.is_granted("c1", "u1", "shell"));
+        assert!(!g.revoke("c1", "u1", "shell"));
     }
 }

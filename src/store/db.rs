@@ -176,6 +176,18 @@ CREATE TABLE IF NOT EXISTS tool_calls (
   ok INTEGER, result_digest TEXT
 );
 
+-- 永久授权（确认卡片「永久允许」按钮写入；execute 命中即跳过确认钩子）
+-- 永久授权（确认卡片「永久允许」按钮写入；execute 命中即跳过确认钩子）
+CREATE TABLE IF NOT EXISTS grants (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conv_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  tool TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  UNIQUE(conv_id, user_id, tool)
+);
+CREATE INDEX IF NOT EXISTS idx_grants ON grants(conv_id, user_id);
+
 -- 上下文快照（会话态）
 CREATE TABLE IF NOT EXISTS context_state (
   conv_id TEXT PRIMARY KEY,

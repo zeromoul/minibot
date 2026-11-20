@@ -17,7 +17,7 @@ use crate::agent::{
     AgentEnvelope, DispatchPayload, EnvelopeKind, Supervisor, TaskResult, TaskStatus,
 };
 use crate::config::Config;
-use crate::confirm::PendingConfirms;
+use crate::confirm::{ConfirmGrants, PendingConfirms};
 use crate::context::budget::estimate_tokens;
 use crate::context::compress::Compression;
 use crate::context::embedder::Embedder;
@@ -61,6 +61,7 @@ struct RuntimeExecutor {
     db: Arc<Db>,
     cfg: Arc<Config>,
     pending: Arc<PendingConfirms>,
+    grants: Arc<ConfirmGrants>,
     confirm_sender: ConfirmSender,
     /// Some(list) = 强制按该白名单放行（子 Agent worker 用 DispatchPayload.tool_allowlist）；
     /// None = 按角色计算（admin 全集 / 非 admin 剔除 ADMIN_ONLY_TOOLS）。
@@ -112,14 +113,18 @@ impl ToolExecutor for RuntimeExecutor {
                 Some(list) => list.clone(),
                 None => allow_for(&self.cfg, &self.reg, &ctx.user_openid),
             };
-            // Write/Irreversible 工具 → 注册待确认项 + 发 QQ 确认提示；
+            // Write/Irreversible 工具 → 注册待确认项 + 发 QQ 确认卡片；
             // dispatch 确认钩子返回 false 后以 AWAIT_CONFIRM 标记返回。
-            let hook: Option<ConfirmClosure> = if self
+            // 永久授权命中（grants 表）→ 跳过钩子直接执行。
+            let needs_confirm = self
                 .reg
                 .side_effect_of(&tool)
                 .map(|s| s != SideEffect::Read)
                 .unwrap_or(false)
-            {
+                && !self
+                    .grants
+                    .is_granted(&ctx.conversation_id, &ctx.user_openid, &tool);
+            let hook: Option<ConfirmClosure> = if needs_confirm {
                 let pending = self.pending.clone();
                 let conv = ctx.conversation_id.clone();
                 let user = ctx.user_openid.clone();
@@ -231,6 +236,8 @@ pub struct Runtime {
     skills: skills::SharedSkills,
     /// Write/Irreversible 工具的待确认队列（conv+user 维度，TTL 1h，群被动窗口 60min）。
     pending: Arc<PendingConfirms>,
+    /// 永久授权表（「永久允许」按钮写入；命中即跳过确认钩子）。
+    grants: Arc<ConfirmGrants>,
     /// 确认提示发送器（用 api 组装，execute 里 tokio::spawn 调用）。
     confirm_sender: ConfirmSender,
     /// 多 Agent 信封/任务总线（SQLite），self_name="supervisor"。
@@ -260,15 +267,34 @@ impl Runtime {
         )
         .await?;
 
+        let pending = Arc::new(PendingConfirms::new());
+        let grants = Arc::new(ConfirmGrants::new(db.clone()));
+
         let confirm_sender: ConfirmSender = {
             let api = api.clone();
             Arc::new(move |conv, msg_id, tool, token| {
                 let api = api.clone();
                 Box::pin(async move {
                     let text = format!(
-                        "⚠️ 工具 {tool} 需要你确认后才会执行：\n回复「confirm {token}」执行，回复「cancel」取消（1 小时内有效）"
+                        "⚠️ 工具 {tool} 需要你确认后才会执行：\n回复「confirm {token}」执行，回复「grant {tool}」永久允许，回复「cancel」取消（1 小时内有效）"
                     );
-                    let _ = send_once(&api, &conv, &msg_id, &text, false).await;
+                    // 确认卡片：一行执行/拒绝 + 一行永久允许；按钮回调数据走
+                    // INTERACTION_CREATE → 虚拟文本消息 → 4.5 步短路链。
+                    let kb = serde_json::json!({
+                        "content": {"rows": [
+                            {"buttons": [
+                                {"id": "btn_confirm", "render_data": {"label": "✅ 本次执行", "visited_label": "已执行", "style": 1},
+                                 "action": {"type": 2, "permission": {"type": 2}, "data": format!("confirm {token}"), "unsupport_tips": "请回复 confirm"}},
+                                {"id": "btn_cancel", "render_data": {"label": "⛔ 取消", "visited_label": "已取消", "style": 0},
+                                 "action": {"type": 2, "permission": {"type": 2}, "data": "cancel", "unsupport_tips": "请回复 cancel"}}
+                            ]},
+                            {"buttons": [
+                                {"id": "btn_grant", "render_data": {"label": format!("➕ 永久允许 {tool}"), "visited_label": "已永久允许", "style": 0},
+                                 "action": {"type": 2, "permission": {"type": 2}, "data": format!("grant {tool}"), "unsupport_tips": "请回复 grant"}}
+                            ]}
+                        ]}
+                    });
+                    let _ = send_with_keyboard(&api, &conv, &msg_id, &text, false, Some(&kb)).await;
                 })
             })
         };
@@ -281,7 +307,8 @@ impl Runtime {
             llm,
             embedder,
             skills: Arc::new(skills::SkillSet::load_dir(&skills::skills_dir())),
-            pending: Arc::new(PendingConfirms::new()),
+            pending,
+            grants,
             confirm_sender,
             sup,
         }))
@@ -457,9 +484,13 @@ impl Runtime {
             .await;
         }
 
-        // 4.5) 确认链短路：confirm <码> / confirm / cancel —— 在 LLM 之前处理
+        // 4.5) 确认链短路：confirm <码> / confirm / grant <tool> / cancel —— 在 LLM 之前处理
         let lower = content.to_lowercase();
-        if lower == "cancel" || lower == "取消" || lower.starts_with("confirm") {
+        if lower == "cancel"
+            || lower == "取消"
+            || lower.starts_with("confirm")
+            || lower.starts_with("grant ")
+        {
             let now = Db::now_ms();
             if lower == "cancel" || lower == "取消" {
                 let had = self.pending.cancel(&conv_id, &user_openid).is_some();
@@ -473,6 +504,60 @@ impl Runtime {
                     },
                 )
                 .await?;
+                return Ok(());
+            }
+            // 永久授权：grant <tool> —— 写 grants 表 + 放行当前待确认项
+            if let Some(tool) = lower.strip_prefix("grant ") {
+                let tool = tool.trim();
+                if tool.is_empty() {
+                    return Ok(());
+                }
+                self.grants.grant(&conv_id, &user_openid, tool);
+                // 顺带放行当前待确认项（同工具时直接执行，不同工具只登记授权）
+                let approved = self
+                    .pending
+                    .peek(&conv_id, &user_openid, now)
+                    .filter(|(t, _)| t == tool)
+                    .and_then(|(_, tok)| self.pending.approve(&conv_id, &user_openid, &tok, now));
+                match approved {
+                    Some(p) => {
+                        let allow = allow_for(&self.cfg, &self.reg, &user_openid);
+                        let trace = format!("{conv_id}-{msg_id}");
+                        let res = self
+                            .reg
+                            .dispatch(
+                                &p.tool,
+                                p.args,
+                                "main",
+                                &trace,
+                                Some(&msg_id),
+                                &self.cfg,
+                                &self.db,
+                                &allow,
+                                None,
+                            )
+                            .await;
+                        let text = match res {
+                            Ok(v) => format!(
+                                "✅ 已永久允许 {tool} 并执行：\n{}",
+                                crate::logging::truncate(&value_brief(&v), 1200)
+                            ),
+                            Err(e) => format!(
+                                "✅ 已永久允许 {tool}，但执行失败：{}",
+                                crate::logging::truncate(&e.to_string(), 600)
+                            ),
+                        };
+                        self.reply(&conv_id, &msg_id, &text).await?;
+                    }
+                    None => {
+                        self.reply(
+                            &conv_id,
+                            &msg_id,
+                            &format!("已永久允许工具 {tool}（后续调用不再确认）。"),
+                        )
+                        .await?;
+                    }
+                }
                 return Ok(());
             }
             let token = lower
@@ -718,6 +803,7 @@ impl Runtime {
             db: self.db.clone(),
             cfg: self.cfg.clone(),
             pending: self.pending.clone(),
+            grants: self.grants.clone(),
             confirm_sender: self.confirm_sender.clone(),
             allow_override: None,
         };
@@ -791,6 +877,7 @@ impl Runtime {
             db: self.db.clone(),
             cfg: self.cfg.clone(),
             pending: self.pending.clone(),
+            grants: self.grants.clone(),
             confirm_sender: self.confirm_sender.clone(),
             allow_override,
         });
@@ -1035,6 +1122,18 @@ async fn send_once(
     seg: &str,
     use_markdown: bool,
 ) -> AppResult<()> {
+    send_with_keyboard(api, conv_id, msg_id, seg, use_markdown, None).await
+}
+
+/// 带可选 keyboard 的单次发送（确认卡片用；无 keyboard 时退化为纯文本）。
+async fn send_with_keyboard(
+    api: &QqApi,
+    conv_id: &str,
+    msg_id: &str,
+    seg: &str,
+    use_markdown: bool,
+    keyboard: Option<&serde_json::Value>,
+) -> AppResult<()> {
     use std::sync::atomic::Ordering;
     let passive = !msg_id.is_empty();
     let seq = SEND_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1048,7 +1147,7 @@ async fn send_once(
             msg_id: passive.then(|| msg_id.to_string()),
             msg_seq: Some(seq),
             media: None,
-            keyboard: None,
+            keyboard: keyboard.cloned(),
         }
     } else {
         SendMsg {
@@ -1058,7 +1157,7 @@ async fn send_once(
             msg_seq: Some(seq),
             media: None,
             markdown: None,
-            keyboard: None,
+            keyboard: keyboard.cloned(),
         }
     };
     let res = if let Some(target) = conv_id.strip_prefix("group:") {
