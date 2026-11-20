@@ -5,7 +5,7 @@ use crate::store::db::Db;
 use rusqlite::params;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -20,13 +20,6 @@ pub const CIRCUIT_FAIL_THRESHOLD: u32 = 5;
 pub const CIRCUIT_COOLDOWN_SECS: u64 = 300;
 pub const LOOP_DETECTED_X: usize = 3;
 pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
 
 /// 工具熔断状态表：tool -> (失败计数, 窗口起点, open_until)
 type CircuitMap = HashMap<String, (u32, Instant, Option<Instant>)>;
@@ -212,7 +205,7 @@ impl Guard {
         };
         let n = db.lock().execute(
             "INSERT INTO audit(ts, trace_id, agent_id, kind, tool, args_json, verdict, reason, msg_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            params![now_ms(), trace_id, agent_id, kind, tool, args_json, v, reason, msg_id],
+            params![crate::store::db::Db::now_ms(), trace_id, agent_id, kind, tool, args_json, v, reason, msg_id],
         )?;
         if n == 0 {
             return Err(crate::error::AppError::Fatal(

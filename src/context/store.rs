@@ -36,10 +36,6 @@ struct MemRow {
     embedding: Option<Vec<u8>>,
 }
 
-fn now_ms() -> i64 {
-    crate::store::db::Db::now_ms()
-}
-
 pub struct MemoryStore<'a> {
     db: &'a Db,
 }
@@ -65,7 +61,7 @@ impl<'a> MemoryStore<'a> {
     ) -> rusqlite::Result<i64> {
         let emb_blob: Option<Vec<u8>> =
             emb.map(|e| e.vec.iter().flat_map(|f| f.to_le_bytes()).collect());
-        let ts = now_ms();
+        let ts = Db::now_ms();
         let kw = keywords(content);
         let conn = self.db.lock();
         conn.execute(
@@ -84,7 +80,7 @@ impl<'a> MemoryStore<'a> {
         conv_id: &str,
     ) -> rusqlite::Result<Vec<MemoryHit>> {
         let conn = self.db.lock();
-        let ts = now_ms();
+        let ts = Db::now_ms();
         // 向量路：active 记忆全部算 cos（容量 5k 可承受；更大容量再换 ANN）
         let mut stmt = conn.prepare(
             "SELECT id, content, summary, kind, importance, access_count, created_ts, last_access_ts, embedding
@@ -188,7 +184,7 @@ impl<'a> MemoryStore<'a> {
         cap: usize,
     ) -> rusqlite::Result<(usize, usize)> {
         let conn = self.db.lock();
-        let ts = now_ms();
+        let ts = Db::now_ms();
         let half_ms = half_life_hours * 3600.0 * 1000.0;
         let mut archived = 0usize;
 
@@ -257,7 +253,7 @@ impl<'a> MemoryStore<'a> {
         let conn = self.db.lock();
         conn.execute(
             "UPDATE memories SET status='active', last_access_ts=?1 WHERE id=?2",
-            params![now_ms(), memory_id],
+            params![Db::now_ms(), memory_id],
         )
     }
 
@@ -273,7 +269,7 @@ impl<'a> MemoryStore<'a> {
         self.db.lock().execute(
             "INSERT INTO experiences(scope, task_kind, content, lesson, rule, success, score, created_ts)
              VALUES('global',?1,?1,?2,?3,?4,?5,?6)",
-            params![task_kind, lesson, rule, success, score, now_ms()],
+            params![task_kind, lesson, rule, success, score, Db::now_ms()],
         )?;
         Ok(())
     }

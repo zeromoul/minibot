@@ -534,15 +534,7 @@ mod tests {
     use super::*;
 
     fn tmp_db() -> (std::path::PathBuf, Arc<Db>) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!(
-            "minibot-agent-test-{}-{}-{seq}.db",
-            std::process::id(),
-            Db::now_ms()
-        ));
-        (p.clone(), Arc::new(crate::store::db::open(&p).unwrap()))
+        crate::testutil::tmp_db("agent")
     }
 
     #[test]

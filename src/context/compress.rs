@@ -11,10 +11,6 @@ pub struct Compression<'a> {
     db: &'a Db,
 }
 
-fn now_ms() -> i64 {
-    crate::store::db::Db::now_ms()
-}
-
 impl<'a> Compression<'a> {
     pub fn new(db: &'a Db) -> Self {
         Self { db }
@@ -69,7 +65,7 @@ impl<'a> Compression<'a> {
             conn.execute(
                 "INSERT INTO context_state(conv_id, summary_stack, updated_ts) VALUES(?1, json_array(?2), ?3)
                  ON CONFLICT(conv_id) DO UPDATE SET summary_stack = json_insert(summary_stack, '$[0]', ?2), updated_ts=?3",
-                params![conv_id, summary, now_ms()],
+                params![conv_id, summary, Db::now_ms()],
             )?;
             // 3) 标记压缩
             for id in &old_ids {

@@ -67,13 +67,6 @@ pub struct LlmClient {
     day: Mutex<String>,
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
 fn today() -> String {
     // UTC 日期字符串，用于每日成本账
     let secs = SystemTime::now()
@@ -281,7 +274,7 @@ impl LlmClient {
             reply = %crate::logging::truncate(&content, 300),
             "LLM 回复完成"
         );
-        let ts = now_ms();
+        let ts = crate::store::db::Db::now_ms();
         let _ = db.lock().execute(
             "INSERT INTO route_log(ts, conv_id, trace_id, tier, model, kind, ok, ttft_ms, latency_ms, prompt_tokens, completion_tokens, estimated) VALUES(?1,?2,?3,?4,?5,?6,1,?7,?7,?8,?9,?10)",
             params![ts, conv_id, trace_id, format!("{tier:?}"), model, format!("{kind:?}"), latency.min(SLO_FIRST_TOKEN_MS as i64), latency, pt, ct, estimated],

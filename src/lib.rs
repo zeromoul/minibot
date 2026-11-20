@@ -14,4 +14,6 @@ pub mod qq;
 pub mod runtime;
 pub mod skills;
 pub mod store;
+#[cfg(test)]
+pub mod testutil;
 pub mod tools;

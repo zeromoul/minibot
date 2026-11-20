@@ -27,10 +27,6 @@ pub const FETCH_MAX_CHARS: usize = 20_000;
 pub const SHELL_TIMEOUT_SECS: u64 = 30;
 pub const SHELL_OUT_MAX_CHARS: usize = 4_000;
 
-fn io_err<E: std::fmt::Display>(e: E) -> AppError {
-    AppError::Io(std::io::Error::other(e.to_string()))
-}
-
 /// 闭包式工具：把 `Fn(Value) -> Future<AppResult<Value>>` 包成 Tool。
 /// 配合 `tool!` 宏，新增工具不再需要手写 struct + impl Tool 样板。
 pub struct SimpleTool<F>(pub F)
@@ -129,7 +125,7 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
                 .timeout(Duration::from_secs(20))
                 .send()
                 .await
-                .map_err(io_err)?;
+                .map_err(AppError::io_msg)?;
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             Ok(Value::String(format!(
@@ -171,7 +167,11 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
                 .and_then(Value::as_str)
                 .unwrap_or("fact")
                 .to_string();
-            let emb = embedder.embed(&content).await.map_err(io_err).ok();
+            let emb = embedder
+                .embed(&content)
+                .await
+                .map_err(AppError::io_msg)
+                .ok();
             let id = MemoryStore::new(&db)
                 .add(
                     "global",
@@ -208,7 +208,7 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
                 .and_then(Value::as_str)
                 .ok_or_else(|| AppError::ParamError("缺少 query 参数".into()))?
                 .to_string();
-            let emb = embedder.embed(&query).await.map_err(io_err)?;
+            let emb = embedder.embed(&query).await.map_err(AppError::io_msg)?;
             let hits = MemoryStore::new(&db)
                 .recall(&query, &emb, "")
                 .map_err(AppError::db)?;
@@ -259,7 +259,7 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
             let out = tokio::time::timeout(Duration::from_secs(SHELL_TIMEOUT_SECS), cmd.output())
                 .await
                 .map_err(|_| AppError::Timeout(format!("shell 超时 {SHELL_TIMEOUT_SECS}s")))?
-                .map_err(io_err)?;
+                .map_err(AppError::io_msg)?;
             let text = format!(
                 "exit={} stdout={} stderr={}",
                 out.status.code().unwrap_or(-1),
