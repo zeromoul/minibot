@@ -2,10 +2,11 @@
 //! - GET  /gateway                                    → wss 接入点
 //! - POST /v2/groups/{group_openid}/messages          → 群消息
 //! - POST /v2/users/{user_openid}/messages            → 单聊消息
+//! - POST /v2/users/{user_openid}/stream_messages     → 流式单聊消息（打字机）
+//! - DELETE /v2/{groups|users}/{id}/messages/{msg_id} → 撤回（发出 2 分钟内）
 //!
 //! 被动回复：群聊 msg_id 60 分钟有效（每条 ≤5 次，管理员群 50 次）；单聊 C2C 5 分钟有效。
 //! msg_seq 与 msg_id 联合去重。主动消息走频控（60/30 qpm Bot 维度 + 20/qpm 单关系）。
-//! 主动消息：不带 msg_id（月度 4 条限额，调用方自行计数）。
 use crate::qq::token::TokenManager;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -38,7 +39,7 @@ pub struct SendMsg {
     pub media: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 pub struct SendResp {
     #[serde(default)]
     id: String,
@@ -120,6 +121,70 @@ impl QqApi {
             .await
     }
 
+    /// 流式单聊消息分片（官方 /stream_messages，50 QPS）。
+    /// body 需含 input_mode/input_state/index/content_type/content_raw/msg_id/msg_seq，
+    /// 首片不带 stream_msg_id（服务端生成，从响应 id 取回），续片与结束片必须携带。
+    pub async fn stream_c2c(
+        &self,
+        user_openid: &str,
+        body: &serde_json::Value,
+    ) -> Result<SendResp, String> {
+        self.send_json(&format!("/v2/users/{user_openid}/stream_messages"), body)
+            .await
+    }
+
+    /// 撤回单聊消息（发出 2 分钟内有效，10 QPS）。
+    pub async fn recall_c2c(&self, user_openid: &str, message_id: &str) -> Result<(), String> {
+        self.delete_req(&format!("/v2/users/{user_openid}/messages/{message_id}"))
+            .await
+    }
+
+    /// 撤回群聊消息（同 2 分钟限制）。
+    pub async fn recall_group(&self, group_openid: &str, message_id: &str) -> Result<(), String> {
+        self.delete_req(&format!("/v2/groups/{group_openid}/messages/{message_id}"))
+            .await
+    }
+
+    /// 单聊流式整段回复：把全文按 ~500 字符分片以打字机效果发出（单聊专用）。
+    /// replace 模式：每片 content_raw 为截至当前的全量正文；最后一片 input_state=10。
+    /// 任一分片失败即整体失败，调用方可回退普通发送。
+    pub async fn stream_c2c_text(
+        &self,
+        user_openid: &str,
+        msg_id: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static STREAM_SEQ: AtomicU32 = AtomicU32::new(0);
+        let chars: Vec<char> = text.chars().collect();
+        let slice = 500usize;
+        let total = chars.len().div_ceil(slice);
+        let mut stream_msg_id = String::new();
+        for i in 0..total {
+            let shown: String = chars[..((i + 1) * slice).min(chars.len())].iter().collect();
+            let mut body = serde_json::json!({
+                "input_mode": "replace",
+                "input_state": if i + 1 == total { 10 } else { 1 },
+                "index": i,
+                "content_type": "text",
+                "content_raw": shown,
+                "msg_id": msg_id,
+                "msg_seq": STREAM_SEQ.fetch_add(1, Ordering::Relaxed) + 1,
+            });
+            if !stream_msg_id.is_empty() {
+                body["stream_msg_id"] = serde_json::Value::String(stream_msg_id.clone());
+            }
+            let resp = self.stream_c2c(user_openid, &body).await?;
+            if stream_msg_id.is_empty() {
+                stream_msg_id = resp.id;
+            }
+            if i + 1 < total {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        }
+        Ok(())
+    }
+
     async fn send(&self, path: &str, msg: &SendMsg) -> Result<SendResp, String> {
         let auth = self.auth_header().await?;
         let req_body = serde_json::to_string(msg).unwrap_or_default();
@@ -154,5 +219,73 @@ impl QqApi {
             ));
         }
         Ok(body)
+    }
+
+    /// 任意 JSON body 的 POST（流式消息等非 SendMsg 结构复用 send 的日志/鉴权/错误路径）。
+    async fn send_json(&self, path: &str, body: &serde_json::Value) -> Result<SendResp, String> {
+        let auth = self.auth_header().await?;
+        let req_body = serde_json::to_string(body).unwrap_or_default();
+        debug!(path, body = %crate::logging::truncate(&req_body, 400), "POST {path} 请求");
+        let t0 = std::time::Instant::now();
+        let resp = self
+            .http
+            .post(format!("{}{path}", self.base))
+            .header("Authorization", auth)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| format!("POST {path} 网络失败: {e}"))?;
+        let status = resp.status();
+        let parsed: SendResp = resp
+            .json()
+            .await
+            .map_err(|e| format!("POST {path} 解析失败({status}): {e}"))?;
+        debug!(
+            path, status = %status, code = parsed.code, ms = t0.elapsed().as_millis(),
+            id = %parsed.id, "POST {path} 响应: {}", parsed.message
+        );
+        if parsed.code != 0 {
+            warn!(%status, code = parsed.code, %parsed.message, path, req = %crate::logging::truncate(&req_body, 400), "QQ 发送失败");
+            if parsed.message.contains("token") || parsed.message.contains("鉴权") {
+                self.token.invalidate();
+            }
+            return Err(format!(
+                "QQ send code={} message={}",
+                parsed.code, parsed.message
+            ));
+        }
+        Ok(parsed)
+    }
+
+    /// DELETE 请求（撤回消息）。
+    async fn delete_req(&self, path: &str) -> Result<(), String> {
+        let auth = self.auth_header().await?;
+        let t0 = std::time::Instant::now();
+        debug!("DELETE {path}");
+        let resp = self
+            .http
+            .delete(format!("{}{path}", self.base))
+            .header("Authorization", auth)
+            .send()
+            .await
+            .map_err(|e| format!("DELETE {path} 网络失败: {e}"))?;
+        let status = resp.status();
+        // 官方文档：响应无 body；解析容错（空 body 直接成功）
+        let parsed: SendResp = resp.json().await.unwrap_or(SendResp::default());
+        debug!(
+            path, status = %status, code = parsed.code, ms = t0.elapsed().as_millis(),
+            "DELETE {path} 响应: {}", parsed.message
+        );
+        if parsed.code != 0 {
+            warn!(%status, code = parsed.code, %parsed.message, path, "QQ 撤回失败");
+            if parsed.message.contains("token") || parsed.message.contains("鉴权") {
+                self.token.invalidate();
+            }
+            return Err(format!(
+                "QQ recall code={} message={}",
+                parsed.code, parsed.message
+            ));
+        }
+        Ok(())
     }
 }

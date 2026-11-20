@@ -68,7 +68,13 @@ struct RuntimeExecutor {
 /// 仅管理员可用的工具：非 admin 用户（不在 guard.admin_openids）的
 /// allowlist 会被剔除这些工具，从 guard 白名单层硬拒。
 /// 子 Agent worker 的默认工具集同样剔除这些（防递归派生 + 越权 shell）。
-const ADMIN_ONLY_TOOLS: &[&str] = &["shell", "spawn_task", "send_to_agent", "interrupt_agent"];
+const ADMIN_ONLY_TOOLS: &[&str] = &[
+    "shell",
+    "spawn_task",
+    "send_to_agent",
+    "interrupt_agent",
+    "recall_message",
+];
 
 /// 角色 → allowlist：admin（guard.admin_openids 白名单）拿全集（空 override 语义）；
 /// 其他用户剔除 ADMIN_ONLY_TOOLS。execute 与确认放行路径共用。
@@ -246,6 +252,7 @@ impl Runtime {
                 db: db.clone(),
                 embedder: embedder.clone(),
                 cfg: cfg.clone(),
+                api: api.clone(),
                 supervisor: sup.clone(),
             },
         )
@@ -644,7 +651,20 @@ impl Runtime {
     }
 
     /// 发送回复：group:/c2c: 前缀路由；带 msg_id+msg_seq 走被动窗口（群 60min/单聊 5min），失败重试一次。
+    /// 单聊长文本（>600 字符）优先走流式打字机（/stream_messages），失败回退普通分段发送。
     async fn reply(&self, conv_id: &str, msg_id: &str, seg: &str) -> AppResult<()> {
+        if let Some(target) = conv_id.strip_prefix("c2c:")
+            && !msg_id.is_empty()
+            && seg.chars().count() > 600
+        {
+            match self.api.stream_c2c_text(target, msg_id, seg).await {
+                Ok(_) => {
+                    tracing::debug!(chars = seg.chars().count(), "单聊流式发送完成");
+                    return Ok(());
+                }
+                Err(e) => warn!("流式发送失败（{e}），回退普通发送"),
+            }
+        }
         for attempt in 0..2 {
             match send_once(&self.api, conv_id, msg_id, seg).await {
                 Ok(_) => return Ok(()),

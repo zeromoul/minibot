@@ -20,6 +20,7 @@ use crate::context::embedder::Embedder;
 use crate::context::store::MemoryStore;
 use crate::error::{AppError, AppResult};
 use crate::guard::{Guard, Verdict};
+use crate::qq::QqApi;
 use crate::store::db::Db;
 use crate::tools::files::{self, FsRoots};
 use crate::tools::mcp_pool::{McpPool, set_pool};
@@ -83,6 +84,8 @@ pub struct BuiltinDeps {
     pub db: Arc<Db>,
     pub embedder: Arc<Embedder>,
     pub cfg: Arc<Config>,
+    /// QQ OpenAPI（recall_message 撤回等直连 API 的工具用）。
+    pub api: Arc<QqApi>,
     /// 多 Agent 总线（spawn_task/send_to_agent/interrupt_agent/read_agent_inbox 用）。
     pub supervisor: Arc<Supervisor>,
 }
@@ -92,6 +95,7 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
     let db = d.db.clone();
     let embedder = d.embedder.clone();
     let cfg = d.cfg.clone();
+    let api = d.api.clone();
     let supervisor = d.supervisor.clone();
 
     // ── time_now ──
@@ -576,6 +580,40 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
                 })
                 .collect();
             Ok(json!({"count": messages.len(), "messages": messages}))
+        }
+    );
+
+    tool!(
+        reg,
+        "recall_message",
+        "撤回机器人自己发出的消息（发出 2 分钟内有效），参数 conversation_id 为 c2c:/group: 前缀会话、message_id 为发送响应返回的消息 ID",
+        SideEffect::Write,
+        None,
+        json!({"type":"object","required":["conversation_id","message_id"],"properties":{
+            "conversation_id":{"type":"string","description":"会话 ID：c2c:用户openid 或 group:群openid"},
+            "message_id":{"type":"string","description":"要撤回的消息 ID（发送响应中的 id 字段）"}
+        }}),
+        deps = [api2 = api.clone()],
+        |args| {
+            let conv = args
+                .get("conversation_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::ParamError("缺少 conversation_id 参数".into()))?;
+            let mid = args
+                .get("message_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::ParamError("缺少 message_id 参数".into()))?;
+            let res = if let Some(t) = conv.strip_prefix("c2c:") {
+                api2.recall_c2c(t, mid).await
+            } else if let Some(t) = conv.strip_prefix("group:") {
+                api2.recall_group(t, mid).await
+            } else {
+                return Err(AppError::ParamError(format!("未知会话前缀: {conv}")));
+            };
+            match res {
+                Ok(()) => Ok(json!({"recalled": true, "message_id": mid})),
+                Err(e) => Ok(json!({"recalled": false, "error": e})),
+            }
         }
     );
 
