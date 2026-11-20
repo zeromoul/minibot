@@ -7,6 +7,7 @@
 //! 遗忘扫描）走 `maintenance_loop`。
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,6 +28,7 @@ use crate::qq::api::{QqApi, SendMsg};
 use crate::qq::gateway::QqEvent;
 use crate::skills;
 use crate::store::db::Db;
+use crate::tools::files;
 use crate::tools::mcp_pool::{McpPool, set_pool};
 use crate::tools::registry::{Registry, SideEffect, Tool, ToolDef};
 
@@ -324,6 +326,14 @@ impl Runtime {
         let embedder = Arc::new(Embedder::from_cfg(&cfg.llm));
 
         let mut reg = Registry::new(&cfg.guard);
+        // 文件工具的允许目录与 shell 共用 [guard] shell_allow_dirs
+        let fs_roots = files::FsRoots::from_dirs(
+            cfg.guard
+                .shell_allow_dirs
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
+        );
         let defs: Vec<(ToolDef, Box<dyn Tool>)> = vec![
             (
                 ToolDef {
@@ -404,6 +414,78 @@ impl Runtime {
                 Box::new(ShellTool {
                     cwd: cfg.guard.shell_allow_dirs.first().cloned(),
                 }),
+            ),
+            (
+                ToolDef {
+                    name: "read_file".into(),
+                    description: "读文件片段：带行号返回（offset 起始行 / limit 行数，默认 200 上限 1000）"
+                        .into(),
+                    input_schema: json!({
+                        "type":"object",
+                        "required":["path"],
+                        "properties":{
+                            "path":{"type":"string","description":"相对允许目录的路径或绝对路径"},
+                            "offset":{"type":"number","description":"1-based 起始行，默认 1"},
+                            "limit":{"type":"number","description":"返回行数，默认 200，上限 1000"}
+                        }
+                    }),
+                    side_effect: SideEffect::Read,
+                    timeout_secs: None,
+                },
+                Box::new(files::ReadFileTool { roots: fs_roots.clone() }),
+            ),
+            (
+                ToolDef {
+                    name: "list_dir".into(),
+                    description: "列出目录内容（名称/类型/大小/修改时间，目录优先，上限 500 项）"
+                        .into(),
+                    input_schema: json!({
+                        "type":"object",
+                        "properties":{"path":{"type":"string","description":"默认允许目录根"}}
+                    }),
+                    side_effect: SideEffect::Read,
+                    timeout_secs: None,
+                },
+                Box::new(files::ListDirTool { roots: fs_roots.clone() }),
+            ),
+            (
+                ToolDef {
+                    name: "write_file".into(),
+                    description: "新建/覆盖写文件（自动建父目录；已存在需 overwrite=true）"
+                        .into(),
+                    input_schema: json!({
+                        "type":"object",
+                        "required":["path","content"],
+                        "properties":{
+                            "path":{"type":"string","description":"目标文件路径"},
+                            "content":{"type":"string","description":"完整文件内容（UTF-8）"},
+                            "overwrite":{"type":"boolean","description":"覆盖已存在文件，默认 false"}
+                        }
+                    }),
+                    side_effect: SideEffect::Write,
+                    timeout_secs: None,
+                },
+                Box::new(files::WriteFileTool { roots: fs_roots.clone() }),
+            ),
+            (
+                ToolDef {
+                    name: "edit_file".into(),
+                    description: "精确文本替换编辑（old_string 必须唯一或 replace_all=true；每次修改前自动写 .bak 备份）"
+                        .into(),
+                    input_schema: json!({
+                        "type":"object",
+                        "required":["path","old_string"],
+                        "properties":{
+                            "path":{"type":"string","description":"目标文件路径"},
+                            "old_string":{"type":"string","description":"要替换的原文（建议带上下文保证唯一）"},
+                            "new_string":{"type":"string","description":"替换后的新文本，可空串表示删除"},
+                            "replace_all":{"type":"boolean","description":"全部替换，默认 false"}
+                        }
+                    }),
+                    side_effect: SideEffect::Write,
+                    timeout_secs: None,
+                },
+                Box::new(files::EditFileTool { roots: fs_roots }),
             ),
         ];
         for (def, tool) in defs {
