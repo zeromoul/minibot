@@ -34,6 +34,8 @@ use crate::tools;
 use crate::tools::registry::{Registry, SideEffect};
 
 const WINDOW_TOKEN_BUDGET: usize = 4000;
+/// 直答工具循环上限：模型连续请求工具超过此轮数视为失控，终止并报错。
+const DIRECT_TOOL_ROUNDS: usize = 6;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // planner 适配层：ToolExecutor / LlmBridge
@@ -568,8 +570,16 @@ impl Runtime {
             self.run_planner(&content, &conv_id, &user_openid, &msg_id, &trace_id, None)
                 .await?
         } else {
-            self.direct_reply(&content, &conv_id, &trace_id, &mem_text, images)
-                .await?
+            self.direct_reply(
+                &content,
+                &conv_id,
+                &trace_id,
+                &mem_text,
+                images,
+                &msg_id,
+                &user_openid,
+            )
+            .await?
         };
 
         // 9) 分段发送 + assistant 原文落库
@@ -617,6 +627,7 @@ impl Runtime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn direct_reply(
         &self,
         content: &str,
@@ -624,6 +635,8 @@ impl Runtime {
         trace_id: &str,
         mem_text: &str,
         images: Vec<(String, String)>,
+        msg_id: &str,
+        user_openid: &str,
     ) -> AppResult<String> {
         let window = Compression::new(&self.db)
             .window_segment(conv_id, WINDOW_TOKEN_BUDGET)
@@ -647,7 +660,9 @@ impl Runtime {
             "你是 minibot，一个跑在 QQ 上的助手。回答简洁、口语化、直接给结论；\
              <memory> 与 <recent> 是内部上下文，不要复述标签本身。\
              <skill> 命中时严格按其中的步骤执行。\
-             {REPLY_PROTOCOL}\n\n\
+             {REPLY_PROTOCOL}\n\
+             已提供若干工具（function calling）：需要查时间/读文件/执行命令/搜索网页等实际操作时，\
+             先调用工具拿到结果再给最终 JSON 回复；无需工具的问题直接回复 JSON。\n\n\
              {}\
              <memory>\n{mem_text}\n</memory>\n\n\
              <recent>\n{window_text}\n</recent>\n\n\
@@ -659,21 +674,91 @@ impl Runtime {
             }
         );
         // 多模态：有图片时 user 消息走 OpenAI content 分段（text + image_url）
-        let msgs = if images.is_empty() {
-            vec![json!({"role": "user", "content": prompt})]
+        let first_user = if images.is_empty() {
+            json!({"role": "user", "content": prompt})
         } else {
             let mut parts = vec![json!({"type": "text", "text": prompt})];
             for (mime, b64) in images {
                 parts.push(json!({
                     "type": "image_url",
-                    "image_url": {"url": format!("data:{mime};base64,{b64}")}
+                    "image_url": {"url": format!("data:{mime};base64,{b64}") }
                 }));
             }
-            vec![json!({"role": "user", "content": parts})]
+            json!({"role": "user", "content": parts})
         };
-        self.llm
-            .complete(kind, &msgs, false, conv_id, trace_id, &self.db)
-            .await
+        // 工具循环：按调用者角色过滤工具集，全链路走 registry（guard/审计/确认/熔断）
+        let allow: std::collections::HashSet<String> = allow_for(&self.cfg, &self.reg, user_openid)
+            .into_iter()
+            .collect();
+        let tools: Vec<serde_json::Value> = self
+            .reg
+            .list()
+            .into_iter()
+            .filter(|d| allow.contains(d.name.as_str()))
+            .map(|d| d.to_llm_function())
+            .collect();
+        let exec = RuntimeExecutor {
+            reg: self.reg.clone(),
+            db: self.db.clone(),
+            cfg: self.cfg.clone(),
+            pending: self.pending.clone(),
+            confirm_sender: self.confirm_sender.clone(),
+            allow_override: None,
+        };
+        let ctx = ToolCtx {
+            session_id: conv_id.to_string(),
+            msg_id: msg_id.to_string(),
+            user_openid: user_openid.to_string(),
+            conversation_id: conv_id.to_string(),
+        };
+        let mut msgs = vec![first_user];
+        for round in 0..DIRECT_TOOL_ROUNDS {
+            let out = self
+                .llm
+                .complete_with_tools(kind, &msgs, &tools, conv_id, trace_id, &self.db)
+                .await?;
+            if out.tool_calls.is_empty() {
+                return Ok(out.content);
+            }
+            // assistant 轮：原样回传（content 可能为 null）+ tool_calls
+            let raw_calls: Vec<serde_json::Value> = out
+                .tool_calls
+                .iter()
+                .map(|c| {
+                    json!({"id": c.id, "type": "function",
+                           "function": {"name": c.name, "arguments": c.arguments}})
+                })
+                .collect();
+            let assistant_content = if out.content.trim().is_empty() {
+                serde_json::Value::Null
+            } else {
+                json!(out.content)
+            };
+            msgs.push(json!({
+                "role": "assistant",
+                "content": assistant_content,
+                "tool_calls": raw_calls
+            }));
+            for tc in &out.tool_calls {
+                tracing::debug!(
+                    conv = %conv_id, trace_id, round, tool = %tc.name,
+                    "直答工具调用"
+                );
+                let res = exec.execute(&tc.name, &tc.arguments, &ctx).await;
+                let text = match res {
+                    Ok(v) => v,
+                    Err(e) => format!("工具执行失败: {e}"),
+                };
+                msgs.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": crate::logging::truncate(&text, 4000)
+                }));
+            }
+        }
+        Err(AppError::BudgetExhausted(
+            "直答工具轮数超限（模型持续请求工具）".into(),
+        ))
     }
 
     async fn run_planner(

@@ -92,7 +92,40 @@ struct Choice {
 
 #[derive(Debug, Deserialize)]
 struct Message {
+    #[serde(default)]
     content: String,
+    #[serde(default)]
+    tool_calls: Option<Vec<RawToolCall>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawToolCall {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<RawFnCall>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawFnCall {
+    name: String,
+    #[serde(default)]
+    arguments: String,
+}
+
+/// 直答工具循环的单个工具调用（OpenAI function-calling 形态）。
+#[derive(Debug, Clone)]
+pub struct ToolCallOut {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// complete_with_tools 的返回：content 为空且 tool_calls 非空表示模型要调工具。
+#[derive(Debug)]
+pub struct LlmOut {
+    pub content: String,
+    pub tool_calls: Vec<ToolCallOut>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,6 +142,8 @@ struct ChatReq<'a> {
     temperature: f32,
     #[serde(skip_serializing_if = "serde_json::Value::is_null")]
     response_format: serde_json::Value,
+    #[serde(skip_serializing_if = "serde_json::Value::is_null")]
+    tools: serde_json::Value,
 }
 
 impl LlmClient {
@@ -216,6 +251,7 @@ impl LlmClient {
             } else {
                 serde_json::Value::Null
             },
+            tools: serde_json::Value::Null,
         };
         let start = Instant::now();
         tracing::debug!(
@@ -321,6 +357,149 @@ impl LlmClient {
         Ok(content)
     }
 
+    /// 带 function-calling 的补全（直答工具循环用）。
+    /// content 为空且 tool_calls 非空 = 模型请求调工具；两者皆空视为异常。
+    pub async fn complete_with_tools(
+        &self,
+        kind: RouteKind,
+        messages: &[serde_json::Value],
+        tools: &[serde_json::Value],
+        conv_id: &str,
+        trace_id: &str,
+        db: &Db,
+    ) -> AppResult<LlmOut> {
+        if !self.available() {
+            return Err(AppError::LlmHttp(
+                "LLM 未配置（api_base/api_key 为空）".into(),
+            ));
+        }
+        let tier = self.pick_tier(kind);
+        let model = tier.model(&self.cfg).to_string();
+        let req = ChatReq {
+            model: &model,
+            messages,
+            max_tokens: self.cfg.max_tokens,
+            temperature: self.cfg.temperature,
+            response_format: serde_json::Value::Null,
+            tools: if tools.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!(tools)
+            },
+        };
+        let start = Instant::now();
+        tracing::debug!(
+            model, kind = ?kind, tier = ?tier, msgs = messages.len(), tools = tools.len(),
+            conv_id, trace_id, "LLM 工具循环请求"
+        );
+        let mut resp = None;
+        for attempt in 1..=2u32 {
+            match self
+                .http
+                .post(format!(
+                    "{}/chat/completions",
+                    self.cfg.api_base.trim_end_matches('/')
+                ))
+                .bearer_auth(&self.cfg.api_key)
+                .json(&req)
+                .send()
+                .await
+            {
+                Ok(r) => {
+                    resp = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    if attempt == 2 {
+                        self.mark_bad();
+                        return Err(AppError::LlmHttp(format!("{e}")));
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(800)).await;
+        }
+        let resp = resp.expect("retry loop ensures Some");
+        let status = resp.status();
+        if !status.is_success() {
+            let body_text = resp.text().await.unwrap_or_default();
+            tracing::error!(
+                model, kind = ?kind, conv_id, trace_id, %status,
+                body = %crate::logging::truncate(&body_text, 600),
+                "chat/completions HTTP 失败"
+            );
+            self.mark_bad();
+            return Err(AppError::LlmHttp(format!("chat/completions HTTP {status}")));
+        }
+        let body: ChatResp = resp.json().await.map_err(|e| {
+            tracing::error!(model, conv_id, trace_id, error = %e, "chat/completions 响应解析失败");
+            self.mark_bad();
+            AppError::LlmBadResponse(format!("{e}"))
+        })?;
+        let msg = body.choices.first().map(|c| &c.message);
+        let content = msg.map(|m| m.content.clone()).unwrap_or_default();
+        let tool_calls: Vec<ToolCallOut> = msg
+            .and_then(|m| m.tool_calls.as_ref())
+            .map(|calls| {
+                calls
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| {
+                        let f = c.function.as_ref()?;
+                        Some(ToolCallOut {
+                            id: c.id.clone().unwrap_or_else(|| format!("call_{}", i)),
+                            name: f.name.clone(),
+                            arguments: if f.arguments.is_empty() {
+                                "{}".into()
+                            } else {
+                                f.arguments.clone()
+                            },
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if content.trim().is_empty() && tool_calls.is_empty() {
+            self.mark_bad();
+            return Err(AppError::LlmBadResponse("空回复".into()));
+        }
+        let latency = start.elapsed().as_millis() as i64;
+        let (pt, ct, estimated) = match &body.usage {
+            Some(u) => (u.prompt_tokens as i64, u.completion_tokens as i64, 0),
+            None => {
+                let all: usize = messages.iter().map(|m| m.to_string().len()).sum::<usize>()
+                    + tools.iter().map(|t| t.to_string().len()).sum::<usize>();
+                (
+                    (all as i64 + 2) / 3,
+                    (content.chars().count() as i64 + 2) / 3,
+                    1,
+                )
+            }
+        };
+        let cost = (pt as f64 / 1e6 + ct as f64 / 1e6) * tier.cost_per_mtok();
+        self.add_cost(cost);
+        tracing::debug!(
+            model, kind = ?kind, conv_id, trace_id, latency_ms = latency,
+            prompt_tokens = pt, completion_tokens = ct, estimated,
+            cost_usd = format!("{cost:.6}"), tool_calls = tool_calls.len(),
+            reply_chars = content.chars().count(),
+            reply = %crate::logging::truncate(&content, 300),
+            "LLM 工具循环回复"
+        );
+        let ts = crate::store::db::Db::now_ms();
+        let _ = db.lock().execute(
+            "INSERT INTO route_log(ts, conv_id, trace_id, tier, model, kind, ok, ttft_ms, latency_ms, prompt_tokens, completion_tokens, estimated) VALUES(?1,?2,?3,?4,?5,?6,1,?7,?7,?8,?9,?10)",
+            params![ts, conv_id, trace_id, format!("{tier:?}"), model, format!("{kind:?}"), latency.min(SLO_FIRST_TOKEN_MS as i64), latency, pt, ct, estimated],
+        );
+        let _ = db.lock().execute(
+            "INSERT INTO cost_ledger(day, conv_id, tier, cost_usd, prompt_tokens, completion_tokens, estimated, ts) VALUES(?1,?2,?3,?4,?5,?6,?7,?1)",
+            params![today(), conv_id, format!("{tier:?}"), cost, pt, ct, estimated],
+        );
+        Ok(LlmOut {
+            content,
+            tool_calls,
+        })
+    }
+
     /// 小模型摘要/闲聊快捷入口（tier=Small）。
     pub async fn complete_small(&self, prompt: &str) -> Result<String, String> {
         if !self.available() {
@@ -333,6 +512,7 @@ impl LlmClient {
             max_tokens: 1024,
             temperature: self.cfg.temperature,
             response_format: serde_json::Value::Null,
+            tools: serde_json::Value::Null,
         };
         let resp = self
             .http
