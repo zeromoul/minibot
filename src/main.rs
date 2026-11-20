@@ -43,11 +43,13 @@ async fn main() {
                     "config.toml",
                     &creds.app_id,
                     &creds.app_secret,
+                    creds.user_openid.as_deref(),
                 ) {
                     Ok(path) => {
                         eprintln!(
-                            "凭据已写入 {path}（app_id={}），重新加载配置……",
-                            creds.app_id
+                            "凭据已写入 {path}（app_id={}），扫码人已登记为管理员（user_openid={}），重新加载配置……",
+                            creds.app_id,
+                            creds.user_openid.as_deref().unwrap_or("未知")
                         );
                         cfg = match Config::load(Path::new("config.toml")) {
                             Ok(c) => Arc::new(c),

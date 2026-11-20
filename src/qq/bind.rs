@@ -239,17 +239,39 @@ pub async fn run_bind() -> AppResult<BindCredentials> {
 
 /// 把凭据写回 config.toml 的 [qq] 段：逐行替换 app_id/app_secret 行，缺行则在 [qq] 段内补插。
 /// 文件不存在则生成最小模板。返回写入的文件路径。
-pub fn save_credentials(path: &str, app_id: &str, app_secret: &str) -> AppResult<String> {
+/// 扫码完成后写回凭据，并把扫码人（QQ 官方 poll 返回的 user_openid）自动登记为
+/// admin_openids——openclaw 同款语义：谁扫码谁就是机器人属主，无需手动填。
+pub fn save_credentials(
+    path: &str,
+    app_id: &str,
+    app_secret: &str,
+    user_openid: Option<&str>,
+) -> AppResult<String> {
     use std::io::Write;
     let mut lines: Vec<String> = match std::fs::read_to_string(path) {
         Ok(s) => s.lines().map(|l| l.to_string()).collect(),
-        Err(_) => vec![
-            "# minibot 配置（扫码绑定自动写入 [qq] 段）".into(),
-            "[qq]".into(),
-            "sandbox = true".into(),
-            "".into(),
-            "[llm]".into(),
-        ],
+        Err(_) => {
+            let mut v = vec![
+                "# minibot 配置（扫码绑定自动写入 [qq] 段）".into(),
+                "[qq]".into(),
+                format!("app_id = \"{app_id}\""),
+                format!("app_secret = \"{app_secret}\""),
+                "sandbox = true".into(),
+                "".into(),
+                "[llm]".into(),
+            ];
+            if let Some(oid) = user_openid {
+                v.push("".into());
+                v.push("[guard]".into());
+                v.push(format!("admin_openids = [\"{oid}\"]"));
+            }
+            let mut f = std::fs::File::create(path)
+                .map_err(|e| AppError::io_msg(format!("{path}: {e}")))?;
+            for l in &v {
+                writeln!(f, "{l}").map_err(|e| AppError::io_msg(format!("{path}: {e}")))?;
+            }
+            return Ok(path.to_string());
+        }
     };
 
     let mut qq_start = lines.iter().position(|l| l.trim() == "[qq]");
@@ -301,6 +323,43 @@ pub fn save_credentials(path: &str, app_id: &str, app_secret: &str) -> AppResult
     }
     let _ = qq_start.take();
 
+    // 扫码人自动登记为管理员（openclaw 语义：谁扫码谁是属主）
+    if let Some(oid) = user_openid {
+        match lines.iter().position(|l| l.trim() == "[guard]") {
+            Some(gs) => {
+                let ge = lines[gs + 1..]
+                    .iter()
+                    .position(|l| l.trim_start().starts_with('['))
+                    .map(|p| gs + 1 + p)
+                    .unwrap_or(lines.len());
+                match lines[gs..ge]
+                    .iter_mut()
+                    .find(|l| l.trim_start().starts_with("admin_openids"))
+                {
+                    Some(l) => {
+                        if !l.contains(oid)
+                            && let (Some(open), Some(close)) = (l.find('['), l.find(']'))
+                        {
+                            let inner = l[open + 1..close].trim().to_string();
+                            let new_inner = if inner.is_empty() {
+                                format!("\"{oid}\"")
+                            } else {
+                                format!("{inner}, \"{oid}\"")
+                            };
+                            *l = format!("{}[{}]{}", &l[..open], new_inner, &l[close + 1..]);
+                        }
+                    }
+                    None => lines.insert(ge, format!("admin_openids = [\"{oid}\"]")),
+                }
+            }
+            None => {
+                lines.push("".into());
+                lines.push("[guard]".into());
+                lines.push(format!("admin_openids = [\"{oid}\"]"));
+            }
+        }
+    }
+
     let mut f =
         std::fs::File::create(path).map_err(|e| AppError::io_msg(format!("{path}: {e}")))?;
     for l in &lines {
@@ -348,6 +407,36 @@ mod tests {
     }
 
     #[test]
+    fn save_credentials_fills_admin_openid() {
+        use crate::testutil::tmp_path;
+        let ps = tmp_path("bind-admin");
+        // 场景 A：已有 [guard] admin_openids 行 → 追加
+        std::fs::write(
+            &ps,
+            "[qq]\napp_id = \"OLD\"\n\n[guard]\nadmin_openids = []\n",
+        )
+        .unwrap();
+        save_credentials(ps.to_str().unwrap(), "APP3", "SEC3", Some("OID-SCAN")).unwrap();
+        let s = std::fs::read_to_string(&ps).unwrap();
+        assert!(
+            s.contains("admin_openids = [\"OID-SCAN\"]"),
+            "追加失败: {s}"
+        );
+        assert!(s.contains("app_id = \"APP3\""));
+        // 幂等：重复扫码不重复登记
+        save_credentials(ps.to_str().unwrap(), "APP3", "SEC3", Some("OID-SCAN")).unwrap();
+        let s2 = std::fs::read_to_string(&ps).unwrap();
+        assert_eq!(s2.matches("OID-SCAN").count(), 1);
+        // 场景 B：无 [guard] 段 → 追加段
+        std::fs::write(&ps, "[qq]\napp_id = \"OLD\"\n").unwrap();
+        save_credentials(ps.to_str().unwrap(), "APP4", "SEC4", Some("OID-2")).unwrap();
+        let s3 = std::fs::read_to_string(&ps).unwrap();
+        assert!(s3.contains("[guard]"), "缺 guard 段: {s3}");
+        assert!(s3.contains("admin_openids = [\"OID-2\"]"));
+        let _ = std::fs::remove_file(&ps);
+    }
+
+    #[test]
     fn save_credentials_creates_and_edits() {
         let p = std::env::temp_dir().join(format!(
             "minibot_cfg_test_{}.toml",
@@ -358,12 +447,12 @@ mod tests {
         ));
         let ps = p.to_string_lossy().to_string();
         // 1) 创建模板
-        save_credentials(&ps, "APP1", "SEC1").unwrap();
+        save_credentials(&ps, "APP1", "SEC1", None).unwrap();
         let text = std::fs::read_to_string(&ps).unwrap();
         assert!(text.contains("app_id = \"APP1\""));
         assert!(text.contains("app_secret = \"SEC1\""));
         // 2) 二次写入替换
-        save_credentials(&ps, "APP2", "SEC2").unwrap();
+        save_credentials(&ps, "APP2", "SEC2", None).unwrap();
         let text = std::fs::read_to_string(&ps).unwrap();
         assert!(text.contains("app_id = \"APP2\""));
         assert!(text.contains("app_secret = \"SEC2\""));
