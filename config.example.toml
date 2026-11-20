@@ -18,6 +18,9 @@ model = "deepseek-chat"                     # Base 档
 small_model = "deepseek-chat"               # Small 档（闲聊/摘要，可换更便宜模型）
 # 嵌入模型（/embeddings）；留空 → 本地哈希向量兜底，无需额外服务
 embed_model = ""
+# 嵌入服务可换供应商（如硅基流动 / Ollama），缺省回落上面的 api_base/api_key
+embed_api_base = ""
+embed_api_key = ""
 max_tokens = 4096
 temperature = 0.7
 

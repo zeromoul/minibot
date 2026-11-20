@@ -67,6 +67,12 @@ pub struct LlmCfg {
     /// 嵌入模型（OpenAI 兼容 /embeddings）；留空则用本地哈希向量兜底
     #[serde(default)]
     pub embed_model: String,
+    /// 嵌入服务地址（可与 LLM 不同供应商）；留空回落 api_base
+    #[serde(default)]
+    pub embed_api_base: String,
+    /// 嵌入服务密钥；留空回落 api_key
+    #[serde(default)]
+    pub embed_api_key: String,
     #[serde(default)]
     pub max_tokens: u32,
     #[serde(default = "d_temp")]
@@ -80,6 +86,8 @@ impl Default for LlmCfg {
             model: d_model(),
             small_model: d_small_model(),
             embed_model: String::new(),
+            embed_api_base: String::new(),
+            embed_api_key: String::new(),
             max_tokens: 4096,
             temperature: d_temp(),
         }

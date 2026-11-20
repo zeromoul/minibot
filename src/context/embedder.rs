@@ -34,16 +34,29 @@ pub enum Embedder {
 
 impl Embedder {
     pub fn from_cfg(cfg: &LlmCfg) -> Self {
-        if cfg.api_base.is_empty() || cfg.embed_model.is_empty() {
-            Embedder::Hash(HashEmbedder)
-        } else {
-            Embedder::Http(HttpEmbedder {
-                http: reqwest::Client::new(),
-                api_base: cfg.api_base.trim_end_matches('/').to_string(),
-                api_key: cfg.api_key.clone(),
-                model: cfg.embed_model.clone(),
-            })
+        if cfg.embed_model.is_empty() {
+            return Embedder::Hash(HashEmbedder);
         }
+        // 嵌入服务可以与 LLM 不同供应商：embed_api_base/embed_api_key 缺省回落主配置
+        let base = if cfg.embed_api_base.is_empty() {
+            &cfg.api_base
+        } else {
+            &cfg.embed_api_base
+        };
+        if base.is_empty() {
+            return Embedder::Hash(HashEmbedder);
+        }
+        let key = if cfg.embed_api_key.is_empty() {
+            &cfg.api_key
+        } else {
+            &cfg.embed_api_key
+        };
+        Embedder::Http(HttpEmbedder {
+            http: reqwest::Client::new(),
+            api_base: base.trim_end_matches('/').to_string(),
+            api_key: key.clone(),
+            model: cfg.embed_model.clone(),
+        })
     }
 
     pub async fn embed(&self, text: &str) -> Result<Embedding, String> {
