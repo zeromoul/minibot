@@ -687,9 +687,17 @@ impl Runtime {
             json!({"role": "user", "content": parts})
         };
         // 工具循环：按调用者角色过滤工具集，全链路走 registry（guard/审计/确认/熔断）
-        let allow: std::collections::HashSet<String> = allow_for(&self.cfg, &self.reg, user_openid)
-            .into_iter()
-            .collect();
+        // allow_for 语义与 dispatch 一致：admin 返回空=不过限（全集）；非 admin=全集减管理工具。
+        let from_allow_for = allow_for(&self.cfg, &self.reg, user_openid);
+        let allow: std::collections::HashSet<String> = if from_allow_for.is_empty() {
+            self.reg
+                .list()
+                .into_iter()
+                .map(|d| d.name.clone())
+                .collect()
+        } else {
+            from_allow_for.into_iter().collect()
+        };
         let tools: Vec<serde_json::Value> = self
             .reg
             .list()
