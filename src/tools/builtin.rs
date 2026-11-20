@@ -9,10 +9,12 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::agent::{AgentEnvelope, DispatchPayload, EnvelopeKind, Supervisor};
 use crate::config::Config;
 use crate::context::embedder::Embedder;
 use crate::context::store::MemoryStore;
@@ -26,6 +28,9 @@ use crate::tools::registry::{Registry, SideEffect, Tool, ToolDef};
 pub const FETCH_MAX_CHARS: usize = 20_000;
 pub const SHELL_TIMEOUT_SECS: u64 = 30;
 pub const SHELL_OUT_MAX_CHARS: usize = 4_000;
+
+/// 子任务/信封 msg_id 去重序号。
+static AGENT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 闭包式工具：把 `Fn(Value) -> Future<AppResult<Value>>` 包成 Tool。
 /// 配合 `tool!` 宏，新增工具不再需要手写 struct + impl Tool 样板。
@@ -78,6 +83,8 @@ pub struct BuiltinDeps {
     pub db: Arc<Db>,
     pub embedder: Arc<Embedder>,
     pub cfg: Arc<Config>,
+    /// 多 Agent 总线（spawn_task/send_to_agent/interrupt_agent/read_agent_inbox 用）。
+    pub supervisor: Arc<Supervisor>,
 }
 
 /// 注册全部 builtin 工具 + 接入 MCP 配置。新增工具只改本函数。
@@ -85,6 +92,7 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
     let db = d.db.clone();
     let embedder = d.embedder.clone();
     let cfg = d.cfg.clone();
+    let supervisor = d.supervisor.clone();
 
     // ── time_now ──
     tool!(
@@ -382,6 +390,190 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
         }),
         deps = [roots = fs_roots],
         |args| { files::edit_file(&roots, args).await }
+    );
+
+    // ── 多 Agent 协同（admin-only 三件 + 主 Agent 收件箱）──
+    // spawn_task/send_to_agent/interrupt_agent 在 runtime.rs ADMIN_ONLY_TOOLS 里，
+    // 非 admin allowlist 自动剔除；子 Agent worker 默认工具集同样剔除（防递归派生）。
+    tool!(
+        reg,
+        "spawn_task",
+        "创建并派发一个子 Agent 任务：worker 用受限工具集自主执行 goal，结果经 TaskResult 回传（用 read_agent_inbox 读取）",
+        SideEffect::Write,
+        None,
+        json!({
+            "type":"object",
+            "required":["goal"],
+            "properties":{
+                "goal":{"type":"string","description":"任务目标，完整自包含描述"},
+                "title":{"type":"string","description":"任务标题，默认「子任务」"},
+                "worker":{"type":"string","description":"执行者名，默认 worker-1"},
+                "tool_allowlist":{"type":"array","items":{"type":"string"},"description":"子 Agent 可用工具白名单；空=默认集（不含 shell 与 agent 管理类工具）"},
+                "write_scope":{"type":"array","items":{"type":"string"},"description":"可写路径 glob 列表（可选）"},
+                "max_turns":{"type":"number","description":"最大步数，默认 24"},
+                "deadline_ms":{"type":"number","description":"任务截止毫秒，默认 300000"}
+            }
+        }),
+        deps = [sup = supervisor.clone()],
+        |args| {
+            let goal = args
+                .get("goal")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::ParamError("缺少 goal 参数".into()))?
+                .to_string();
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("子任务")
+                .to_string();
+            let worker = args
+                .get("worker")
+                .and_then(Value::as_str)
+                .unwrap_or("worker-1")
+                .to_string();
+            let conv = args
+                .get("conversation_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let seq = AGENT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let task_key = format!("t-{}-{}", seq, Db::now_ms());
+            let str_list = |k: &str| -> Vec<String> {
+                args.get(k)
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let payload = DispatchPayload {
+                goal: goal.clone(),
+                context_refs: vec![],
+                tool_allowlist: str_list("tool_allowlist"),
+                write_scope: str_list("write_scope"),
+                budget: crate::agent::Budget {
+                    max_turns: args.get("max_turns").and_then(Value::as_u64).unwrap_or(24) as u32,
+                    max_tokens: 50_000,
+                    deadline_ms: args
+                        .get("deadline_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(300_000),
+                },
+            };
+            sup.dispatch(
+                &task_key,
+                &title,
+                &goal,
+                &payload,
+                &worker,
+                &conv,
+                &format!("{task_key}-spawn"),
+            )?;
+            Ok(json!({
+                "task_key": task_key,
+                "worker": worker,
+                "status": "Dispatched",
+                "hint": "结果稍后用 read_agent_inbox 读取；interrupt_agent 可中断"
+            }))
+        }
+    );
+
+    tool!(
+        reg,
+        "send_to_agent",
+        "向指定 Agent 发送消息（落库信封，对方拉取信箱时收到）",
+        SideEffect::Write,
+        None,
+        json!({
+            "type":"object",
+            "required":["to","message"],
+            "properties":{
+                "to":{"type":"string","description":"目标 Agent 名（如 worker-1）"},
+                "message":{"type":"string","description":"消息内容"},
+                "conversation_id":{"type":"string","description":"关联会话（可选）"}
+            }
+        }),
+        deps = [sup = supervisor.clone()],
+        |args| {
+            let to = args
+                .get("to")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::ParamError("缺少 to 参数".into()))?
+                .to_string();
+            let message = args
+                .get("message")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::ParamError("缺少 message 参数".into()))?
+                .to_string();
+            let conv = args
+                .get("conversation_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let seq = AGENT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let env = AgentEnvelope {
+                msg_id: format!("u-{}-{}", seq, Db::now_ms()),
+                conversation_id: conv,
+                trace_id: format!("send-{seq}"),
+                from: sup.self_name.clone(),
+                to,
+                kind: EnvelopeKind::UserMessage,
+                payload: json!({"message": message}),
+                ttl_ms: None,
+            };
+            sup.store.post_envelope(&env)?;
+            Ok(json!({"delivered": true, "msg_id": env.msg_id}))
+        }
+    );
+
+    tool!(
+        reg,
+        "interrupt_agent",
+        "中断并结束一个子任务（DFS 级联取消其全部子孙任务）",
+        SideEffect::Write,
+        None,
+        json!({
+            "type":"object",
+            "required":["task_key"],
+            "properties":{"task_key":{"type":"string","description":"spawn_task 返回的任务键"}}
+        }),
+        deps = [sup = supervisor.clone()],
+        |args| {
+            let task_key = args
+                .get("task_key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::ParamError("缺少 task_key 参数".into()))?
+                .to_string();
+            let touched = sup.interrupt_cascade(&task_key, "", &format!("interrupt-{task_key}"))?;
+            Ok(json!({"task_key": task_key, "cancelled": touched}))
+        }
+    );
+
+    tool!(
+        reg,
+        "read_agent_inbox",
+        "读取子 Agent 回传给主 Agent 的未读消息（任务结果/失败原因），读完自动标记已读",
+        SideEffect::Read,
+        None,
+        json!({"type":"object","properties":{}}),
+        deps = [sup = supervisor.clone()],
+        |_args| {
+            let inbox = sup.store.fetch_inbox(&sup.self_name, 10)?;
+            let messages: Vec<Value> = inbox
+                .iter()
+                .map(|e| {
+                    json!({
+                        "from": e.from,
+                        "kind": format!("{:?}", e.kind),
+                        "msg_id": e.msg_id,
+                        "payload": e.payload,
+                    })
+                })
+                .collect();
+            Ok(json!({"count": messages.len(), "messages": messages}))
+        }
     );
 
     // ── MCP 服务器接入（stdio / http），命名空间 mcp:<server>:<tool>，纯配置零代码 ──

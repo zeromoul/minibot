@@ -40,6 +40,13 @@ Planner 层同层并发：DAG 中依赖全部就绪的节点一批 ≤`MAX_PARAL
 - **shell 输出契约**：`{exit, success, truncated, stdout, stderr}` 结构化返回，
   stdout/stderr 各自截断（3000/1500），exit code 永远保留；
   `cwd` 参数可选，必须命中 `guard.shell_allow_dirs` 白名单，默认取第一个允许目录。
+- **多 Agent 协同工具（admin-only）**：`spawn_task`（创建任务+发 TaskAssign 信封）、
+  `send_to_agent`（UserMessage 信封）、`interrupt_agent`（DFS 级联取消）、
+  `read_agent_inbox`（Read，主 Agent 收件箱）。三者均在 `runtime.rs::ADMIN_ONLY_TOOLS`，
+  非 admin 与子 Agent worker 默认工具集自动剔除（防递归派生）。
+  Worker 执行循环 `Runtime::subagent_worker_loop`（2s 轮询 worker-1 信箱，
+  CAS 占坑 Running+30s lease → 按 DispatchPayload.tool_allowlist 限权跑 Planner →
+  Completed/Failed 落任务表 + TaskResult 信封回传）。
 - **MCP 隔离**：每 server 一个 `Arc<AsyncMutex<McpClient>>`（同 server 串行），
   池在 runtime 启动时 `McpPool::from_config` 建立并 `set_pool()` 注入静态槽；
   桥接体 `McpBackedTool` 只持名字，运行期查池，server 死了报 `E_MCP` 而非崩进程。

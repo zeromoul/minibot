@@ -13,7 +13,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tracing::{error, info, warn};
 
-use crate::agent::Supervisor;
+use crate::agent::{
+    AgentEnvelope, DispatchPayload, EnvelopeKind, Supervisor, TaskResult, TaskStatus,
+};
 use crate::config::Config;
 use crate::confirm::PendingConfirms;
 use crate::context::budget::estimate_tokens;
@@ -58,11 +60,15 @@ struct RuntimeExecutor {
     cfg: Arc<Config>,
     pending: Arc<PendingConfirms>,
     confirm_sender: ConfirmSender,
+    /// Some(list) = 强制按该白名单放行（子 Agent worker 用 DispatchPayload.tool_allowlist）；
+    /// None = 按角色计算（admin 全集 / 非 admin 剔除 ADMIN_ONLY_TOOLS）。
+    allow_override: Option<Vec<String>>,
 }
 
 /// 仅管理员可用的工具：非 admin 用户（不在 guard.admin_openids）的
 /// allowlist 会被剔除这些工具，从 guard 白名单层硬拒。
-const ADMIN_ONLY_TOOLS: &[&str] = &["shell"];
+/// 子 Agent worker 的默认工具集同样剔除这些（防递归派生 + 越权 shell）。
+const ADMIN_ONLY_TOOLS: &[&str] = &["shell", "spawn_task", "send_to_agent", "interrupt_agent"];
 
 /// 角色 → allowlist：admin（guard.admin_openids 白名单）拿全集（空 override 语义）；
 /// 其他用户剔除 ADMIN_ONLY_TOOLS。execute 与确认放行路径共用。
@@ -94,7 +100,10 @@ impl ToolExecutor for RuntimeExecutor {
             let args: Value = serde_json::from_str(&args_json)
                 .map_err(|e| AppError::ParamError(format!("args json: {e}")))?;
             let trace_id = format!("{}-{}", ctx.session_id, ctx.msg_id);
-            let allow = allow_for(&self.cfg, &self.reg, &ctx.user_openid);
+            let allow = match &self.allow_override {
+                Some(list) => list.clone(),
+                None => allow_for(&self.cfg, &self.reg, &ctx.user_openid),
+            };
             // Write/Irreversible 工具 → 注册待确认项 + 发 QQ 确认提示；
             // dispatch 确认钩子返回 false 后以 AWAIT_CONFIRM 标记返回。
             let hook: Option<ConfirmClosure> = if self
@@ -216,6 +225,8 @@ pub struct Runtime {
     pending: Arc<PendingConfirms>,
     /// 确认提示发送器（用 api 组装，execute 里 tokio::spawn 调用）。
     confirm_sender: ConfirmSender,
+    /// 多 Agent 信封/任务总线（SQLite），self_name="supervisor"。
+    sup: Arc<Supervisor>,
 }
 
 impl Runtime {
@@ -226,6 +237,8 @@ impl Runtime {
         let embedder = Arc::new(Embedder::from_cfg(&cfg.llm));
 
         let mut reg = Registry::new(&cfg.guard, cfg.agent.max_read_concurrency);
+        // 多 Agent 总线：主 Agent 名固定 "supervisor"，子 Agent 经 worker 循环执行
+        let sup = Arc::new(Supervisor::new(db.clone(), "supervisor"));
         // 内置工具 + MCP 接入集中在 tools::builtin（新增工具只改那里）
         tools::builtin::register_all(
             &mut reg,
@@ -233,6 +246,7 @@ impl Runtime {
                 db: db.clone(),
                 embedder: embedder.clone(),
                 cfg: cfg.clone(),
+                supervisor: sup.clone(),
             },
         )
         .await?;
@@ -260,6 +274,7 @@ impl Runtime {
             skills: Arc::new(skills::SkillSet::load_dir(&skills::skills_dir())),
             pending: Arc::new(PendingConfirms::new()),
             confirm_sender,
+            sup,
         }))
     }
 
@@ -461,7 +476,7 @@ impl Runtime {
             "路由决策"
         );
         let answer = if use_plan {
-            self.run_planner(&content, &conv_id, &user_openid, &msg_id, &trace_id)
+            self.run_planner(&content, &conv_id, &user_openid, &msg_id, &trace_id, None)
                 .await?
         } else {
             self.direct_reply(&content, &conv_id, &trace_id, &mem_text)
@@ -565,6 +580,7 @@ impl Runtime {
         user_openid: &str,
         msg_id: &str,
         trace_id: &str,
+        allow_override: Option<Vec<String>>,
     ) -> AppResult<String> {
         let exec = Arc::new(RuntimeExecutor {
             reg: self.reg.clone(),
@@ -572,6 +588,7 @@ impl Runtime {
             cfg: self.cfg.clone(),
             pending: self.pending.clone(),
             confirm_sender: self.confirm_sender.clone(),
+            allow_override,
         });
         let llm = Arc::new(RuntimeLlm {
             llm: self.llm.clone(),
@@ -706,6 +723,169 @@ fn wants_plan(s: &str) -> bool {
         || s.contains("分步")
         || s.contains("然后")
         || s.contains("并且"))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 子 Agent Worker：拉取 TaskAssign 信封 → 限权执行 → 回传 TaskResult
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Worker 名（spawn_task 默认派发给它；worker_loop 轮询它的信箱）。
+const WORKER_NAME: &str = "worker-1";
+/// Worker 轮询间隔。
+const WORKER_POLL: Duration = Duration::from_secs(2);
+
+impl Runtime {
+    /// 子 Agent 执行循环：每 2s 拉一次 worker-1 信箱，逐个执行 TaskAssign。
+    /// 中断语义：interrupt_cascade 已把任务翻 Cancelled，worker 启动前 CAS 检查终态即跳过。
+    pub async fn subagent_worker_loop(self: Arc<Self>) {
+        info!("子 Agent worker 循环启动（worker={WORKER_NAME}）");
+        loop {
+            tokio::time::sleep(WORKER_POLL).await;
+            let envelopes = match self.sup.store.fetch_inbox(WORKER_NAME, 2) {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!("worker fetch_inbox 失败: {e}");
+                    continue;
+                }
+            };
+            for env in envelopes {
+                if env.kind != EnvelopeKind::TaskAssign {
+                    continue;
+                }
+                if let Err(e) = self.worker_task_step(&env).await {
+                    error!("worker 执行任务失败: {e}（msg_id={}）", env.msg_id);
+                }
+            }
+        }
+    }
+
+    /// 执行单个 TaskAssign：CAS 占坑 Running → 限权跑 planner → Completed/Failed + 回信。
+    async fn worker_task_step(&self, env: &AgentEnvelope) -> AppResult<()> {
+        // msg_id = "m-{task_key}-{ts}"：剥前缀与尾时间戳还原 task_key
+        let raw = env.msg_id.trim_start_matches("m-");
+        let task_key = raw.rsplit_once('-').map(|(k, _)| k).unwrap_or(raw);
+        let Some((rev, status, _)) = self.sup.store.get_task(task_key)? else {
+            return Ok(());
+        };
+        if status.is_terminal() {
+            return Ok(());
+        }
+        // CAS 占坑：抢占失败说明已被中断/重派，直接放弃
+        let lease = Db::now_ms() + crate::agent::LEASE_TTL.as_millis() as i64;
+        if !self.sup.store.transition(
+            task_key,
+            rev,
+            TaskStatus::Running,
+            Some(WORKER_NAME),
+            Some(lease),
+            None,
+        )? {
+            info!("worker 任务 {task_key} 占坑失败（已被中断或重派），跳过");
+            return Ok(());
+        }
+        let payload: DispatchPayload = serde_json::from_value(env.payload.clone())
+            .map_err(|e| AppError::ParamError(format!("DispatchPayload 解析: {e}")))?;
+        // 默认工具集 = 全集 − ADMIN_ONLY（防递归派生/越权）；payload 显式白名单优先
+        let allow = if payload.tool_allowlist.is_empty() {
+            self.reg
+                .list()
+                .into_iter()
+                .filter(|d| !ADMIN_ONLY_TOOLS.contains(&d.name.as_str()))
+                .map(|d| d.name.clone())
+                .collect()
+        } else {
+            payload.tool_allowlist.clone()
+        };
+        let started = std::time::Instant::now();
+        let result = self
+            .run_planner(
+                &payload.goal,
+                &env.conversation_id,
+                WORKER_NAME,
+                &env.msg_id,
+                &env.trace_id,
+                Some(allow),
+            )
+            .await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match result {
+            Ok(answer) => {
+                let (rev2, _, _) = self
+                    .sup
+                    .store
+                    .get_task(task_key)?
+                    .ok_or_else(|| AppError::Fatal("task vanished".into()))?;
+                let tr = TaskResult {
+                    task_key: task_key.to_string(),
+                    status: TaskStatus::Completed,
+                    result_summary: answer.chars().take(2000).collect(),
+                    artifacts: vec![],
+                    evidence: vec![format!("elapsed_ms={elapsed_ms}")],
+                    next_suggestions: vec![],
+                };
+                let _ = self.sup.store.transition(
+                    task_key,
+                    rev2,
+                    TaskStatus::Completed,
+                    Some(WORKER_NAME),
+                    None,
+                    Some(&tr),
+                );
+                let done_env = AgentEnvelope {
+                    msg_id: format!("r-{}-{}", task_key, Db::now_ms()),
+                    conversation_id: env.conversation_id.clone(),
+                    trace_id: env.trace_id.clone(),
+                    from: WORKER_NAME.to_string(),
+                    to: self.sup.self_name.clone(),
+                    kind: EnvelopeKind::TaskResult,
+                    payload: serde_json::to_value(&tr).map_err(AppError::Json)?,
+                    ttl_ms: None,
+                };
+                self.sup.store.post_envelope(&done_env)?;
+                info!(
+                    task = %task_key,
+                    ms = elapsed_ms,
+                    "子任务完成"
+                );
+            }
+            Err(e) => {
+                let (rev2, _, _) = self
+                    .sup
+                    .store
+                    .get_task(task_key)?
+                    .ok_or_else(|| AppError::Fatal("task vanished".into()))?;
+                let tr = TaskResult {
+                    task_key: task_key.to_string(),
+                    status: TaskStatus::Failed,
+                    result_summary: format!("执行失败: {e}"),
+                    artifacts: vec![],
+                    evidence: vec![format!("elapsed_ms={elapsed_ms}")],
+                    next_suggestions: vec![],
+                };
+                let _ = self.sup.store.transition(
+                    task_key,
+                    rev2,
+                    TaskStatus::Failed,
+                    Some(WORKER_NAME),
+                    None,
+                    Some(&tr),
+                );
+                let fail_env = AgentEnvelope {
+                    msg_id: format!("r-{}-{}", task_key, Db::now_ms()),
+                    conversation_id: env.conversation_id.clone(),
+                    trace_id: env.trace_id.clone(),
+                    from: WORKER_NAME.to_string(),
+                    to: self.sup.self_name.clone(),
+                    kind: EnvelopeKind::TaskResult,
+                    payload: serde_json::to_value(&tr).map_err(AppError::Json)?,
+                    ttl_ms: None,
+                };
+                self.sup.store.post_envelope(&fail_env)?;
+                warn!(task = %task_key, err = %e, "子任务失败");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 周期维护：Supervisor 孤儿回收 30s 一次；长期记忆遗忘扫描 10min 一次。

@@ -117,6 +117,9 @@ async fn main() {
         sup,
     ));
 
+    // 5.5) 子 Agent worker 循环（拉取 TaskAssign → 限权执行 → 回传 TaskResult）
+    tokio::spawn(rt.clone().subagent_worker_loop());
+
     // 6) Ctrl-C 收尾
     {
         let stop_tx = stop_tx.clone();
