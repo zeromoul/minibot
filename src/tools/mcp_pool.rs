@@ -1,5 +1,6 @@
-//! MCP 工具桥接（task-2）：registry 的 Tool 实现持有 server 名，运行期查
-//! McpPool 里活跃的 McpClient 调 tools/call。池由 runtime 启动时建立并保持长连接。
+//! MCP 工具桥接（task-2）：运行期查 McpPool 里活跃的 McpClient 调 tools/call。
+//! 池由 runtime 启动时建立并保持长连接；注册侧用 `builtin::SimpleTool` 闭包捕获
+//! (server, tool_name) 后调 `call_mcp_tool`，不再需要手写 struct + impl Tool 样板。
 use crate::error::{AppError, AppResult};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -7,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::tools::mcp::McpClient;
-use crate::tools::registry::Tool;
 
 /// 活跃 MCP 连接池：server 名 → 客户端。启动时 initialize + tools/list 完成。
 pub struct McpPool {
@@ -75,42 +75,21 @@ impl McpPool {
     }
 }
 
-/// registry 侧桥接体：持有 server 名 + 原始工具名；run 时查池并串行调用
-/// （AsyncMutex 保每 server 串行）。注册表负责把两者在 register_mcp_tools 时写入。
-pub struct McpBackedTool {
-    server: String,
-    tool_name: String,
-}
-
-impl McpBackedTool {
-    pub fn new(server: &str, tool_name: &str) -> Self {
-        Self {
-            server: server.to_string(),
-            tool_name: tool_name.to_string(),
-        }
-    }
-}
-
-impl Tool for McpBackedTool {
-    fn run(
-        &self,
-        args: Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<Value>> + Send + '_>> {
-        Box::pin(async move {
-            // 池在 runtime 里通过 set_pool 注入的静态槽拿到；未注入 → 报错提示装配问题。
-            let pool = pool_slot()
-                .lock()
-                .unwrap()
-                .clone()
-                .ok_or_else(|| AppError::Mcp(format!("MCP 池未装配（{}）", self.server)))?;
-            let client = pool
-                .get(&self.server)
-                .ok_or_else(|| AppError::Mcp(format!("MCP 服务器未连接: {}", self.server)))?;
-            let mut c = client.lock().await;
-            let text = c.call_tool(&self.tool_name, args).await?;
-            Ok(serde_json::json!({ "text": text }))
-        })
-    }
+/// registry 侧桥接（纯函数）：按 server/tool_name 查静态池并串行调用
+/// （AsyncMutex 保每 server 串行）。注册见 registry.rs 的 register_mcp_tools。
+pub async fn call_mcp_tool(server: &str, tool_name: &str, args: Value) -> AppResult<Value> {
+    // 池在 runtime 里通过 set_pool 注入的静态槽拿到；未注入 → 报错提示装配问题。
+    let pool = pool_slot()
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| AppError::Mcp(format!("MCP 池未装配（{server}）")))?;
+    let client = pool
+        .get(server)
+        .ok_or_else(|| AppError::Mcp(format!("MCP 服务器未连接: {server}")))?;
+    let mut c = client.lock().await;
+    let text = c.call_tool(tool_name, args).await?;
+    Ok(serde_json::json!({ "text": text }))
 }
 
 /// 简单全局槽（单进程单 bot；多实例用 OnceLock 替换）。

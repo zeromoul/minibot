@@ -4,12 +4,14 @@
 //! 未配置时退化为进程当前目录）。解析顺序：相对路径先拼到 root；绝对路径直接用；
 //! 随后对已存在的最深祖先做 canonicalize，再前缀校验（`..` 穿越被直接拒）。
 //! edit_file 每次修改前写 `<file>.bak` 备份，可回滚。
+//!
+//! 本文件只提供纯逻辑 async 函数；注册（ToolDef + 包装成 Tool）统一在
+//! `tools/builtin.rs` 的 `register_all` 里用 `tool!` 宏一行完成。
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 use crate::error::{AppError, AppResult};
-use crate::tools::registry::Tool;
 
 pub const READ_DEFAULT_LIMIT: u64 = 200;
 pub const READ_MAX_LIMIT: u64 = 1000;
@@ -142,186 +144,142 @@ pub fn apply_edit(
     ))
 }
 
-// ── 工具实现 ────────────────────────────────────────────────────────────────
+// ── 工具实现（纯 async 函数，由 builtin.rs 用 tool! 宏包装注册）─────────────
 
 /// 读文件片段：{path, offset?(1-based 行), limit?(默认200,上限1000)}
-pub struct ReadFileTool {
-    pub roots: FsRoots,
-}
-
-impl Tool for ReadFileTool {
-    fn run(
-        &self,
-        args: Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<Value>> + Send + '_>> {
-        Box::pin(async move {
-            let path = args
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| AppError::ParamError("缺少 path".into()))?;
-            let p = self.roots.resolve(path)?;
-            let content = std::fs::read_to_string(&p)
-                .map_err(|e| AppError::ParamError(format!("读取失败 {p:?}: {e}")))?;
-            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1);
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(READ_DEFAULT_LIMIT)
-                .clamp(1, READ_MAX_LIMIT);
-            let mut out = render_read(&content, offset, limit);
-            if let Value::Object(m) = &mut out {
-                m.insert("path".into(), json!(p.display().to_string()));
-            }
-            Ok(out)
-        })
+pub async fn read_file(roots: &FsRoots, args: Value) -> AppResult<Value> {
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::ParamError("缺少 path".into()))?;
+    let p = roots.resolve(path)?;
+    let content = std::fs::read_to_string(&p)
+        .map_err(|e| AppError::ParamError(format!("读取失败 {p:?}: {e}")))?;
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(READ_DEFAULT_LIMIT)
+        .clamp(1, READ_MAX_LIMIT);
+    let mut out = render_read(&content, offset, limit);
+    if let Value::Object(m) = &mut out {
+        m.insert("path".into(), json!(p.display().to_string()));
     }
+    Ok(out)
 }
 
 /// 写文件：{path, content, overwrite?(默认false)}；已存在且未 overwrite 拒绝。
-pub struct WriteFileTool {
-    pub roots: FsRoots,
-}
-
-impl Tool for WriteFileTool {
-    fn run(
-        &self,
-        args: Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<Value>> + Send + '_>> {
-        Box::pin(async move {
-            let path = args
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| AppError::ParamError("缺少 path".into()))?;
-            let content = args
-                .get("content")
-                .and_then(Value::as_str)
-                .ok_or_else(|| AppError::ParamError("缺少 content".into()))?;
-            let overwrite = args
-                .get("overwrite")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let p = self.roots.resolve(path)?;
-            if p.exists() && !overwrite {
-                return Err(AppError::ParamError(format!(
-                    "文件已存在 {}: 传 overwrite=true 才能覆盖",
-                    p.display()
-                )));
-            }
-            if let Some(dir) = p.parent() {
-                std::fs::create_dir_all(dir)
-                    .map_err(|e| AppError::ParamError(format!("建目录失败 {dir:?}: {e}")))?;
-            }
-            let bytes = content.len();
-            std::fs::write(&p, content)
-                .map_err(|e| AppError::ParamError(format!("写入失败 {p:?}: {e}")))?;
-            Ok(json!({
-                "path": p.display().to_string(),
-                "bytes": bytes,
-                "overwritten": p.exists(),
-                "ok": true,
-            }))
-        })
+pub async fn write_file(roots: &FsRoots, args: Value) -> AppResult<Value> {
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::ParamError("缺少 path".into()))?;
+    let content = args
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::ParamError("缺少 content".into()))?;
+    let overwrite = args
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let p = roots.resolve(path)?;
+    if p.exists() && !overwrite {
+        return Err(AppError::ParamError(format!(
+            "文件已存在 {}: 传 overwrite=true 才能覆盖",
+            p.display()
+        )));
     }
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| AppError::ParamError(format!("建目录失败 {dir:?}: {e}")))?;
+    }
+    let bytes = content.len();
+    std::fs::write(&p, content)
+        .map_err(|e| AppError::ParamError(format!("写入失败 {p:?}: {e}")))?;
+    Ok(json!({
+        "path": p.display().to_string(),
+        "bytes": bytes,
+        "overwritten": p.exists(),
+        "ok": true,
+    }))
 }
 
 /// 编辑文件：{path, old_string, new_string, replace_all?(默认false)}；先写 .bak。
-pub struct EditFileTool {
-    pub roots: FsRoots,
-}
-
-impl Tool for EditFileTool {
-    fn run(
-        &self,
-        args: Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<Value>> + Send + '_>> {
-        Box::pin(async move {
-            let path = args
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| AppError::ParamError("缺少 path".into()))?;
-            let old = args
-                .get("old_string")
-                .and_then(Value::as_str)
-                .ok_or_else(|| AppError::ParamError("缺少 old_string".into()))?;
-            let new = args.get("new_string").and_then(Value::as_str).unwrap_or("");
-            let replace_all = args
-                .get("replace_all")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let p = self.roots.resolve(path)?;
-            let text = std::fs::read_to_string(&p)
-                .map_err(|e| AppError::ParamError(format!("读取失败 {p:?}: {e}")))?;
-            let (updated, count) =
-                apply_edit(&text, old, new, replace_all).map_err(AppError::ParamError)?;
-            let bak = p.with_extension(format!(
-                "{}bak",
-                p.extension()
-                    .map(|e| format!("{}.", e.to_string_lossy()))
-                    .unwrap_or_default()
-            ));
-            std::fs::write(&bak, &text)
-                .map_err(|e| AppError::ParamError(format!("备份失败 {bak:?}: {e}")))?;
-            std::fs::write(&p, &updated)
-                .map_err(|e| AppError::ParamError(format!("写回失败 {p:?}: {e}")))?;
-            Ok(json!({
-                "path": p.display().to_string(),
-                "replacements": count,
-                "backup": bak.display().to_string(),
-                "ok": true,
-            }))
-        })
-    }
+pub async fn edit_file(roots: &FsRoots, args: Value) -> AppResult<Value> {
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::ParamError("缺少 path".into()))?;
+    let old = args
+        .get("old_string")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::ParamError("缺少 old_string".into()))?;
+    let new = args.get("new_string").and_then(Value::as_str).unwrap_or("");
+    let replace_all = args
+        .get("replace_all")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let p = roots.resolve(path)?;
+    let text = std::fs::read_to_string(&p)
+        .map_err(|e| AppError::ParamError(format!("读取失败 {p:?}: {e}")))?;
+    let (updated, count) =
+        apply_edit(&text, old, new, replace_all).map_err(AppError::ParamError)?;
+    let bak = p.with_extension(format!(
+        "{}bak",
+        p.extension()
+            .map(|e| format!("{}.", e.to_string_lossy()))
+            .unwrap_or_default()
+    ));
+    std::fs::write(&bak, &text)
+        .map_err(|e| AppError::ParamError(format!("备份失败 {bak:?}: {e}")))?;
+    std::fs::write(&p, &updated)
+        .map_err(|e| AppError::ParamError(format!("写回失败 {p:?}: {e}")))?;
+    Ok(json!({
+        "path": p.display().to_string(),
+        "replacements": count,
+        "backup": bak.display().to_string(),
+        "ok": true,
+    }))
 }
 
 /// 列目录：{path?(默认根目录)}；目录优先排序，上限 500 项。
-pub struct ListDirTool {
-    pub roots: FsRoots,
-}
-
-impl Tool for ListDirTool {
-    fn run(
-        &self,
-        args: Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<Value>> + Send + '_>> {
-        Box::pin(async move {
-            let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
-            let p = self.roots.resolve(raw)?;
-            let entries = std::fs::read_dir(&p)
-                .map_err(|e| AppError::ParamError(format!("列目录失败 {p:?}: {e}")))?;
-            let mut items: Vec<Value> = Vec::new();
-            for e in entries.flatten() {
-                if items.len() >= LIST_MAX_ENTRIES {
-                    break;
-                }
-                let ft = e.file_type().ok();
-                let meta = e.metadata().ok();
-                items.push(json!({
-                    "name": e.file_name().to_string_lossy(),
-                    "type": if ft.is_some_and(|t| t.is_dir()) { "dir" } else { "file" },
-                    "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
-                    "modified_ms": meta.as_ref().and_then(|m| m.modified().ok())
-                        .map(|t| t.duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64).unwrap_or(0)),
-                }));
-            }
-            items.sort_by(|a, b| {
-                let ta = a["type"].as_str().unwrap_or("");
-                let tb = b["type"].as_str().unwrap_or("");
-                ta.cmp(tb).then_with(|| {
-                    a["name"]
-                        .as_str()
-                        .unwrap_or("")
-                        .cmp(b["name"].as_str().unwrap_or(""))
-                })
-            });
-            Ok(json!({
-                "path": p.display().to_string(),
-                "count": items.len(),
-                "truncated": items.len() >= LIST_MAX_ENTRIES,
-                "entries": items,
-            }))
-        })
+pub async fn list_dir(roots: &FsRoots, args: Value) -> AppResult<Value> {
+    let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
+    let p = roots.resolve(raw)?;
+    let entries = std::fs::read_dir(&p)
+        .map_err(|e| AppError::ParamError(format!("列目录失败 {p:?}: {e}")))?;
+    let mut items: Vec<Value> = Vec::new();
+    for e in entries.flatten() {
+        if items.len() >= LIST_MAX_ENTRIES {
+            break;
+        }
+        let ft = e.file_type().ok();
+        let meta = e.metadata().ok();
+        items.push(json!({
+            "name": e.file_name().to_string_lossy(),
+            "type": if ft.is_some_and(|t| t.is_dir()) { "dir" } else { "file" },
+            "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
+            "modified_ms": meta.as_ref().and_then(|m| m.modified().ok())
+                .map(|t| t.duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64).unwrap_or(0)),
+        }));
     }
+    items.sort_by(|a, b| {
+        let ta = a["type"].as_str().unwrap_or("");
+        let tb = b["type"].as_str().unwrap_or("");
+        ta.cmp(tb).then_with(|| {
+            a["name"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["name"].as_str().unwrap_or(""))
+        })
+    });
+    Ok(json!({
+        "path": p.display().to_string(),
+        "count": items.len(),
+        "truncated": items.len() >= LIST_MAX_ENTRIES,
+        "entries": items,
+    }))
 }
 
 #[cfg(test)]

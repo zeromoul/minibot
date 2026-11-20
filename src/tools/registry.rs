@@ -111,9 +111,17 @@ impl Registry {
                 timeout_secs,
             };
             self.defs.insert(name.clone(), def);
+            let srv = server.to_string();
+            let tname = t.name.clone();
             self.tools.insert(
                 name,
-                Box::new(crate::tools::mcp_pool::McpBackedTool::new(server, &t.name)),
+                Box::new(crate::tools::builtin::SimpleTool(move |args| {
+                    let srv = srv.clone();
+                    let tname = tname.clone();
+                    Box::pin(async move {
+                        crate::tools::mcp_pool::call_mcp_tool(&srv, &tname, args).await
+                    })
+                })),
             );
         }
         Ok(tools.len())

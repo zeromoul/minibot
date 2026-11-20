@@ -2,9 +2,10 @@
 //!
 //! 添加一个新工具 = 只改本文件一处（`tool!` 一行宏 + 闭包体），无需再动 runtime.rs：
 //! - 简单工具：直接在 `register_all` 里用 `tool!` 宏（闭包体 + schema + 副作用级别一次声明）；
-//! - 复杂工具（如文件工具）：实现在自己的模块（`files.rs`），在本文件加一行注册。
-//!
-//! MCP 工具不走本文件：`[[mcp]]` 配置块由 `register_all` 末尾统一接入，纯配置零代码。
+//! - 复杂工具（如文件四件套）：实现在自己的模块（`files.rs`）写成纯 async 函数，
+//!   本文件用 `tool!` 宏一行注册；
+//! - MCP 工具：`[[mcp]]` 配置块由 `register_all` 末尾统一接入，纯配置零代码
+//!   （桥接闭包在 registry.rs `register_mcp_tools` 里用 `SimpleTool` 生成）。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -272,7 +273,7 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
         }
     );
 
-    // ── 文件四件套（复杂工具，实现见 files.rs，此处一行注册）──
+    // ── 文件四件套（实现见 files.rs 纯函数，此处一行注册）──
     let fs_roots = FsRoots::from_dirs(
         cfg.guard
             .shell_allow_dirs
@@ -280,81 +281,78 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
             .map(PathBuf::from)
             .collect(),
     );
-    reg.register(
-        ToolDef {
-            name: "read_file".into(),
-            description: "读文件片段：带行号返回（offset 起始行 / limit 行数，默认 200 上限 1000）"
-                .into(),
-            input_schema: json!({
-                "type":"object",
-                "required":["path"],
-                "properties":{
-                    "path":{"type":"string","description":"相对允许目录的路径或绝对路径"},
-                    "offset":{"type":"number","description":"1-based 起始行，默认 1"},
-                    "limit":{"type":"number","description":"返回行数，默认 200，上限 1000"}
-                }
-            }),
-            side_effect: SideEffect::Read,
-            timeout_secs: None,
-        },
-        Box::new(files::ReadFileTool {
-            roots: fs_roots.clone(),
+
+    tool!(
+        reg,
+        "read_file",
+        "读文件片段：带行号返回（offset 起始行 / limit 行数，默认 200 上限 1000）",
+        SideEffect::Read,
+        None,
+        json!({
+            "type":"object",
+            "required":["path"],
+            "properties":{
+                "path":{"type":"string","description":"相对允许目录的路径或绝对路径"},
+                "offset":{"type":"number","description":"1-based 起始行，默认 1"},
+                "limit":{"type":"number","description":"返回行数，默认 200，上限 1000"}
+            }
         }),
-    )?;
-    reg.register(
-        ToolDef {
-            name: "list_dir".into(),
-            description: "列出目录内容（名称/类型/大小/修改时间，目录优先，上限 500 项）".into(),
-            input_schema: json!({
-                "type":"object",
-                "properties":{"path":{"type":"string","description":"默认允许目录根"}}
-            }),
-            side_effect: SideEffect::Read,
-            timeout_secs: None,
-        },
-        Box::new(files::ListDirTool {
-            roots: fs_roots.clone(),
+        deps = [roots = fs_roots.clone()],
+        |args| { files::read_file(&roots, args).await }
+    );
+
+    tool!(
+        reg,
+        "list_dir",
+        "列出目录内容（名称/类型/大小/修改时间，目录优先，上限 500 项）",
+        SideEffect::Read,
+        None,
+        json!({
+            "type":"object",
+            "properties":{"path":{"type":"string","description":"默认允许目录根"}}
         }),
-    )?;
-    reg.register(
-        ToolDef {
-            name: "write_file".into(),
-            description: "新建/覆盖写文件（自动建父目录；已存在需 overwrite=true）".into(),
-            input_schema: json!({
-                "type":"object",
-                "required":["path","content"],
-                "properties":{
-                    "path":{"type":"string","description":"目标文件路径"},
-                    "content":{"type":"string","description":"完整文件内容（UTF-8）"},
-                    "overwrite":{"type":"boolean","description":"覆盖已存在文件，默认 false"}
-                }
-            }),
-            side_effect: SideEffect::Write,
-            timeout_secs: None,
-        },
-        Box::new(files::WriteFileTool {
-            roots: fs_roots.clone(),
+        deps = [roots = fs_roots.clone()],
+        |args| { files::list_dir(&roots, args).await }
+    );
+
+    tool!(
+        reg,
+        "write_file",
+        "新建/覆盖写文件（自动建父目录；已存在需 overwrite=true）",
+        SideEffect::Write,
+        None,
+        json!({
+            "type":"object",
+            "required":["path","content"],
+            "properties":{
+                "path":{"type":"string","description":"目标文件路径"},
+                "content":{"type":"string","description":"完整文件内容（UTF-8）"},
+                "overwrite":{"type":"boolean","description":"覆盖已存在文件，默认 false"}
+            }
         }),
-    )?;
-    reg.register(
-        ToolDef {
-            name: "edit_file".into(),
-            description: "精确文本替换编辑（old_string 必须唯一或 replace_all=true；每次修改前自动写 .bak 备份）".into(),
-            input_schema: json!({
-                "type":"object",
-                "required":["path","old_string"],
-                "properties":{
-                    "path":{"type":"string","description":"目标文件路径"},
-                    "old_string":{"type":"string","description":"要替换的原文（建议带上下文保证唯一）"},
-                    "new_string":{"type":"string","description":"替换后的新文本，可空串表示删除"},
-                    "replace_all":{"type":"boolean","description":"全部替换，默认 false"}
-                }
-            }),
-            side_effect: SideEffect::Write,
-            timeout_secs: None,
-        },
-        Box::new(files::EditFileTool { roots: fs_roots }),
-    )?;
+        deps = [roots = fs_roots.clone()],
+        |args| { files::write_file(&roots, args).await }
+    );
+
+    tool!(
+        reg,
+        "edit_file",
+        "精确文本替换编辑（old_string 必须唯一或 replace_all=true；每次修改前自动写 .bak 备份）",
+        SideEffect::Write,
+        None,
+        json!({
+            "type":"object",
+            "required":["path","old_string"],
+            "properties":{
+                "path":{"type":"string","description":"目标文件路径"},
+                "old_string":{"type":"string","description":"要替换的原文（建议带上下文保证唯一）"},
+                "new_string":{"type":"string","description":"替换后的新文本，可空串表示删除"},
+                "replace_all":{"type":"boolean","description":"全部替换，默认 false"}
+            }
+        }),
+        deps = [roots = fs_roots],
+        |args| { files::edit_file(&roots, args).await }
+    );
 
     // ── MCP 服务器接入（stdio / http），命名空间 mcp:<server>:<tool>，纯配置零代码 ──
     if !cfg.mcp.is_empty() {
