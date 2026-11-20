@@ -40,6 +40,9 @@ pub struct SendMsg {
     /// msg_type=2 时：原生 {"content": "..."} 或模板 {"template_id":..., "params":[...]}
     #[serde(skip_serializing_if = "Option::is_none")]
     pub markdown: Option<serde_json::Value>,
+    /// 内嵌键盘：{"id"} 短形式 或 {"content":{"rows":[{"buttons":[...]}]}} 长形式
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyboard: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -520,6 +523,40 @@ impl QqApi {
     }
 
     /// 任意 JSON body 的 POST（流式消息等非 SendMsg 结构复用 send 的日志/鉴权/错误路径）。
+    /// 互动事件响应：收到 INTERACTION_CREATE 后回应，告知 QQ 后台已收到。
+    /// 仅 type=11（消息按钮）/12（快捷菜单）必须回应，否则客户端一直 loading；
+    /// 同一 interaction_id 只能回应一次，code=0 成功。
+    pub async fn respond_interaction(&self, interaction_id: &str, code: i64) -> Result<(), String> {
+        let auth = self.auth_header().await?;
+        let path = format!("/interactions/{interaction_id}");
+        let t0 = std::time::Instant::now();
+        debug!("PUT {path} code={code}");
+        let resp = self
+            .http
+            .put(format!("{}{path}", self.base))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({ "code": code }))
+            .send()
+            .await
+            .map_err(|e| format!("PUT {path} 网络失败: {e}"))?;
+        let status = resp.status();
+        let parsed: SendResp = resp.json().await.unwrap_or(SendResp::default());
+        debug!(
+            path, status = %status, code = parsed.code, ms = t0.elapsed().as_millis(),
+            "PUT {path} 响应: {}", parsed.message
+        );
+        if parsed.code != 0 {
+            if parsed.message.contains("token") || parsed.message.contains("鉴权") {
+                self.token.invalidate();
+            }
+            return Err(format!(
+                "interaction respond code={} message={}",
+                parsed.code, parsed.message
+            ));
+        }
+        Ok(())
+    }
+
     async fn send_json(&self, path: &str, body: &serde_json::Value) -> Result<SendResp, String> {
         let auth = self.auth_header().await?;
         let req_body = serde_json::to_string(body).unwrap_or_default();

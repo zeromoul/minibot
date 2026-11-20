@@ -266,7 +266,7 @@ impl Runtime {
                     let text = format!(
                         "⚠️ 工具 {tool} 需要你确认后才会执行：\n回复「confirm {token}」执行，回复「cancel」取消（1 小时内有效）"
                     );
-                    let _ = send_once(&api, &conv, &msg_id, &text).await;
+                    let _ = send_once(&api, &conv, &msg_id, &text, None).await;
                 })
             })
         };
@@ -293,6 +293,10 @@ impl Runtime {
     }
 
     async fn handle_event_inner(&self, ev: &QqEvent) -> AppResult<()> {
+        // 0) 互动事件（按钮点击/快捷菜单/反馈等）：回应 + 回调数据进文本流水线
+        if ev.t == "INTERACTION_CREATE" {
+            return Box::pin(self.handle_interaction(ev)).await;
+        }
         // 1) 只处理群 AT / C2C 事件，解析会话键
         // 群消息全量模式 GROUP_MESSAGE_CREATE：与 @ 模式同 intents 位（1<<25），
         // 但需在 q.qq.com 平台单独申请白名单后才收到该事件；payload 结构与 @ 模式一致。
@@ -700,23 +704,89 @@ impl Runtime {
         Ok(out)
     }
 
-    /// 发送回复：先解析富回复标记（markdown/文件/链接媒体），纯文本走
+    /// 互动事件：PUT /interactions/{id} 回应（type=11 按钮回调 / 12 快捷菜单必须回应，
+    /// 否则客户端一直 loading；同一 interaction_id 只能回应一次）。
+    /// 按钮回调数据（resolved.button_data）作为一条用户消息进入既有文本流水线——
+    /// 点击按钮 = 发一条文本，与文本交互共用限频/确认链/记忆/技能/规划全链路。
+    async fn handle_interaction(&self, ev: &QqEvent) -> AppResult<()> {
+        let d = &ev.d;
+        let iid = d
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let itype = d.get("type").and_then(Value::as_i64).unwrap_or(0);
+        let scene = d.get("scene").and_then(Value::as_str).unwrap_or("");
+        let (conv_id, user_openid) = if scene == "group" {
+            let gid = d.get("group_openid").and_then(Value::as_str).unwrap_or("");
+            let member = d
+                .get("group_member_openid")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            (format!("group:{gid}"), member.to_string())
+        } else {
+            let uid = d.get("user_openid").and_then(Value::as_str).unwrap_or("");
+            (format!("c2c:{uid}"), uid.to_string())
+        };
+        let button_data = d
+            .pointer("/data/resolved/button_data")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        tracing::info!(
+            interaction = %iid, itype, conv = %conv_id, user = %user_openid,
+            data = %crate::logging::truncate(&button_data, 100),
+            "互动事件"
+        );
+        if !iid.is_empty()
+            && let Err(e) = self.api.respond_interaction(&iid, 0).await
+        {
+            warn!("互动回应失败（{e}）");
+        }
+        if matches!(itype, 11 | 12) && !button_data.is_empty() {
+            let mut vd = json!({"content": button_data, "author": {"id": user_openid}});
+            if scene == "group" {
+                vd["group_openid"] =
+                    Value::String(conv_id.trim_start_matches("group:").to_string());
+            } else {
+                vd["user_openid"] = Value::String(user_openid.clone());
+            }
+            let vev = QqEvent {
+                t: if scene == "group" {
+                    "GROUP_AT_MESSAGE_CREATE"
+                } else {
+                    "C2C_MESSAGE_CREATE"
+                }
+                .into(),
+                d: vd,
+                id: format!("BTN:{iid}"),
+                msg_id: String::new(),
+            };
+            return self.handle_event_inner(&vev).await;
+        }
+        Ok(())
+    }
+
+    /// 发送回复：先解析富回复标记（markdown/文件/链接媒体/按钮），纯文本走
     /// group:/c2c: 前缀路由；带 msg_id+msg_seq 走被动窗口（群 60min/单聊 5min），失败重试一次。
     /// 单聊长文本（>600 字符）优先走流式打字机（/stream_messages），失败回退普通分段发送。
     async fn reply(&self, conv_id: &str, msg_id: &str, seg: &str) -> AppResult<()> {
         for action in parse_reply_actions(seg) {
             match action {
-                ReplyAction::Text(t) => self.send_text(conv_id, msg_id, &t).await?,
+                ReplyAction::Text(t, kb) => {
+                    self.send_text(conv_id, msg_id, &t, kb.as_ref()).await?
+                }
                 ReplyAction::Markdown(md) => {
                     if let Err(e) = send_markdown_once(&self.api, conv_id, msg_id, &md).await {
                         tracing::warn!("markdown 发送失败（{e}），回退纯文本");
-                        self.send_text(conv_id, msg_id, &md).await?;
+                        self.send_text(conv_id, msg_id, &md, None).await?;
                     }
                 }
                 ReplyAction::Media { src } => {
                     if let Err(e) = send_media(&self.api, conv_id, msg_id, &src).await {
                         tracing::warn!("媒体发送失败（{e}）");
-                        self.send_text(conv_id, msg_id, &format!("（媒体发送失败：{e}）"))
+                        self.send_text(conv_id, msg_id, &format!("（媒体发送失败：{e}）"), None)
                             .await?;
                     }
                 }
@@ -725,9 +795,16 @@ impl Runtime {
         Ok(())
     }
 
-    /// 纯文本发送：单聊长文本流式优先，失败回退分段重试。
-    async fn send_text(&self, conv_id: &str, msg_id: &str, seg: &str) -> AppResult<()> {
-        if let Some(target) = conv_id.strip_prefix("c2c:")
+    /// 纯文本发送：单聊长文本流式优先（带按钮时跳过流式），失败回退分段重试。
+    async fn send_text(
+        &self,
+        conv_id: &str,
+        msg_id: &str,
+        seg: &str,
+        kb: Option<&Value>,
+    ) -> AppResult<()> {
+        if kb.is_none()
+            && let Some(target) = conv_id.strip_prefix("c2c:")
             && !msg_id.is_empty()
             && seg.chars().count() > 600
         {
@@ -740,7 +817,7 @@ impl Runtime {
             }
         }
         for attempt in 0..2 {
-            match send_once(&self.api, conv_id, msg_id, seg).await {
+            match send_once(&self.api, conv_id, msg_id, seg, kb).await {
                 Ok(_) => return Ok(()),
                 Err(e) if attempt == 0 => {
                     warn!("发送失败（{e}），500ms 后重试一次");
@@ -757,7 +834,13 @@ impl Runtime {
 static SEND_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// 单次发送（无重试）：reply 的重试层与 confirm 提示共用。
-async fn send_once(api: &QqApi, conv_id: &str, msg_id: &str, seg: &str) -> AppResult<()> {
+async fn send_once(
+    api: &QqApi,
+    conv_id: &str,
+    msg_id: &str,
+    seg: &str,
+    kb: Option<&Value>,
+) -> AppResult<()> {
     use std::sync::atomic::Ordering;
     let passive = !msg_id.is_empty();
     let seq = SEND_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
@@ -768,6 +851,7 @@ async fn send_once(api: &QqApi, conv_id: &str, msg_id: &str, seg: &str) -> AppRe
         msg_id: passive.then(|| msg_id.to_string()),
         msg_seq: Some(seq),
         media: None,
+        keyboard: kb.cloned(),
     };
     let res = if let Some(target) = conv_id.strip_prefix("group:") {
         api.send_group(target, &msg).await
@@ -783,9 +867,12 @@ async fn send_once(api: &QqApi, conv_id: &str, msg_id: &str, seg: &str) -> AppRe
 /// 富回复动作：LLM 回复文本中的标记由 reply() 解析成真实发送行为。
 #[derive(Debug, PartialEq)]
 pub enum ReplyAction {
-    Text(String),
+    /// 纯文本段，可携带内嵌按钮键盘（None=无按钮）
+    Text(String, Option<Value>),
     Markdown(String),
-    Media { src: String },
+    Media {
+        src: String,
+    },
 }
 
 /// 解析回复标记：`<<<markdown>>>…<<<</markdown>>>`（富文本）、
@@ -796,9 +883,10 @@ fn parse_reply_actions(seg: &str) -> Vec<ReplyAction> {
     const MD_CLOSE: &str = "<<<</markdown>>>";
     let mut out: Vec<ReplyAction> = Vec::new();
     let mut pending = String::new();
-    let flush = |out: &mut Vec<ReplyAction>, pending: &mut String| {
+    let mut pending_kb: Option<Value> = None;
+    let flush = |out: &mut Vec<ReplyAction>, pending: &mut String, kb: &mut Option<Value>| {
         if !pending.trim().is_empty() {
-            out.push(ReplyAction::Text(pending.trim().to_string()));
+            out.push(ReplyAction::Text(pending.trim().to_string(), kb.take()));
             pending.clear();
         }
     };
@@ -811,7 +899,7 @@ fn parse_reply_actions(seg: &str) -> Vec<ReplyAction> {
         if after.starts_with(MD_OPEN)
             && let Some(end) = after.find(MD_CLOSE)
         {
-            flush(&mut out, &mut pending);
+            flush(&mut out, &mut pending, &mut pending_kb);
             out.push(ReplyAction::Markdown(
                 after[MD_OPEN.len()..end].trim().to_string(),
             ));
@@ -824,10 +912,24 @@ fn parse_reply_actions(seg: &str) -> Vec<ReplyAction> {
                 .strip_prefix("file:")
                 .or_else(|| inner.strip_prefix("url:"))
             {
-                flush(&mut out, &mut pending);
+                flush(&mut out, &mut pending, &mut pending_kb);
                 out.push(ReplyAction::Media {
                     src: src.trim().to_string(),
                 });
+                buf = &after[end + 3..];
+                continue;
+            }
+            if let Some(spec) = inner.strip_prefix("buttons:") {
+                // 按钮键盘：优先附着到前文（"结果<<<buttons:..>>>"最常见）；
+                // 标记在文本前时挂到 pending，附着到下一段文本
+                if let Some(kb) = build_keyboard(spec) {
+                    if !pending.trim().is_empty() {
+                        out.push(ReplyAction::Text(pending.trim().to_string(), Some(kb)));
+                        pending.clear();
+                    } else if pending_kb.is_none() {
+                        pending_kb = Some(kb);
+                    }
+                }
                 buf = &after[end + 3..];
                 continue;
             }
@@ -840,11 +942,45 @@ fn parse_reply_actions(seg: &str) -> Vec<ReplyAction> {
         }
     }
     pending.push_str(buf);
-    flush(&mut out, &mut pending);
+    flush(&mut out, &mut pending, &mut pending_kb);
     if out.is_empty() {
-        out.push(ReplyAction::Text(seg.to_string()));
+        out.push(ReplyAction::Text(seg.to_string(), None));
     }
     out
+}
+
+/// 构建内嵌键盘（官方长形式）。按钮统一用 type=1 回调：点击产生 INTERACTION_CREATE，
+/// resolved.button_data=按钮文字，由 runtime 当作一条用户消息进入流水线。
+/// spec 形如 "签到|查积分;;帮助|菜单"；行以 ";;" 分隔、列以 "|" 分隔。
+fn build_keyboard(spec: &str) -> Option<Value> {
+    let rows: Vec<Vec<&str>> = spec
+        .split(";;")
+        .map(|r| {
+            r.split('|')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .filter(|v: &Vec<&str>| !v.is_empty())
+        .take(5) // 官方建议 ≤5 行
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let rows_v: Vec<Value> = rows
+        .iter()
+        .enumerate()
+        .map(|(ri, cols)| {
+            json!({
+                "buttons": cols.iter().take(8).enumerate().map(|(ci, label)| json!({
+                    "id": format!("b{ri}_{ci}"),
+                    "render_data": {"label": label, "style": 1},
+                    "action": {"type": 1, "permission": {"type": 2}, "data": label},
+                })).collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    Some(json!({"content": {"rows": rows_v}}))
 }
 
 /// 按扩展名嗅探 QQ 素材 file_type：1 图片 / 2 视频 / 3 语音 / 4 其他文件。
@@ -876,6 +1012,7 @@ async fn send_markdown_once(api: &QqApi, conv_id: &str, msg_id: &str, md: &str) 
         msg_id: passive.then(|| msg_id.to_string()),
         msg_seq: Some(seq),
         media: None,
+        keyboard: None,
     };
     let res = if let Some(t) = conv_id.strip_prefix("group:") {
         api.send_group(t, &msg).await
@@ -922,6 +1059,7 @@ async fn send_media(api: &QqApi, conv_id: &str, msg_id: &str, src: &str) -> AppR
         msg_seq: Some(seq),
         media: Some(json!({"file_info": fi})),
         markdown: None,
+        keyboard: None,
     };
     let res = if is_group {
         api.send_group(target, &msg).await
@@ -1201,7 +1339,7 @@ mod reply_action_tests {
     #[test]
     fn parse_plain_text_passthrough() {
         let acts = parse_reply_actions("你好呀");
-        assert_eq!(acts, vec![ReplyAction::Text("你好呀".into())]);
+        assert_eq!(acts, vec![ReplyAction::Text("你好呀".into(), None)]);
     }
 
     #[test]
@@ -1209,16 +1347,16 @@ mod reply_action_tests {
         let seg = "这是说明文字\n<<<markdown>>># 标题\n**加粗**<<<</markdown>>>\n然后发个文件 <<<file:sandbox/报告.pdf>>> 完毕";
         let acts = parse_reply_actions(seg);
         assert_eq!(acts.len(), 5);
-        assert_eq!(acts[0], ReplyAction::Text("这是说明文字".into()));
+        assert_eq!(acts[0], ReplyAction::Text("这是说明文字".into(), None));
         assert_eq!(acts[1], ReplyAction::Markdown("# 标题\n**加粗**".into()));
-        assert_eq!(acts[2], ReplyAction::Text("然后发个文件".into()));
+        assert_eq!(acts[2], ReplyAction::Text("然后发个文件".into(), None));
         assert_eq!(
             acts[3],
             ReplyAction::Media {
                 src: "sandbox/报告.pdf".into()
             }
         );
-        assert_eq!(acts[4], ReplyAction::Text("完毕".into()));
+        assert_eq!(acts[4], ReplyAction::Text("完毕".into(), None));
     }
 
     #[test]
@@ -1231,7 +1369,40 @@ mod reply_action_tests {
             }]
         );
         let acts2 = parse_reply_actions("a <<<notamark>>> b");
-        assert_eq!(acts2, vec![ReplyAction::Text("a <<<notamark>>> b".into())]);
+        assert_eq!(
+            acts2,
+            vec![ReplyAction::Text("a <<<notamark>>> b".into(), None)]
+        );
+    }
+
+    #[test]
+    fn buttons_marker_attaches_keyboard_to_next_text() {
+        let acts = parse_reply_actions("签到成功！<<<buttons:签到|查积分;;帮助|菜单>>>");
+        assert_eq!(acts.len(), 1);
+        match &acts[0] {
+            ReplyAction::Text(t, Some(kb)) => {
+                assert_eq!(t, "签到成功！");
+                let rows = kb
+                    .pointer("/content/rows")
+                    .and_then(Value::as_array)
+                    .unwrap();
+                assert_eq!(rows.len(), 2);
+                let b0 = &rows[0]["buttons"][0];
+                assert_eq!(b0["render_data"]["label"], "签到");
+                assert_eq!(b0["action"]["type"], 1); // 回调按钮
+                assert_eq!(b0["action"]["data"], "签到");
+            }
+            other => panic!("期望 Text+键盘，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn buttons_before_text_reattaches_to_following_text() {
+        let acts = parse_reply_actions("<<<buttons:确认;;取消>>> 操作完成。");
+        match &acts[0] {
+            ReplyAction::Text(_, Some(_)) => {}
+            other => panic!("键盘应附着到后续文本，实际 {other:?}"),
+        }
     }
 
     #[test]
