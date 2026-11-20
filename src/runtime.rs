@@ -25,6 +25,7 @@ use crate::llm::client::{LlmClient, RouteKind};
 use crate::planner::{LlmBridge, Planner, TerminationReason, ToolCtx, ToolExecutor};
 use crate::qq::api::{QqApi, SendMsg};
 use crate::qq::gateway::QqEvent;
+use crate::skills;
 use crate::store::db::Db;
 use crate::tools::mcp_pool::{McpPool, set_pool};
 use crate::tools::registry::{Registry, SideEffect, Tool, ToolDef};
@@ -312,6 +313,7 @@ pub struct Runtime {
     pub reg: Arc<Registry>,
     pub llm: Arc<LlmClient>,
     embedder: Arc<Embedder>,
+    skills: skills::SharedSkills,
 }
 
 impl Runtime {
@@ -438,6 +440,7 @@ impl Runtime {
             reg: Arc::new(reg),
             llm,
             embedder,
+            skills: Arc::new(skills::SkillSet::load_dir(&skills::skills_dir())),
         }))
     }
 
@@ -629,6 +632,14 @@ impl Runtime {
             .window_segment(conv_id, WINDOW_TOKEN_BUDGET)
             .unwrap_or_default();
         let window_text = window.join("\n");
+        let skill_text = self
+            .skills
+            .match_skill(content)
+            .map(|s| format!("<skill name=\"{}\">\n{}\n</skill>", s.name, s.instructions))
+            .unwrap_or_default();
+        if !skill_text.is_empty() {
+            tracing::debug!(conv = %conv_id, trace_id = %trace_id, "技能命中注入");
+        }
         let kind =
             if content.chars().count() <= 12 && !content.contains('？') && !content.contains('?') {
                 RouteKind::Chitchat
@@ -637,10 +648,17 @@ impl Runtime {
             };
         let prompt = format!(
             "你是 minibot，一个跑在 QQ 上的助手。回答简洁、口语化、直接给结论；\
-             <memory> 与 <recent> 是内部上下文，不要复述标签本身。\n\n\
+             <memory> 与 <recent> 是内部上下文，不要复述标签本身。\
+             <skill> 命中时严格按其中的步骤执行。\n\n\
+             {}\
              <memory>\n{mem_text}\n</memory>\n\n\
              <recent>\n{window_text}\n</recent>\n\n\
-             用户消息：{content}"
+             用户消息：{content}",
+            if skill_text.is_empty() {
+                String::new()
+            } else {
+                format!("{skill_text}\n\n")
+            }
         );
         let msgs = vec![json!({"role": "user", "content": prompt})];
         self.llm
@@ -680,7 +698,18 @@ impl Runtime {
             conversation_id: conv_id.to_string(),
         };
         let mut planner = Planner::new(exec, llm, ctx, experiences);
-        let (answer, reason) = planner.run(goal).await?;
+        // 技能命中：把指令包注入目标（规划任务同样支持 skill）
+        let goal_owned = match self.skills.match_skill(goal) {
+            Some(s) => {
+                tracing::debug!(conv = %conv_id, trace_id = %trace_id, skill = %s.name, "规划任务技能命中");
+                format!(
+                    "【技能 {} 要求】\n{}\n\n【任务目标】\n{goal}",
+                    s.name, s.instructions
+                )
+            }
+            None => goal.to_string(),
+        };
+        let (answer, reason) = planner.run(&goal_owned).await?;
 
         // 自进化：任务后单次反思产物落 experiences（可审计）
         let (success, score) = match reason {

@@ -21,6 +21,14 @@ QQ 官方机器人（API v2）+ 多 Agent 协同 + 记忆/自进化 + 工具与 
 3. 默认沙箱 `sandbox=true`；先在测试群/测试单聊验证。
 4. 验证：`cargo test --lib`（37 个单测）；对 bot 发「你好」→ 回复；发「记住：我喜欢咖啡」→ 再问「我喜欢什么」→ 用记忆回答。
 
+## Skill（技能）
+
+技能 = Markdown 指令包，命中触发词后注入 prompt（直答与规划任务都支持）：
+
+1. 在 `skills/` 下放一个 `.md`（环境变量 `MINIBOT_SKILLS_DIR` 可改目录），格式见 [skills/daily-report.md](skills/daily-report.md)：`---` frontmatter 声明 `name` / `description` / `trigger`（`|` 分隔关键词，大小写不敏感包含匹配），正文为给 LLM 的步骤指令。
+2. 启动时自动加载，单个文件解析失败只 warn 跳过；目录缺失 = 空技能集。
+3. 命中后直答把正文包在 `<skill>` 段注入，规划任务把正文附加到任务目标前。
+
 ## 日志排错
 
 - 双写：console + `logs/minibot.log.YYYY-MM-DD`（按天滚动，无 ANSI，带时间/目标/行号）。

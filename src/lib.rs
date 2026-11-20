@@ -12,5 +12,6 @@ pub mod logging;
 pub mod planner;
 pub mod qq;
 pub mod runtime;
+pub mod skills;
 pub mod store;
 pub mod tools;
