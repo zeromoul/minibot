@@ -363,6 +363,54 @@ impl AgentStore {
         Ok(n > 0)
     }
 
+    /// 消息保留期清除：已投递信封按保留天数删；未投递且超过宽限期的死信一并删。
+    /// 返回删除行数。由 maintenance_loop 周期调用，防 agent_messages 无限膨胀。
+    pub fn purge_messages(
+        &self,
+        delivered_keep_days: i64,
+        undelivered_grace_days: i64,
+    ) -> Result<usize, AppError> {
+        let now = Db::now_ms();
+        let conn = self.db.lock();
+        let delivered_cut = now - delivered_keep_days * 86_400_000;
+        let undelivered_cut = now - undelivered_grace_days * 86_400_000;
+        let n1 = conn
+            .execute(
+                "DELETE FROM agent_messages WHERE delivered=1 AND created_ts < ?1",
+                rusqlite::params![delivered_cut],
+            )
+            .map_err(|e| AppError::db(format!("purge_messages delivered: {e}")))?;
+        let n2 = conn
+            .execute(
+                "DELETE FROM agent_messages WHERE delivered=0 AND created_ts < ?1",
+                rusqlite::params![undelivered_cut],
+            )
+            .map_err(|e| AppError::db(format!("purge_messages undelivered: {e}")))?;
+        Ok(n1 + n2)
+    }
+
+    /// 终结任务保留期清除：Completed/Failed/Cancelled/Orphaned 且 updated_ts 超过
+    /// 保留期的任务连同其 plan_nodes 一起删。返回删除任务数。
+    pub fn purge_tasks(&self, keep_days: i64) -> Result<usize, AppError> {
+        let cut = Db::now_ms() - keep_days * 86_400_000;
+        let conn = self.db.lock();
+        conn.execute(
+            "DELETE FROM plan_nodes WHERE task_key IN (
+                SELECT task_key FROM tasks
+                 WHERE status IN ('Completed','Failed','Cancelled','Orphaned') AND updated_ts < ?1)",
+            rusqlite::params![cut],
+        )
+        .map_err(|e| AppError::db(format!("purge_tasks plan_nodes: {e}")))?;
+        let n = conn
+            .execute(
+                "DELETE FROM tasks
+                  WHERE status IN ('Completed','Failed','Cancelled','Orphaned') AND updated_ts < ?1",
+                rusqlite::params![cut],
+            )
+            .map_err(|e| AppError::db(format!("purge_tasks: {e}")))?;
+        Ok(n)
+    }
+
     /// reap_orphans：租约过期的非终态任务 → Orphaned（由 Supervisor 周期调用）。
     pub fn reap_orphans(&self) -> Result<Vec<String>, AppError> {
         let now = Db::now_ms();
@@ -643,6 +691,33 @@ mod tests {
                 .transition("t1", rev, TaskStatus::Completed, None, None, None)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn purge_messages_and_tasks() {
+        let (_p, db) = tmp_db();
+        let sup = Supervisor::new(db, "supervisor");
+        let payload = DispatchPayload {
+            goal: "g".into(),
+            context_refs: vec![],
+            tool_allowlist: vec![],
+            write_scope: vec![],
+            budget: Budget::default(),
+        };
+        sup.dispatch("t1", "t", "g", &payload, "worker-1", "c1", "tr1")
+            .unwrap();
+        // 未投递信封：宽限 1 天 → 存活；delivered 保留 0 天（无已投递）→ 删 0 条
+        assert_eq!(sup.store.purge_messages(0, 1).unwrap(), 0);
+        // 投递后：delivered=1，保留 0 天 → 全删
+        sup.store.fetch_inbox("worker-1", 10).unwrap();
+        assert_eq!(sup.store.purge_messages(0, 1).unwrap(), 1);
+        // 终结任务：keep_days=-1（cut 在未来）→ 删除 t1 + plan_nodes
+        let (rev, _, _) = sup.store.get_task("t1").unwrap().unwrap();
+        sup.store
+            .transition("t1", rev, TaskStatus::Cancelled, None, None, None)
+            .unwrap();
+        assert_eq!(sup.store.purge_tasks(-1).unwrap(), 1);
+        assert!(sup.store.get_task("t1").unwrap().is_none());
     }
 
     #[test]

@@ -893,6 +893,7 @@ impl Runtime {
 pub async fn maintenance_loop(db: Arc<Db>, cfg: Arc<Config>, supervisor: Supervisor) {
     let mut reap = tokio::time::interval(crate::agent::REAP_INTERVAL);
     let mut forget = tokio::time::interval(Duration::from_secs(600));
+    let mut purge = tokio::time::interval(Duration::from_secs(3600));
     loop {
         tokio::select! {
             _ = reap.tick() => {
@@ -909,6 +910,22 @@ pub async fn maintenance_loop(db: Arc<Db>, cfg: Arc<Config>, supervisor: Supervi
                     }
                     Ok(_) => {}
                     Err(e) => warn!("sweep_forget 失败: {e}"),
+                }
+            }
+            _ = purge.tick() => {
+                // 消息/任务保留期清除：防 agent_messages 与 tasks 表无限膨胀。
+                match supervisor.store.purge_messages(
+                    cfg.memory.msg_retention_days as i64,
+                    (cfg.memory.msg_retention_days as i64).min(3),
+                ) {
+                    Ok(n) if n > 0 => info!("信封清除: {n} 条"),
+                    Ok(_) => {}
+                    Err(e) => warn!("purge_messages 失败: {e}"),
+                }
+                match supervisor.store.purge_tasks(cfg.memory.task_retention_days as i64) {
+                    Ok(n) if n > 0 => info!("终结任务清除: {n} 个"),
+                    Ok(_) => {}
+                    Err(e) => warn!("purge_tasks 失败: {e}"),
                 }
             }
         }

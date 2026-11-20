@@ -99,6 +99,12 @@ pub struct MemCfg {
     /// 遗忘评分半衰期（小时）
     #[serde(default = "d_half_life")]
     pub forget_half_life_hours: f64,
+    /// 已投递 Agent 信封保留天数（超过即清除，防 agent_messages 无限膨胀）
+    #[serde(default = "d_msg_retention")]
+    pub msg_retention_days: u32,
+    /// 已终结任务保留天数（tasks+plan_nodes，超过即清除）
+    #[serde(default = "d_task_retention")]
+    pub task_retention_days: u32,
     #[serde(default = "d_dbpath")]
     pub db_path: String,
 }
@@ -108,6 +114,8 @@ impl Default for MemCfg {
             short_max_msgs: d_short_max(),
             summarize_at_ratio: d_summ_ratio(),
             long_max_items: d_lt_max(),
+            msg_retention_days: d_msg_retention(),
+            task_retention_days: d_task_retention(),
             forget_half_life_hours: d_half_life(),
             db_path: d_dbpath(),
         }
@@ -223,6 +231,12 @@ fn d_half_life() -> f64 {
 } // 7 天
 fn d_dbpath() -> String {
     "minibot.db".into()
+}
+fn d_msg_retention() -> u32 {
+    7
+}
+fn d_task_retention() -> u32 {
+    30
 }
 fn d_max_steps() -> usize {
     12

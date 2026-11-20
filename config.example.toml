@@ -27,6 +27,8 @@ summarize_at_ratio = 0.75
 long_max_items = 5000          # 长期记忆容量上限（超出按遗忘评分归档）
 forget_half_life_hours = 168.0 # 遗忘评分半衰期：7 天
 db_path = "minibot.db"
+msg_retention_days = 7          # 已投递 Agent 信封保留天数（超期清除）
+task_retention_days = 30        # 已终结任务保留天数（tasks+plan_nodes 超期清除）
 
 [agent]
 max_react_steps = 8
