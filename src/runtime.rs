@@ -268,7 +268,7 @@ impl Runtime {
                     let text = format!(
                         "⚠️ 工具 {tool} 需要你确认后才会执行：\n回复「confirm {token}」执行，回复「cancel」取消（1 小时内有效）"
                     );
-                    let _ = send_once(&api, &conv, &msg_id, &text).await;
+                    let _ = send_once(&api, &conv, &msg_id, &text, false).await;
                 })
             })
         };
@@ -347,6 +347,7 @@ impl Runtime {
                     &conv_id,
                     &ev.msg_id,
                     "你还没有接入本机器人的权限，请联系管理员将你的 openid 加入 allow_from。",
+                    false,
                 )
                 .await;
             }
@@ -446,7 +447,14 @@ impl Runtime {
 
         // 4.2) 收到即回执（nanobot ackMessage 同款）：LLM 延迟期间先给用户反馈
         if !self.cfg.qq.ack_message.is_empty() {
-            let _ = send_once(&self.api, &conv_id, &msg_id, &self.cfg.qq.ack_message).await;
+            let _ = send_once(
+                &self.api,
+                &conv_id,
+                &msg_id,
+                &self.cfg.qq.ack_message,
+                false,
+            )
+            .await;
         }
 
         // 4.5) 确认链短路：confirm <码> / confirm / cancel —— 在 LLM 之前处理
@@ -999,7 +1007,8 @@ impl Runtime {
             }
         }
         for attempt in 0..2 {
-            match send_once(&self.api, conv_id, msg_id, seg).await {
+            let use_md = self.cfg.qq.msg_format.eq_ignore_ascii_case("markdown");
+            match send_once(&self.api, conv_id, msg_id, seg, use_md).await {
                 Ok(_) => return Ok(()),
                 Err(e) if attempt == 0 => {
                     warn!("发送失败（{e}），500ms 后重试一次");
@@ -1019,18 +1028,38 @@ const REPLY_PROTOCOL: &str = "回复必须输出一段 JSON：{\"text\":\"给用
 static SEND_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// 单次发送（无重试）：reply 的重试层与 confirm 提示共用。
-async fn send_once(api: &QqApi, conv_id: &str, msg_id: &str, seg: &str) -> AppResult<()> {
+async fn send_once(
+    api: &QqApi,
+    conv_id: &str,
+    msg_id: &str,
+    seg: &str,
+    use_markdown: bool,
+) -> AppResult<()> {
     use std::sync::atomic::Ordering;
     let passive = !msg_id.is_empty();
     let seq = SEND_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    let msg = SendMsg {
-        markdown: None,
-        msg_type: 0,
-        content: Some(seg.to_string()),
-        msg_id: passive.then(|| msg_id.to_string()),
-        msg_seq: Some(seq),
-        media: None,
-        keyboard: None,
+    // nanobot 同款：markdown 开关是部署者配置（[qq] msg_format），模型无感；
+    // msg_type=2 时正文放 markdown.content，content 必须为空。
+    let msg = if use_markdown {
+        SendMsg {
+            msg_type: 2,
+            content: None,
+            markdown: Some(serde_json::json!({"content": seg})),
+            msg_id: passive.then(|| msg_id.to_string()),
+            msg_seq: Some(seq),
+            media: None,
+            keyboard: None,
+        }
+    } else {
+        SendMsg {
+            msg_type: 0,
+            content: Some(seg.to_string()),
+            msg_id: passive.then(|| msg_id.to_string()),
+            msg_seq: Some(seq),
+            media: None,
+            markdown: None,
+            keyboard: None,
+        }
     };
     let res = if let Some(target) = conv_id.strip_prefix("group:") {
         api.send_group(target, &msg).await

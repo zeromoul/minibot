@@ -43,6 +43,9 @@ pub struct QqCfg {
     /// 用户白名单（openid）；空 = 允许所有人。未授权：C2C 回提示、群静默。
     #[serde(default)]
     pub allow_from: Vec<String>,
+    /// 文本回复格式：plain = msg_type 0 纯文本；markdown = msg_type 2 富文本（需平台权限）
+    #[serde(default)]
+    pub msg_format: String,
     /// 收到消息即回执的提示语；空 = 关闭（nanobot ackMessage 同款）
     #[serde(default = "d_ack")]
     pub ack_message: String,
@@ -65,6 +68,7 @@ impl Default for QqCfg {
             intents: d_intents(),
             heartbeat_ms: d_heartbeat(),
             allow_from: Vec::new(),
+            msg_format: String::new(),
             ack_message: d_ack(),
             media_dir: d_media_dir(),
         }
