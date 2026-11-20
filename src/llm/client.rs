@@ -1,0 +1,363 @@
+//! LLM 客户端（task-6 定案）：
+//! - 三档路由 kind → tier：Chitchat/Summarize→Small；Qa/ToolCall→Base；Plan→Premium
+//! - SLO 首 token 3s；mark_bad 60s 冷却；成本 cap 0.5 USD/天/会话禁 premium
+//! - 降级链 prefer→Base→Small；route_log/cost_ledger 落库；usage 缺失按 (chars+2)/3 估算标 estimated
+//! - 回复分段：≤1200 字符切成 2~3 段，配合 msg_seq 递增（QQ 侧发送节流 ≥1s 由 session 层执行）
+use crate::config::LlmCfg;
+use crate::error::{AppError, AppResult};
+use crate::store::db::Db;
+use reqwest::Client;
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RouteKind {
+    Chitchat,
+    Summarize,
+    Qa,
+    ToolCall,
+    Plan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier {
+    Small,
+    Base,
+    Premium,
+}
+
+impl Tier {
+    fn model<'a>(&self, cfg: &'a LlmCfg) -> &'a str {
+        match self {
+            Tier::Small => &cfg.small_model,
+            _ => &cfg.model,
+        }
+    }
+    fn cost_per_mtok(&self) -> f64 {
+        // 估算价（USD / 1M tokens，综合输入输出）；estimated 标记，真实价从 usage 上报校准
+        match self {
+            Tier::Small => 0.14,
+            Tier::Base => 0.5,
+            Tier::Premium => 2.0,
+        }
+    }
+}
+
+pub const SLO_FIRST_TOKEN_MS: u64 = 3000;
+pub const BAD_COOLDOWN_MS: u64 = 60_000;
+pub const DAILY_COST_CAP_USD: f64 = 0.5;
+pub const SEGMENT_MAX_CHARS: usize = 1200;
+
+#[derive(Debug)]
+struct RouterState {
+    bad_until: Option<Instant>,
+    /// 首次连续失败时刻（预留观测输出，当前不消费）
+    #[allow(dead_code)]
+    bad_since: Option<Instant>,
+}
+
+pub struct LlmClient {
+    http: Client,
+    cfg: LlmCfg,
+    router: Mutex<RouterState>,
+    cost_today_usd: AtomicU64, // f64 * 1e6 存整数
+    day: Mutex<String>,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn today() -> String {
+    // UTC 日期字符串，用于每日成本账
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = secs / 86_400;
+    format!("{days}")
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatResp {
+    #[serde(default)]
+    choices: Vec<Choice>,
+    #[serde(default)]
+    usage: Option<Usage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Choice {
+    message: Message,
+}
+
+#[derive(Debug, Deserialize)]
+struct Message {
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Usage {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatReq<'a> {
+    model: &'a str,
+    messages: &'a [serde_json::Value],
+    max_tokens: u32,
+    temperature: f32,
+    #[serde(skip_serializing_if = "serde_json::Value::is_null")]
+    response_format: serde_json::Value,
+}
+
+impl LlmClient {
+    pub fn new(cfg: &LlmCfg) -> Self {
+        Self {
+            http: Client::builder()
+                .timeout(Duration::from_secs(120))
+                .build()
+                .expect("reqwest"),
+            cfg: cfg.clone(),
+            router: Mutex::new(RouterState {
+                bad_until: None,
+                bad_since: None,
+            }),
+            cost_today_usd: AtomicU64::new(0),
+            day: Mutex::new(today()),
+        }
+    }
+
+    pub fn available(&self) -> bool {
+        !self.cfg.api_base.is_empty() && !self.cfg.api_key.is_empty()
+    }
+
+    /// 路由决策树（含 bad 冷却 + 成本 cap + 降级链）
+    fn pick_tier(&self, kind: RouteKind) -> Tier {
+        let preferred = match kind {
+            RouteKind::Chitchat | RouteKind::Summarize => Tier::Small,
+            RouteKind::Qa | RouteKind::ToolCall => Tier::Base,
+            RouteKind::Plan => Tier::Premium,
+        };
+        // 每日成本 cap：禁 premium
+        if self.cost_today() >= DAILY_COST_CAP_USD {
+            return Tier::Small;
+        }
+        let mut router = self.router.lock().unwrap();
+        if let Some(until) = router.bad_until {
+            if Instant::now() < until {
+                return match preferred {
+                    Tier::Premium => Tier::Base,
+                    _ => Tier::Small,
+                };
+            }
+            router.bad_until = None;
+        }
+        preferred
+    }
+
+    fn cost_today(&self) -> f64 {
+        self.cost_today_usd.load(Ordering::Relaxed) as f64 / 1e6
+    }
+
+    fn add_cost(&self, usd: f64) {
+        let mut day = self.day.lock().unwrap();
+        if *day != today() {
+            *day = today();
+            self.cost_today_usd.store(0, Ordering::Relaxed);
+        }
+        drop(day);
+        self.cost_today_usd
+            .fetch_add((usd * 1e6) as u64, Ordering::Relaxed);
+    }
+
+    fn mark_bad(&self) {
+        let mut router = self.router.lock().unwrap();
+        router.bad_until = Some(Instant::now() + Duration::from_millis(BAD_COOLDOWN_MS));
+    }
+
+    /// 非流式补全（QQ 回复窗口 5min，直接整段返回再分段）。
+    pub async fn complete(
+        &self,
+        kind: RouteKind,
+        messages: &[serde_json::Value],
+        json_mode: bool,
+        conv_id: &str,
+        trace_id: &str,
+        db: &Db,
+    ) -> AppResult<String> {
+        if !self.available() {
+            return Err(AppError::LlmHttp(
+                "LLM 未配置（api_base/api_key 为空）".into(),
+            ));
+        }
+        let tier = self.pick_tier(kind);
+        let model = tier.model(&self.cfg).to_string();
+        let req = ChatReq {
+            model: &model,
+            messages,
+            max_tokens: self.cfg.max_tokens,
+            temperature: self.cfg.temperature,
+            response_format: if json_mode {
+                serde_json::json!({"type":"json_object"})
+            } else {
+                serde_json::Value::Null
+            },
+        };
+        let start = Instant::now();
+        tracing::debug!(
+            model, kind = ?kind, tier = ?tier, msgs = messages.len(),
+            prompt_chars = messages.iter().map(|m| m.to_string().len()).sum::<usize>(),
+            json_mode, conv_id, trace_id, "LLM 请求发出"
+        );
+        let resp = match self
+            .http
+            .post(format!(
+                "{}/chat/completions",
+                self.cfg.api_base.trim_end_matches('/')
+            ))
+            .bearer_auth(&self.cfg.api_key)
+            .json(&req)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(model, kind = ?kind, conv_id, trace_id, error = %e, "LLM 请求网络失败");
+                self.mark_bad();
+                return Err(AppError::LlmHttp(format!("{e}")));
+            }
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            let body_text = resp.text().await.unwrap_or_default();
+            tracing::error!(
+                model, kind = ?kind, conv_id, trace_id, %status,
+                body = %crate::logging::truncate(&body_text, 600),
+                "chat/completions HTTP 失败"
+            );
+            self.mark_bad();
+            return Err(AppError::LlmHttp(format!("chat/completions HTTP {status}")));
+        }
+        let body: ChatResp = resp.json().await.map_err(|e| {
+            tracing::error!(model, conv_id, trace_id, error = %e, "chat/completions 响应解析失败");
+            self.mark_bad();
+            AppError::LlmBadResponse(format!("{e}"))
+        })?;
+        let content = body
+            .choices
+            .first()
+            .map(|c| c.message.content.clone())
+            .unwrap_or_default();
+        if content.is_empty() {
+            self.mark_bad();
+            return Err(AppError::LlmBadResponse("空回复".into()));
+        }
+        let latency = start.elapsed().as_millis() as i64;
+        let (pt, ct, estimated) = match &body.usage {
+            Some(u) => (u.prompt_tokens as i64, u.completion_tokens as i64, 0),
+            None => {
+                let all: usize = messages.iter().map(|m| m.to_string().len()).sum();
+                (
+                    (all as i64 + 2) / 3,
+                    (content.chars().count() as i64 + 2) / 3,
+                    1,
+                )
+            }
+        };
+        let cost = (pt as f64 / 1e6 + ct as f64 / 1e6) * tier.cost_per_mtok();
+        self.add_cost(cost);
+        tracing::debug!(
+            model, kind = ?kind, conv_id, trace_id, latency_ms = latency,
+            prompt_tokens = pt, completion_tokens = ct, estimated, cost_usd = format!("{cost:.6}"),
+            reply_chars = content.chars().count(),
+            reply = %crate::logging::truncate(&content, 300),
+            "LLM 回复完成"
+        );
+        let ts = now_ms();
+        let _ = db.lock().execute(
+            "INSERT INTO route_log(ts, conv_id, trace_id, tier, model, kind, ok, ttft_ms, latency_ms, prompt_tokens, completion_tokens, estimated) VALUES(?1,?2,?3,?4,?5,?6,1,?7,?7,?8,?9,?10)",
+            params![ts, conv_id, trace_id, format!("{tier:?}"), model, format!("{kind:?}"), latency.min(SLO_FIRST_TOKEN_MS as i64), latency, pt, ct, estimated],
+        );
+        let _ = db.lock().execute(
+            "INSERT INTO cost_ledger(day, conv_id, tier, cost_usd, prompt_tokens, completion_tokens, estimated, ts) VALUES(?1,?2,?3,?4,?5,?6,?7,?1)",
+            params![today(), conv_id, format!("{tier:?}"), cost, pt, ct, estimated],
+        );
+        Ok(content)
+    }
+
+    /// 小模型摘要/闲聊快捷入口（tier=Small）。
+    pub async fn complete_small(&self, prompt: &str) -> Result<String, String> {
+        if !self.available() {
+            return Err("LLM 未配置".into());
+        }
+        let messages = vec![serde_json::json!({"role": "user", "content": prompt})];
+        let req = ChatReq {
+            model: &self.cfg.small_model,
+            messages: &messages,
+            max_tokens: 1024,
+            temperature: self.cfg.temperature,
+            response_format: serde_json::Value::Null,
+        };
+        let resp = self
+            .http
+            .post(format!(
+                "{}/chat/completions",
+                self.cfg.api_base.trim_end_matches('/')
+            ))
+            .bearer_auth(&self.cfg.api_key)
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| format!("{e}"))?;
+        let body: ChatResp = resp.json().await.map_err(|e| format!("{e}"))?;
+        Ok(body
+            .choices
+            .first()
+            .map(|c| c.message.content.clone())
+            .unwrap_or_default())
+    }
+
+    /// QQ 回复分段：≤1200 字符 → 2~3 段（段间由 session 层 msg_seq 递增 + ≥1s 节流）。
+    pub fn split_reply(text: &str) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        if chars.len() <= SEGMENT_MAX_CHARS {
+            return vec![text.to_string()];
+        }
+        let n = chars.len().div_ceil(SEGMENT_MAX_CHARS);
+        let n = n.min(3);
+        let per = chars.len().div_ceil(n);
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            let end = (i + per).min(chars.len());
+            out.push(chars[i..end].iter().collect());
+            i = end;
+            if out.len() == n {
+                break;
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_split_reply() {
+        let long: String = "好".repeat(3000);
+        let segs = LlmClient::split_reply(&long);
+        assert_eq!(segs.len(), 3);
+        assert!(segs.iter().all(|s| s.chars().count() <= 1200));
+        let joined: String = segs.concat();
+        assert_eq!(joined.chars().count(), 3000);
+    }
+}

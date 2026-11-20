@@ -1,0 +1,16 @@
+//! minibot crate root。QQ 官方机器人 + 多 Agent 协同 + 记忆/知识/防护的最小可运行骨架。
+//! 模块接线：事实层见 dist/DESIGN-NOTES.md；各模块设计值均标注来源。
+
+pub mod agent;
+pub mod config;
+pub mod context;
+pub mod error;
+pub mod guard;
+pub mod knowledge;
+pub mod llm;
+pub mod logging;
+pub mod planner;
+pub mod qq;
+pub mod runtime;
+pub mod store;
+pub mod tools;

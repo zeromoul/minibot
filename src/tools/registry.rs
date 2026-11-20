@@ -1,0 +1,302 @@
+//! 工具注册表与统一编排器（task-2 核心）：
+//! - Tool trait + ToolRegistry：内置工具 + MCP 工具统一命名空间（mcp:<server>:<tool>）。
+//! - dispatch：参数校验 → guard 白名单/循环/熔断 → 并发闸门 → 超时 → 审计 → 规范化输出。
+//!
+//! 并发：write 类工具串行（Mutex 闸门），read 类并发上限 MAX_READ_CONCURRENCY。
+use crate::config::{Config, GuardCfg};
+use crate::error::{AppError, AppResult};
+use crate::guard::{Guard, Verdict};
+use crate::store::db::Db;
+
+/// 确认回调：高风险工具（Write/Irreversible）调用前询问调用方，返回 true 才放行。
+pub type ConfirmHook<'a> = &'a (dyn Fn(&str, &str) -> AppResult<bool> + Sync);
+use crate::tools::schema::validate;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+pub const MAX_READ_CONCURRENCY: usize = 4;
+pub const WRITE_SERIAL_GATE: &str = "write";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideEffect {
+    Read,
+    Write,
+    Irreversible,
+}
+
+/// 工具定义：schema 即 LLM 看到的 OpenAI function 形态，入参 args 就是它。
+pub struct ToolDef {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+    pub side_effect: SideEffect,
+    /// 默认超时秒（None → agent.tool_timeout_secs）。
+    pub timeout_secs: Option<u64>,
+}
+
+/// 工具执行口：异步执行，入参已通过 schema 校验。
+pub trait Tool: Send + Sync {
+    fn run(
+        &self,
+        args: Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<Value>> + Send + '_>>;
+}
+
+impl ToolDef {
+    pub fn to_llm_function(&self) -> Value {
+        json!({
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.input_schema
+            }
+        })
+    }
+}
+
+pub struct Registry {
+    tools: HashMap<String, Box<dyn Tool>>,
+    defs: HashMap<String, ToolDef>,
+    pub guard: Guard,
+    write_gate: tokio::sync::Mutex<()>,
+    read_permits: Arc<tokio::sync::Semaphore>,
+    inflight: AtomicUsize,
+}
+
+impl Registry {
+    pub fn new(_guard_cfg: &GuardCfg) -> Self {
+        Self {
+            tools: HashMap::new(),
+            defs: HashMap::new(),
+            guard: Guard::new(),
+            write_gate: tokio::sync::Mutex::new(()),
+            read_permits: Arc::new(tokio::sync::Semaphore::new(MAX_READ_CONCURRENCY)),
+            inflight: AtomicUsize::new(0),
+        }
+    }
+
+    /// 注册内置工具：重名拒绝（启动期错误，fail-fast）。
+    pub fn register(&mut self, def: ToolDef, tool: Box<dyn Tool>) -> AppResult<()> {
+        if self.tools.contains_key(&def.name) {
+            return Err(AppError::Config(format!("工具重名: {}", def.name)));
+        }
+        let n = def.name.clone();
+        self.defs.insert(n.clone(), def);
+        self.tools.insert(n, tool);
+        Ok(())
+    }
+
+    /// MCP 工具接入：命名空间 mcp:<server>:<tool>；inputSchema 原样进 ToolDef。
+    pub fn register_mcp_tools(
+        &mut self,
+        server: &str,
+        tools: &[crate::tools::mcp::McpToolDef],
+        timeout_secs: Option<u64>,
+    ) -> AppResult<usize> {
+        for t in tools {
+            let name = format!("mcp:{server}:{}", t.name);
+            if self.tools.contains_key(&name) {
+                return Err(AppError::Config(format!("工具重名: {name}")));
+            }
+            let def = ToolDef {
+                name: name.clone(),
+                description: t.description.clone(),
+                input_schema: t.input_schema.clone(),
+                side_effect: SideEffect::Write, // 外部工具保守按 Write（串行+闸门）
+                timeout_secs,
+            };
+            self.defs.insert(name.clone(), def);
+            self.tools.insert(
+                name,
+                Box::new(crate::tools::mcp_pool::McpBackedTool::new(server, &t.name)),
+            );
+        }
+        Ok(tools.len())
+    }
+
+    pub fn list(&self) -> Vec<&ToolDef> {
+        let mut v: Vec<&ToolDef> = self.defs.values().collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
+    }
+
+    pub fn llm_functions(&self) -> Vec<Value> {
+        self.list().iter().map(|d| d.to_llm_function()).collect()
+    }
+
+    fn allowlist(&self, _cfg: &Config, agent_id: &str) -> Vec<String> {
+        // 子 Agent 的 allowlist 在任务 payload 里下发（task-7）；主 Agent 用 guard 全集。
+        match agent_id.strip_prefix("sub:") {
+            Some(_) => Vec::new(), // 由调用方传入；此处主 Agent 全集语义
+            None => self.defs.keys().cloned().collect(),
+        }
+    }
+
+    /// 统一入口。调用链：
+    /// 存在性 → guard.check_tool_call(白名单/熔断/循环) → schema 校验 →
+    /// 并发闸门（Write 串行 / Read ≤4）→ tokio 超时 → guard.tool_result → 审计。
+    #[allow(clippy::too_many_arguments)] // 编排器入参即管线语义，拆 struct 反而模糊
+    pub async fn dispatch(
+        &self,
+        tool: &str,
+        args: Value,
+        agent_id: &str,
+        trace_id: &str,
+        msg_id: Option<&str>,
+        cfg: &Config,
+        db: &Arc<Db>,
+        allowlist_override: &[String],
+        confirm_hook: Option<ConfirmHook<'_>>,
+    ) -> AppResult<Value> {
+        let t0 = Instant::now();
+        let args_hash = args_hash(&args);
+        let def = self
+            .defs
+            .get(tool)
+            .ok_or_else(|| AppError::ParamError(format!("未知工具 {tool}")))?;
+
+        // 1. 防护栏：白名单（优先 override）+ 熔断 + 循环
+        let al: Vec<String> = if allowlist_override.is_empty() {
+            self.allowlist(cfg, agent_id)
+        } else {
+            allowlist_override.to_vec()
+        };
+        let verdict = self.guard.check_tool_call(tool, &al, &args_hash);
+        if verdict == Verdict::Deny {
+            self.guard.audit(
+                db,
+                trace_id,
+                agent_id,
+                "guard",
+                Some(tool),
+                None,
+                verdict,
+                "白名单或循环检测拒绝",
+                msg_id,
+            )?;
+            return Err(AppError::GuardDeny(format!(
+                "工具 {tool} 被防护栏拒绝（白名单/循环×3）"
+            )));
+        }
+        if verdict == Verdict::Escalate {
+            return Err(AppError::GuardDeny(format!(
+                "工具 {tool} 熔断 Open 中（cooldown）"
+            )));
+        }
+
+        // 2. 参数校验（schema 子集）
+        validate(&args, &def.input_schema)
+            .map_err(|e| AppError::ParamError(format!("{tool}: {e}")))?;
+
+        // 3. 副作用确认钩子（Write/Irreversible）：返回 false → GuardDeny
+        if def.side_effect != SideEffect::Read
+            && let Some(hook) = confirm_hook
+        {
+            let ok = hook(tool, &serde_json::to_string(&args).unwrap_or_default())?;
+            if !ok {
+                self.guard.audit(
+                    db,
+                    trace_id,
+                    agent_id,
+                    "guard",
+                    Some(tool),
+                    None,
+                    Verdict::Deny,
+                    "确认钩子拒绝",
+                    msg_id,
+                )?;
+                return Err(AppError::GuardDeny(format!("用户未确认 {tool}")));
+            }
+        }
+
+        // 4. 并发闸门：Read 用 owned permit（≤MAX_READ_CONCURRENCY 并发）；
+        //    Write/Irreversible 先锁 write_gate 再取 1 个 permit（等效串行）。
+        self.inflight.fetch_add(1, Ordering::Relaxed);
+        let exec = async {
+            let permit: tokio::sync::OwnedSemaphorePermit = if def.side_effect == SideEffect::Read {
+                self.read_permits
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| AppError::ToolError(format!("信号量: {e}")))?
+            } else {
+                let _l = self.write_gate.lock().await;
+                self.read_permits
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| AppError::ToolError(format!("信号量: {e}")))?
+            };
+            let _g = permit;
+            let secs = def.timeout_secs.unwrap_or(cfg.agent.tool_timeout_secs);
+            let fut = self.tools.get(tool).expect("checked").run(args);
+            tokio::time::timeout(Duration::from_secs(secs), fut)
+                .await
+                .map_err(|_| AppError::Timeout(format!("{tool} 超时 {secs}s")))?
+        };
+        let result = exec.await;
+        self.inflight.fetch_sub(1, Ordering::Relaxed);
+
+        // 5. 熔断反馈 + 审计
+        self.guard.tool_result(tool, result.is_ok());
+        let (kind, ok) = match &result {
+            Ok(_) => ("tool_call", "true"),
+            Err(_) => ("tool_call", "false"),
+        };
+        let _ = self.guard.audit(
+            db,
+            trace_id,
+            agent_id,
+            kind,
+            Some(tool),
+            Some(&format!("{{\"hash\":\"{args_hash}\"}}")),
+            Verdict::Allow,
+            ok,
+            msg_id,
+        );
+        tracing::info!(
+            tool, agent_id, trace_id, ok,
+            latency_ms = t0.elapsed().as_millis() as u64,
+            err = %result.as_ref().err().map(|e| e.to_string()).unwrap_or_default(),
+            "工具调用完成"
+        );
+
+        // 6. 结果规范化：失败→结构化错误码；成功→包 envelope
+        match result {
+            Ok(v) => Ok(json!({
+                "ok": true,
+                "tool": tool,
+                "latency_ms": t0.elapsed().as_millis() as u64,
+                "data": v
+            })),
+            Err(e) => {
+                let code = match &e {
+                    AppError::ParamError(_) => "E_PARAM",
+                    AppError::GuardDeny(_) => "E_GUARD",
+                    AppError::Timeout(_) => "E_TIMEOUT",
+                    AppError::Mcp(_) => "E_MCP",
+                    AppError::BudgetExhausted(_) => "E_BUDGET",
+                    AppError::Cancelled(_) => "E_CANCELLED",
+                    AppError::RateLimited(_) => "E_RATE",
+                    _ => "E_INTERNAL",
+                };
+                Err(AppError::ToolError(format!(
+                    "{{\"code\":\"{code}\",\"tool\":\"{tool}\",\"message\":\"{}\"}}",
+                    e
+                )))
+            }
+        }
+    }
+}
+
+pub fn args_hash(args: &Value) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    let mut h = DefaultHasher::new();
+    serde_json::to_string(args).unwrap_or_default().hash(&mut h);
+    format!("{:016x}", h.finish())
+}

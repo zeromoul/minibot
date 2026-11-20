@@ -1,0 +1,197 @@
+//! SQLite 存储层：DbActor 单写者约定（所有写入经 &self 连接，调用方串行化）。
+//! WAL + busy_timeout 5000ms。表结构按设计定案（task-1/3/4/6/7/8）。
+use crate::error::{AppError, AppResult};
+use rusqlite::Connection;
+use std::path::Path;
+use std::sync::Mutex;
+
+pub struct Db {
+    conn: Mutex<Connection>,
+}
+
+/// 单例入口：minibot.db（工作区根）。
+pub fn open(path: &Path) -> AppResult<Db> {
+    let conn = Connection::open(path).map_err(AppError::Db)?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+    )?;
+    let db = Db {
+        conn: Mutex::new(conn),
+    };
+    db.migrate()?;
+    Ok(db)
+}
+
+impl Db {
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap()
+    }
+
+    fn migrate(&self) -> AppResult<()> {
+        let conn = self.lock();
+        conn.execute_batch(r#"
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY, value TEXT NOT NULL
+);
+
+-- 会话与消息（短期记忆原文，FTS 可选）
+CREATE TABLE IF NOT EXISTS short_term_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conv_id TEXT NOT NULL,          -- group:{openid} | c2c:{openid}
+  role TEXT NOT NULL,             -- user | assistant | system | tool
+  content TEXT NOT NULL,
+  msg_id TEXT, ts INTEGER NOT NULL,
+  compressed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_stl_conv ON short_term_log(conv_id, id DESC);
+
+-- 长期记忆（task-3）
+CREATE TABLE IF NOT EXISTS memories (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope TEXT NOT NULL DEFAULT 'global',   -- global | conv:{id} | sub:{agent}
+  conv_id TEXT, user_id TEXT,
+  kind TEXT NOT NULL,             -- fact | pref | skill | event
+  content TEXT NOT NULL,
+  summary TEXT,
+  embedding BLOB,                 -- f32 LE
+  keywords TEXT NOT NULL DEFAULT '',
+  importance REAL NOT NULL DEFAULT 0.5,
+  access_count INTEGER NOT NULL DEFAULT 0,
+  last_access_ts INTEGER NOT NULL DEFAULT 0,
+  created_ts INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active', -- active | archived | forgotten
+  source_id TEXT, ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mem_status ON memories(status, importance DESC);
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+  content, summary, keywords,
+  content='memories', content_rowid='id', tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+  INSERT INTO memories_fts(rowid, content, summary, keywords)
+  VALUES (new.id, new.content, new.summary, new.keywords);
+END;
+CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+  INSERT INTO memories_fts(memories_fts, rowid, content, summary, keywords)
+  VALUES ('delete', old.id, old.content, old.summary, old.keywords);
+END;
+
+-- 多智能体：信封（先落库再投递，task-7）
+CREATE TABLE IF NOT EXISTS agent_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  msg_id TEXT NOT NULL UNIQUE,
+  conversation_id TEXT NOT NULL,
+  trace_id TEXT NOT NULL,
+  from_agent TEXT NOT NULL, to_agent TEXT NOT NULL,
+  kind TEXT NOT NULL,             -- TaskAssign|TaskResult|TaskProgress|Interrupt|FinalAnswer|UserMessage|QqEvent
+  payload TEXT NOT NULL,          -- JSON
+  delivered INTEGER NOT NULL DEFAULT 0,
+  ttl_ms INTEGER, created_ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_am_to ON agent_messages(to_agent, delivered);
+
+-- 任务九态状态机（revision CAS）
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_key TEXT NOT NULL UNIQUE,
+  parent TEXT, title TEXT NOT NULL,
+  goal TEXT NOT NULL,
+  payload TEXT NOT NULL DEFAULT '{}',  -- JSON 派发载荷
+  result TEXT,                         -- JSON 结果
+  status TEXT NOT NULL DEFAULT 'Created',
+  revision INTEGER NOT NULL DEFAULT 0,
+  owner TEXT, lease_until INTEGER,
+  created_ts INTEGER NOT NULL, updated_ts INTEGER NOT NULL,
+  write_scope TEXT NOT NULL DEFAULT '[]',
+  tool_allowlist TEXT NOT NULL DEFAULT '[]',
+  budget TEXT NOT NULL DEFAULT '{}'
+);
+
+-- 计划节点（task-4）
+CREATE TABLE IF NOT EXISTS plan_nodes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_key TEXT NOT NULL,
+  node_key TEXT NOT NULL,
+  goal TEXT NOT NULL, tool_hint TEXT,
+  deps TEXT NOT NULL DEFAULT '[]',    -- JSON node_key[]
+  validator TEXT,
+  status TEXT NOT NULL DEFAULT 'Pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  result TEXT,
+  rollback_note TEXT,
+  created_ts INTEGER NOT NULL, updated_ts INTEGER NOT NULL,
+  UNIQUE(task_key, node_key)
+);
+
+-- 经验（自进化，task-4 反思产物）
+CREATE TABLE IF NOT EXISTS experiences (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope TEXT NOT NULL DEFAULT 'global',
+  task_kind TEXT, content TEXT NOT NULL,
+  lesson TEXT NOT NULL,       -- 反思结论（下一步怎么做更好）
+  rule TEXT,                  -- ≥3 次同失败归纳出的前置校验规则
+  success INTEGER NOT NULL,
+  score REAL NOT NULL DEFAULT 0.5,
+  created_ts INTEGER NOT NULL
+);
+
+-- 模型路由与成本（task-6）
+CREATE TABLE IF NOT EXISTS route_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL, conv_id TEXT, trace_id TEXT,
+  tier TEXT NOT NULL, model TEXT NOT NULL,
+  kind TEXT NOT NULL, ok INTEGER NOT NULL,
+  ttft_ms INTEGER, latency_ms INTEGER,
+  prompt_tokens INTEGER, completion_tokens INTEGER,
+  estimated INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS cost_ledger (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  day TEXT NOT NULL, conv_id TEXT,
+  tier TEXT NOT NULL, cost_usd REAL NOT NULL,
+  prompt_tokens INTEGER, completion_tokens INTEGER,
+  estimated INTEGER NOT NULL DEFAULT 0, ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cost_day ON cost_ledger(day, conv_id);
+
+-- 审计（task-8，可回滚遗忘/工具调用/防护判定）
+CREATE TABLE IF NOT EXISTS audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,
+  trace_id TEXT NOT NULL,      -- {session}-{msg_id}-{seq}
+  agent_id TEXT NOT NULL,
+  kind TEXT NOT NULL,          -- tool_call | guard | memory_forget | memory_restore | llm_route | interrupt
+  tool TEXT, args_json TEXT,
+  verdict TEXT, reason TEXT,
+  msg_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_audit_trace ON audit(trace_id);
+
+-- 工具调用预算与循环检测
+CREATE TABLE IF NOT EXISTS tool_calls (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL, conv_id TEXT, agent_id TEXT,
+  tool TEXT NOT NULL, args_hash TEXT NOT NULL,
+  ok INTEGER, result_digest TEXT
+);
+
+-- 上下文快照（会话态）
+CREATE TABLE IF NOT EXISTS context_state (
+  conv_id TEXT PRIMARY KEY,
+  summary_stack TEXT NOT NULL DEFAULT '[]',  -- JSON 摘要数组（新→旧）
+  pinned TEXT NOT NULL DEFAULT '{}',         -- JSON pinned 记忆
+  msg_count INTEGER NOT NULL DEFAULT 0,
+  updated_ts INTEGER NOT NULL
+);
+"#)?;
+        Ok(())
+    }
+
+    pub fn now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+}

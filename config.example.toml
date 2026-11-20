@@ -1,0 +1,52 @@
+# minibot 配置示例。复制为 config.toml 后填值；同名环境变量可覆盖（QQ_APP_ID / QQ_APP_SECRET 等）。
+
+[qq]
+# q.qq.com 机器人控制台「开发 → 扫码登录机器人账号」扫码接入后获得
+app_id = ""            # [TARGET=QQ_APP_ID]
+app_secret = ""        # [TARGET=QQ_APP_SECRET]
+# true = 沙箱 sandbox.api.sgroup.qq.com（先在测试群验证）；false = 生产 api.sgroup.qq.com
+sandbox = true
+# intents 位组合；默认 1<<25 = 群 AT 消息 + 单聊消息（v2 事件）
+intents = 33554432
+heartbeat_ms = 30000
+
+[llm]
+# OpenAI 兼容接口（DeepSeek / 通义 / 本地 Ollama 均可）
+api_base = "https://api.deepseek.com/v1"   # [TARGET=LLM_API_BASE]
+api_key = ""                                # [TARGET=LLM_API_KEY]
+model = "deepseek-chat"                     # Base 档
+small_model = "deepseek-chat"               # Small 档（闲聊/摘要，可换更便宜模型）
+# 嵌入模型（/embeddings）；留空 → 本地哈希向量兜底，无需额外服务
+embed_model = ""
+max_tokens = 4096
+temperature = 0.7
+
+[memory]
+short_max_msgs = 40            # 短期窗口上限（超出触发 LLM 摘要压缩）
+summarize_at_ratio = 0.75
+long_max_items = 5000          # 长期记忆容量上限（超出按遗忘评分归档）
+forget_half_life_hours = 168.0 # 遗忘评分半衰期：7 天
+db_path = "minibot.db"
+
+[agent]
+max_react_steps = 8
+tool_timeout_secs = 30
+max_subagents = 4
+kill_grace_secs = 5
+evolve_every_tasks = 10        # 每 N 次任务触发一次经验蒸馏
+
+# MCP 服务器接入（可选，多个 [[mcp]] 块）
+# [[mcp]]
+# name = "filesystem"
+# transport = "stdio"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "C:/tmp"]
+#
+# [[mcp]]
+# name = "mytools"
+# transport = "http"
+# url = "http://127.0.0.1:8811/mcp"
+
+[guard]
+shell_allow_dirs = ["C:/Users/25375/Desktop/minibot/sandbox"]  # shell 工具工作目录白名单
+rate_limit_per_min = 20                                        # 每用户每分钟回复上限
