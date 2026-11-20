@@ -735,6 +735,7 @@ async fn send_once(api: &QqApi, conv_id: &str, msg_id: &str, seg: &str) -> AppRe
     let passive = !msg_id.is_empty();
     let seq = SEND_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     let msg = SendMsg {
+        markdown: None,
         msg_type: 0,
         content: Some(seg.to_string()),
         msg_id: passive.then(|| msg_id.to_string()),

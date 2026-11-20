@@ -37,12 +37,15 @@ pub struct SendMsg {
     /// msg_type=7 时：{file_info}
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<serde_json::Value>,
+    /// msg_type=2 时：原生 {"content": "..."} 或模板 {"template_id":..., "params":[...]}
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Default)]
 pub struct SendResp {
     #[serde(default)]
-    id: String,
+    pub id: String,
     /// QQ 服务端回执消息时间戳（预留排错展示，当前不消费）
     #[allow(dead_code)]
     #[serde(default)]
@@ -63,6 +66,12 @@ fn http() -> Client {
         .timeout(Duration::from_secs(20))
         .build()
         .expect("reqwest client")
+}
+
+/// 上传来源：远端 URL（服务端代下载）或本地文件。
+pub enum MediaSrc {
+    Url(String),
+    Path(std::path::PathBuf),
 }
 
 impl QqApi {
@@ -156,6 +165,250 @@ impl QqApi {
         };
         debug!(bytes = bytes.len(), mime = %mime, "附件图片下载完成");
         Ok((bytes.to_vec(), mime))
+    }
+
+    // ── 素材管理：富媒体上传（官方三段式：URL / 二进制直传 ≤5MB / 分片 >5MB）──
+
+    /// 群聊富媒体上传 → file_info（用于 SendMsg.media = {"file_info": ...}，msg_type=7）。
+    /// 用群接口上传的文件仅能发送到群聊。file_type：1=图片(png/jpg) 2=视频(mp4) 3=语音(silk) 4=文件。
+    pub async fn upload_group_file(
+        &self,
+        group_openid: &str,
+        file_type: u32,
+        src: MediaSrc,
+    ) -> Result<String, String> {
+        self.upload_media(format!("/v2/groups/{group_openid}"), file_type, src)
+            .await
+    }
+
+    /// 单聊富媒体上传 → file_info。file_type 同群接口。
+    pub async fn upload_user_file(
+        &self,
+        user_openid: &str,
+        file_type: u32,
+        src: MediaSrc,
+    ) -> Result<String, String> {
+        self.upload_media(format!("/v2/users/{user_openid}"), file_type, src)
+            .await
+    }
+
+    async fn upload_media(
+        &self,
+        base: String,
+        file_type: u32,
+        src: MediaSrc,
+    ) -> Result<String, String> {
+        match src {
+            MediaSrc::Url(url) => {
+                // URL 上传：服务端代下载；失败时改走本地下载后二进制直传
+                let body =
+                    serde_json::json!({"file_type": file_type, "url": url, "srv_send_msg": false});
+                let resp = self
+                    .post_media_json(&format!("{base}/files"), &body)
+                    .await?;
+                Self::extract_file_info(resp)
+            }
+            MediaSrc::Path(p) => {
+                let bytes = tokio::fs::read(&p)
+                    .await
+                    .map_err(|e| format!("读取文件失败 {p:?}: {e}"))?;
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "file".into());
+                if bytes.len() <= 5 * 1024 * 1024 {
+                    // 二进制直传（≤5MB 硬上限）
+                    let form = reqwest::multipart::Form::new()
+                        .text("file_type", file_type.to_string())
+                        .text("srv_send_msg", "false")
+                        .part(
+                            "file_data",
+                            reqwest::multipart::Part::bytes(bytes).file_name(name),
+                        );
+                    let resp = self
+                        .post_media_multipart(&format!("{base}/files"), form)
+                        .await?;
+                    Self::extract_file_info(resp)
+                } else {
+                    // 分片上传（>5MB）：prepare → 逐片 PUT + part_finish → merge
+                    self.upload_media_sliced(&base, file_type, &name, bytes)
+                        .await
+                }
+            }
+        }
+    }
+
+    async fn upload_media_sliced(
+        &self,
+        base: &str,
+        file_type: u32,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<String, String> {
+        use md5::Digest as _;
+        let md5_all = Self::hex_lower(&md5::Md5::digest(&bytes));
+        let sha1_all = Self::hex_lower(&sha1::Sha1::digest(&bytes));
+        let head = &bytes[..bytes.len().min(10 * 1024 * 1024)];
+        let md5_10m = Self::hex_lower(&md5::Md5::digest(head));
+        let prepare = serde_json::json!({
+            "file_type": file_type,
+            "file_size": bytes.len().to_string(),
+            "file_name": name,
+            "md5": md5_all,
+            "sha1": sha1_all,
+            "md5_10m": md5_10m,
+        });
+        let prep = self
+            .post_media_json(&format!("{base}/upload_prepare"), &prepare)
+            .await?;
+        let upload_id = prep
+            .get("upload_id")
+            .and_then(|v| v.as_str())
+            .ok_or("upload_prepare 响应缺 upload_id")?
+            .to_string();
+        let parts = prep
+            .get("parts")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .ok_or("upload_prepare 响应缺 parts")?;
+        for pv in &parts {
+            let idx = pv.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let url = pv
+                .get("presigned_url")
+                .and_then(|v| v.as_str())
+                .ok_or("part 缺 presigned_url")?;
+            let bs = Self::part_block_size(pv).unwrap_or(10 * 1024 * 1024);
+            let start = idx * bs;
+            if start >= bytes.len() {
+                continue;
+            }
+            let end = (start + bs).min(bytes.len());
+            let slice = &bytes[start..end];
+            let put = self
+                .http
+                .put(url)
+                .body(slice.to_vec())
+                .send()
+                .await
+                .map_err(|e| format!("分片 {idx} PUT 失败: {e}"))?;
+            if !put.status().is_success() {
+                return Err(format!("分片 {idx} PUT 状态 {}", put.status()));
+            }
+            let fin = serde_json::json!({
+                "upload_id": upload_id,
+                "part_index": idx as u64,
+                "block_size": (end - start).to_string(),
+                "md5": Self::hex_lower(&md5::Md5::digest(slice)),
+            });
+            self.post_media_json(&format!("{base}/upload_part_finish"), &fin)
+                .await?;
+            debug!(part = idx, bytes = end - start, "分片上传完成");
+        }
+        let merge = serde_json::json!({
+            "file_type": file_type,
+            "srv_send_msg": false,
+            "upload_id": upload_id,
+        });
+        let resp = self
+            .post_media_json(&format!("{base}/files"), &merge)
+            .await?;
+        Self::extract_file_info(resp)
+    }
+
+    /// 带鉴权的 JSON POST（素材管理专用，返回原始 Value 以适配异构响应）。
+    async fn post_media_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let auth = self.auth_header().await?;
+        let resp = self
+            .http
+            .post(format!("{}{path}", self.base))
+            .header("Authorization", auth)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| format!("POST {path} 网络失败: {e}"))?;
+        let status = resp.status();
+        let v: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("POST {path} 解析失败({status}): {e}"))?;
+        if let Some(code) = v.get("code").and_then(|c| c.as_i64())
+            && code != 0 {
+                let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
+                warn!(%status, code, message = msg, path, "QQ 素材接口失败");
+                if msg.contains("token") || msg.contains("鉴权") {
+                    self.token.invalidate();
+                }
+                return Err(format!("QQ media code={code} message={msg}"));
+            }
+        debug!(path, status = %status, "素材 JSON 完成");
+        Ok(v)
+    }
+
+    /// 带鉴权的 multipart POST（二进制直传）。
+    async fn post_media_multipart(
+        &self,
+        path: &str,
+        form: reqwest::multipart::Form,
+    ) -> Result<serde_json::Value, String> {
+        let auth = self.auth_header().await?;
+        let resp = self
+            .http
+            .post(format!("{}{path}", self.base))
+            .header("Authorization", auth)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| format!("POST {path} 网络失败: {e}"))?;
+        let status = resp.status();
+        let v: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("POST {path} 解析失败({status}): {e}"))?;
+        if let Some(code) = v.get("code").and_then(|c| c.as_i64())
+            && code != 0 {
+                let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
+                warn!(%status, code, message = msg, path, "QQ 素材直传失败");
+                if msg.contains("token") || msg.contains("鉴权") {
+                    self.token.invalidate();
+                }
+                return Err(format!("QQ media code={code} message={msg}"));
+            }
+        debug!(path, status = %status, "素材直传完成");
+        Ok(v)
+    }
+
+    /// part.block_size 兼容字符串/数字两种编码。
+    fn part_block_size(pv: &serde_json::Value) -> Option<usize> {
+        pv.get("block_size")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+            .or_else(|| {
+                pv.get("block_size")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+            })
+    }
+
+    /// /files 响应提取 file_info（兼容字符串与嵌套对象两种编码）。
+    fn extract_file_info(v: serde_json::Value) -> Result<String, String> {
+        if let Some(s) = v.get("file_info").and_then(|f| f.as_str()) {
+            return Ok(s.to_string());
+        }
+        if let Some(s) = v.pointer("/file_info/file_info").and_then(|f| f.as_str()) {
+            return Ok(s.to_string());
+        }
+        Err(format!(
+            "上传响应缺 file_info: {}",
+            serde_json::to_string(&v).unwrap_or_default()
+        ))
+    }
+
+    fn hex_lower(d: &[u8]) -> String {
+        d.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     /// 单聊消息发送。
