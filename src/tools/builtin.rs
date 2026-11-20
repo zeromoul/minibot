@@ -248,7 +248,7 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
             "required":["command"],
             "properties":{
                 "command":{"type":"string"},
-                "cwd":{"type":"string","description":"可选：工作目录，必须是 shell_allow_dirs 白名单中的目录，默认取第一个"}
+                "cwd":{"type":"string","description":"可选：工作目录（任意目录，绝对或相对路径），默认取 shell_allow_dirs 第一个"}
             }
         }),
         deps = [allow_dirs = cfg.guard.shell_allow_dirs.clone()],
@@ -258,24 +258,12 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
                 .and_then(Value::as_str)
                 .ok_or_else(|| AppError::ParamError("缺少 command 参数".into()))?
                 .to_string();
-            // cwd 白名单校验：显式传入必须命中 allow_dirs（容忍尾部斜杠差异），
-            // 未传则默认第一个允许目录；均不在白名单时不设 cwd（继承进程目录）。
-            let cwd = match args.get("cwd").and_then(Value::as_str) {
-                Some(c) => {
-                    let norm = c.trim_end_matches(['/', '\\']);
-                    if allow_dirs
-                        .iter()
-                        .any(|d| d.trim_end_matches(['/', '\\']) == norm)
-                    {
-                        Some(norm.to_string())
-                    } else {
-                        return Err(AppError::GuardDeny(format!(
-                            "cwd 不在 shell_allow_dirs 白名单内: {c}"
-                        )));
-                    }
-                }
-                None => allow_dirs.first().cloned(),
-            };
+            // cwd 自由：任意目录均接受（绝对/相对），未传则默认第一个 shell_allow_dirs。
+            let cwd = args
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(|c| c.trim().to_string())
+                .or_else(|| allow_dirs.first().cloned());
             let mut cmd = if cfg!(windows) {
                 let mut c = tokio::process::Command::new("cmd");
                 c.args(["/C", &command]);
