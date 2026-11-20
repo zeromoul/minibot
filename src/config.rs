@@ -73,6 +73,9 @@ pub struct LlmCfg {
     /// 嵌入服务密钥；留空回落 api_key
     #[serde(default)]
     pub embed_api_key: String,
+    /// 出站代理（如 http://127.0.0.1:7890）；空 = 直连（不读系统代理）
+    #[serde(default)]
+    pub proxy: String,
     #[serde(default)]
     pub max_tokens: u32,
     #[serde(default = "d_temp")]
@@ -88,6 +91,7 @@ impl Default for LlmCfg {
             embed_model: String::new(),
             embed_api_base: String::new(),
             embed_api_key: String::new(),
+            proxy: String::new(),
             max_tokens: 4096,
             temperature: d_temp(),
         }

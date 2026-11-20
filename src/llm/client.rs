@@ -113,11 +113,24 @@ struct ChatReq<'a> {
 
 impl LlmClient {
     pub fn new(cfg: &LlmCfg) -> Self {
+        let mut b = Client::builder()
+            .timeout(Duration::from_secs(120))
+            .connect_timeout(Duration::from_secs(10))
+            .no_proxy();
+        if !cfg.proxy.is_empty() {
+            match reqwest::Proxy::all(&cfg.proxy) {
+                Ok(p) => {
+                    tracing::info!(proxy = %cfg.proxy, "LLM 出站走代理");
+                    b = Client::builder()
+                        .timeout(Duration::from_secs(120))
+                        .connect_timeout(Duration::from_secs(10))
+                        .proxy(p);
+                }
+                Err(e) => tracing::warn!(proxy = %cfg.proxy, "代理地址无效（{e}），直连"),
+            }
+        }
         Self {
-            http: Client::builder()
-                .timeout(Duration::from_secs(120))
-                .build()
-                .expect("reqwest"),
+            http: b.build().expect("reqwest"),
             cfg: cfg.clone(),
             router: Mutex::new(RouterState {
                 bad_until: None,
@@ -210,24 +223,46 @@ impl LlmClient {
             prompt_chars = messages.iter().map(|m| m.to_string().len()).sum::<usize>(),
             json_mode, conv_id, trace_id, "LLM 请求发出"
         );
-        let resp = match self
-            .http
-            .post(format!(
-                "{}/chat/completions",
-                self.cfg.api_base.trim_end_matches('/')
-            ))
-            .bearer_auth(&self.cfg.api_key)
-            .json(&req)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!(model, kind = ?kind, conv_id, trace_id, error = %e, "LLM 请求网络失败");
-                self.mark_bad();
-                return Err(AppError::LlmHttp(format!("{e}")));
+        // 网络失败重试 1 次（连接抖动/IPv6 假死常见）；错误日志带完整源链便于定位
+        let mut resp = None;
+        for attempt in 1..=2u32 {
+            match self
+                .http
+                .post(format!(
+                    "{}/chat/completions",
+                    self.cfg.api_base.trim_end_matches('/')
+                ))
+                .bearer_auth(&self.cfg.api_key)
+                .json(&req)
+                .send()
+                .await
+            {
+                Ok(r) => {
+                    resp = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    use std::error::Error as _;
+                    let mut src_chain = String::new();
+                    let mut src: Option<&(dyn std::error::Error + 'static)> = e.source();
+                    while let Some(s) = src {
+                        src_chain.push_str(&format!(" <- {s}"));
+                        src = s.source();
+                    }
+                    tracing::error!(
+                        model, kind = ?kind, conv_id, trace_id, attempt,
+                        error = %e, src = %src_chain,
+                        "LLM 请求网络失败"
+                    );
+                    if attempt == 2 {
+                        self.mark_bad();
+                        return Err(AppError::LlmHttp(format!("{e}")));
+                    }
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                }
             }
-        };
+        }
+        let resp = resp.expect("retry loop ensures Some");
         let status = resp.status();
         if !status.is_success() {
             let body_text = resp.text().await.unwrap_or_default();
