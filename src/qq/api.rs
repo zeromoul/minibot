@@ -336,14 +336,15 @@ impl QqApi {
             .await
             .map_err(|e| format!("POST {path} 解析失败({status}): {e}"))?;
         if let Some(code) = v.get("code").and_then(|c| c.as_i64())
-            && code != 0 {
-                let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
-                warn!(%status, code, message = msg, path, "QQ 素材接口失败");
-                if msg.contains("token") || msg.contains("鉴权") {
-                    self.token.invalidate();
-                }
-                return Err(format!("QQ media code={code} message={msg}"));
+            && code != 0
+        {
+            let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
+            warn!(%status, code, message = msg, path, "QQ 素材接口失败");
+            if msg.contains("token") || msg.contains("鉴权") {
+                self.token.invalidate();
             }
+            return Err(format!("QQ media code={code} message={msg}"));
+        }
         debug!(path, status = %status, "素材 JSON 完成");
         Ok(v)
     }
@@ -369,14 +370,15 @@ impl QqApi {
             .await
             .map_err(|e| format!("POST {path} 解析失败({status}): {e}"))?;
         if let Some(code) = v.get("code").and_then(|c| c.as_i64())
-            && code != 0 {
-                let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
-                warn!(%status, code, message = msg, path, "QQ 素材直传失败");
-                if msg.contains("token") || msg.contains("鉴权") {
-                    self.token.invalidate();
-                }
-                return Err(format!("QQ media code={code} message={msg}"));
+            && code != 0
+        {
+            let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
+            warn!(%status, code, message = msg, path, "QQ 素材直传失败");
+            if msg.contains("token") || msg.contains("鉴权") {
+                self.token.invalidate();
             }
+            return Err(format!("QQ media code={code} message={msg}"));
+        }
         debug!(path, status = %status, "素材直传完成");
         Ok(v)
     }

@@ -724,14 +724,17 @@ mod tests {
             .unwrap();
         // 未投递信封：宽限 1 天 → 存活；delivered 保留 0 天（无已投递）→ 删 0 条
         assert_eq!(sup.store.purge_messages(0, 1).unwrap(), 0);
-        // 投递后：delivered=1，保留 0 天 → 全删
+        // 投递后：delivered=1，保留 0 天 → 全删（先错开毫秒，避免 created==cut 边界漏删）
         sup.store.fetch_inbox("worker-1", 10).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
         assert_eq!(sup.store.purge_messages(0, 1).unwrap(), 1);
         // 终结任务：keep_days=-1（cut 在未来）→ 删除 t1 + plan_nodes
         let (rev, _, _) = sup.store.get_task("t1").unwrap().unwrap();
         sup.store
             .transition("t1", rev, TaskStatus::Cancelled, None, None, None)
             .unwrap();
+        // 毫秒精度：确保 updated_ms 与 cut 不落在同一毫秒（并行测试下偶发同毫秒导致 < 边界失败）
+        std::thread::sleep(std::time::Duration::from_millis(5));
         assert_eq!(sup.store.purge_tasks(-1).unwrap(), 1);
         assert!(sup.store.get_task("t1").unwrap().is_none());
     }

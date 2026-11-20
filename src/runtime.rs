@@ -26,7 +26,7 @@ use crate::error::{AppError, AppResult};
 use crate::guard::Verdict;
 use crate::llm::client::{LlmClient, RouteKind};
 use crate::planner::{LlmBridge, Planner, TerminationReason, ToolCtx, ToolExecutor};
-use crate::qq::api::{QqApi, SendMsg};
+use crate::qq::api::{MediaSrc, QqApi, SendMsg};
 use crate::qq::gateway::QqEvent;
 use crate::skills;
 use crate::store::db::Db;
@@ -598,7 +598,10 @@ impl Runtime {
         let prompt = format!(
             "你是 minibot，一个跑在 QQ 上的助手。回答简洁、口语化、直接给结论；\
              <memory> 与 <recent> 是内部上下文，不要复述标签本身。\
-             <skill> 命中时严格按其中的步骤执行。\n\n\
+             <skill> 命中时严格按其中的步骤执行。\
+             要发本地文件用 <<<file:路径>>>，发网络媒体用 <<<url:链接>>>，\
+             发富文本用 <<<markdown>>>…<<<</markdown>>>；\
+             这些标记由系统解析后真实发送，不要在普通文字里解释它们。\n\n\
              {}\
              <memory>\n{mem_text}\n</memory>\n\n\
              <recent>\n{window_text}\n</recent>\n\n\
@@ -697,9 +700,33 @@ impl Runtime {
         Ok(out)
     }
 
-    /// 发送回复：group:/c2c: 前缀路由；带 msg_id+msg_seq 走被动窗口（群 60min/单聊 5min），失败重试一次。
+    /// 发送回复：先解析富回复标记（markdown/文件/链接媒体），纯文本走
+    /// group:/c2c: 前缀路由；带 msg_id+msg_seq 走被动窗口（群 60min/单聊 5min），失败重试一次。
     /// 单聊长文本（>600 字符）优先走流式打字机（/stream_messages），失败回退普通分段发送。
     async fn reply(&self, conv_id: &str, msg_id: &str, seg: &str) -> AppResult<()> {
+        for action in parse_reply_actions(seg) {
+            match action {
+                ReplyAction::Text(t) => self.send_text(conv_id, msg_id, &t).await?,
+                ReplyAction::Markdown(md) => {
+                    if let Err(e) = send_markdown_once(&self.api, conv_id, msg_id, &md).await {
+                        tracing::warn!("markdown 发送失败（{e}），回退纯文本");
+                        self.send_text(conv_id, msg_id, &md).await?;
+                    }
+                }
+                ReplyAction::Media { src } => {
+                    if let Err(e) = send_media(&self.api, conv_id, msg_id, &src).await {
+                        tracing::warn!("媒体发送失败（{e}）");
+                        self.send_text(conv_id, msg_id, &format!("（媒体发送失败：{e}）"))
+                            .await?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 纯文本发送：单聊长文本流式优先，失败回退分段重试。
+    async fn send_text(&self, conv_id: &str, msg_id: &str, seg: &str) -> AppResult<()> {
         if let Some(target) = conv_id.strip_prefix("c2c:")
             && !msg_id.is_empty()
             && seg.chars().count() > 600
@@ -748,6 +775,158 @@ async fn send_once(api: &QqApi, conv_id: &str, msg_id: &str, seg: &str) -> AppRe
         api.send_c2c(target, &msg).await
     } else {
         return Err(AppError::Config(format!("未知会话前缀: {conv_id}")));
+    };
+    res.map(|_| ())
+        .map_err(|e| AppError::QqApi(format!("发送失败: {e}")))
+}
+
+/// 富回复动作：LLM 回复文本中的标记由 reply() 解析成真实发送行为。
+#[derive(Debug, PartialEq)]
+pub enum ReplyAction {
+    Text(String),
+    Markdown(String),
+    Media { src: String },
+}
+
+/// 解析回复标记：`<<<markdown>>>…<<<</markdown>>>`（富文本）、
+/// `<<<file:路径>>>`（本地文件）、`<<<url:链接>>>`（网络媒体）；
+/// 其余内容按纯文本发送，未知标记原样透传。
+fn parse_reply_actions(seg: &str) -> Vec<ReplyAction> {
+    const MD_OPEN: &str = "<<<markdown>>>";
+    const MD_CLOSE: &str = "<<<</markdown>>>";
+    let mut out: Vec<ReplyAction> = Vec::new();
+    let mut pending = String::new();
+    let flush = |out: &mut Vec<ReplyAction>, pending: &mut String| {
+        if !pending.trim().is_empty() {
+            out.push(ReplyAction::Text(pending.trim().to_string()));
+            pending.clear();
+        }
+    };
+    let mut buf = seg;
+    while let Some(pos) = buf.find("<<<") {
+        if pos > 0 {
+            pending.push_str(&buf[..pos]);
+        }
+        let after = &buf[pos..];
+        if after.starts_with(MD_OPEN)
+            && let Some(end) = after.find(MD_CLOSE)
+        {
+            flush(&mut out, &mut pending);
+            out.push(ReplyAction::Markdown(
+                after[MD_OPEN.len()..end].trim().to_string(),
+            ));
+            buf = &after[end + MD_CLOSE.len()..];
+            continue;
+        }
+        if let Some(end) = after.find(">>>") {
+            let inner = &after[3..end];
+            if let Some(src) = inner
+                .strip_prefix("file:")
+                .or_else(|| inner.strip_prefix("url:"))
+            {
+                flush(&mut out, &mut pending);
+                out.push(ReplyAction::Media {
+                    src: src.trim().to_string(),
+                });
+                buf = &after[end + 3..];
+                continue;
+            }
+            // 未知标记按字面文本保留
+            pending.push_str(&after[..end + 3]);
+            buf = &after[end + 3..];
+        } else {
+            pending.push_str(after);
+            buf = "";
+        }
+    }
+    pending.push_str(buf);
+    flush(&mut out, &mut pending);
+    if out.is_empty() {
+        out.push(ReplyAction::Text(seg.to_string()));
+    }
+    out
+}
+
+/// 按扩展名嗅探 QQ 素材 file_type：1 图片 / 2 视频 / 3 语音 / 4 其他文件。
+fn sniff_file_type(src: &str) -> u32 {
+    let lower = src.to_ascii_lowercase();
+    if ["jpg", "jpeg", "png", "bmp", "webp"]
+        .iter()
+        .any(|e| lower.ends_with(e))
+    {
+        1
+    } else if ["mp4", "mov", "mkv"].iter().any(|e| lower.ends_with(e)) {
+        2
+    } else if lower.ends_with(".silk") {
+        3
+    } else {
+        4
+    }
+}
+
+/// Markdown 消息发送（msg_type=2，被动优先），共用 SEND_SEQ 防撞号。
+async fn send_markdown_once(api: &QqApi, conv_id: &str, msg_id: &str, md: &str) -> AppResult<()> {
+    use std::sync::atomic::Ordering;
+    let passive = !msg_id.is_empty();
+    let seq = SEND_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let msg = SendMsg {
+        msg_type: 2,
+        content: None,
+        markdown: Some(json!({"content": md})),
+        msg_id: passive.then(|| msg_id.to_string()),
+        msg_seq: Some(seq),
+        media: None,
+    };
+    let res = if let Some(t) = conv_id.strip_prefix("group:") {
+        api.send_group(t, &msg).await
+    } else if let Some(t) = conv_id.strip_prefix("c2c:") {
+        api.send_c2c(t, &msg).await
+    } else {
+        return Err(AppError::Config(format!("未知会话前缀: {conv_id}")));
+    };
+    res.map(|_| ())
+        .map_err(|e| AppError::QqApi(format!("markdown 发送失败: {e}")))
+}
+
+/// 媒体发送：url 走服务端代下载，路径走本地直传/分片，上传后 msg_type=7 发出。
+async fn send_media(api: &QqApi, conv_id: &str, msg_id: &str, src: &str) -> AppResult<()> {
+    use std::sync::atomic::Ordering;
+    let (target, is_group) = if let Some(t) = conv_id.strip_prefix("group:") {
+        (t, true)
+    } else if let Some(t) = conv_id.strip_prefix("c2c:") {
+        (t, false)
+    } else {
+        return Err(AppError::Config(format!("未知会话前缀: {conv_id}")));
+    };
+    let media_src = if src.starts_with("http://") || src.starts_with("https://") {
+        MediaSrc::Url(src.to_string())
+    } else {
+        if !std::path::Path::new(src).exists() {
+            return Err(AppError::ParamError(format!("文件不存在: {src}")));
+        }
+        MediaSrc::Path(std::path::PathBuf::from(src))
+    };
+    let file_type = sniff_file_type(src);
+    let fi = if is_group {
+        api.upload_group_file(target, file_type, media_src).await
+    } else {
+        api.upload_user_file(target, file_type, media_src).await
+    }
+    .map_err(|e| AppError::QqApi(format!("上传失败: {e}")))?;
+    let passive = !msg_id.is_empty();
+    let seq = SEND_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let msg = SendMsg {
+        msg_type: 7,
+        content: None,
+        msg_id: passive.then(|| msg_id.to_string()),
+        msg_seq: Some(seq),
+        media: Some(json!({"file_info": fi})),
+        markdown: None,
+    };
+    let res = if is_group {
+        api.send_group(target, &msg).await
+    } else {
+        api.send_c2c(target, &msg).await
     };
     res.map(|_| ())
         .map_err(|e| AppError::QqApi(format!("发送失败: {e}")))
@@ -1012,5 +1191,54 @@ pub async fn maintenance_loop(db: Arc<Db>, cfg: Arc<Config>, supervisor: Supervi
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reply_action_tests {
+    use super::*;
+
+    #[test]
+    fn parse_plain_text_passthrough() {
+        let acts = parse_reply_actions("你好呀");
+        assert_eq!(acts, vec![ReplyAction::Text("你好呀".into())]);
+    }
+
+    #[test]
+    fn parse_mixed_markdown_file_and_text() {
+        let seg = "这是说明文字\n<<<markdown>>># 标题\n**加粗**<<<</markdown>>>\n然后发个文件 <<<file:sandbox/报告.pdf>>> 完毕";
+        let acts = parse_reply_actions(seg);
+        assert_eq!(acts.len(), 5);
+        assert_eq!(acts[0], ReplyAction::Text("这是说明文字".into()));
+        assert_eq!(acts[1], ReplyAction::Markdown("# 标题\n**加粗**".into()));
+        assert_eq!(acts[2], ReplyAction::Text("然后发个文件".into()));
+        assert_eq!(
+            acts[3],
+            ReplyAction::Media {
+                src: "sandbox/报告.pdf".into()
+            }
+        );
+        assert_eq!(acts[4], ReplyAction::Text("完毕".into()));
+    }
+
+    #[test]
+    fn parse_url_media_and_unknown_marker_passthrough() {
+        let acts = parse_reply_actions("<<<url:https://x/a.png>>>");
+        assert_eq!(
+            acts,
+            vec![ReplyAction::Media {
+                src: "https://x/a.png".into()
+            }]
+        );
+        let acts2 = parse_reply_actions("a <<<notamark>>> b");
+        assert_eq!(acts2, vec![ReplyAction::Text("a <<<notamark>>> b".into())]);
+    }
+
+    #[test]
+    fn sniff_file_types() {
+        assert_eq!(sniff_file_type("a.PNG"), 1);
+        assert_eq!(sniff_file_type("b.mp4"), 2);
+        assert_eq!(sniff_file_type("c.silk"), 3);
+        assert_eq!(sniff_file_type("d.pdf"), 4);
     }
 }
