@@ -19,6 +19,9 @@ Streamable HTTP（POST + `Mcp-Session-Id`/`MCP-Protocol-Version` 头，SSE data:
 （`Arc<Semaphore>` owned permit），Write/Irreversible 先锁 `write_gate` Mutex 再取 permit
 （等效全局串行，防止多写竞态与 QQ 限频放大）。超时按 `ToolDef.timeout_secs`，
 缺省回落 `agent.tool_timeout_secs`（config.rs:103 = 30s measured）。
+Planner 层同层并发：DAG 中依赖全部就绪的节点一批 ≤`MAX_PARALLEL_NODES=4` 个
+并发执行（`join_all`，planner/mod.rs run 的 'levels 循环）；`tokens_used` 预算计数
+为 AtomicU64 共享累加；Write 工具并发申请时由 write_gate 自动退化为串行，语义不变。
 
 ## 机制（为什么能成）
 

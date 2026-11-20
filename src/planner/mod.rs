@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use futures_util::future::join_all;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::error::AppError;
 
 pub const MAX_PLAN_NODES: usize = 12;
@@ -17,6 +20,8 @@ pub const WALL_CLOCK: Duration = Duration::from_secs(120);
 pub const CYCLE_LIMIT: usize = 3;
 pub const NO_PROGRESS_LIMIT: usize = 5;
 pub const REPLAN_ATTEMPTS: u32 = 2;
+/// 同层（依赖全就绪）节点的最大并发数。
+pub const MAX_PARALLEL_NODES: usize = 4;
 
 /// 工具执行上下文（随会话下发）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,7 +262,8 @@ pub struct Planner<E: ToolExecutor, L: LlmBridge> {
     llm: std::sync::Arc<L>,
     ctx: ToolCtx,
     experiences: Vec<String>,
-    tokens_used: u64,
+    /// 累计 token 预算计数（原子：同层节点并发执行时共享累加）。
+    tokens_used: AtomicU64,
 }
 
 impl<E: ToolExecutor, L: LlmBridge> Planner<E, L> {
@@ -272,7 +278,7 @@ impl<E: ToolExecutor, L: LlmBridge> Planner<E, L> {
             llm,
             ctx,
             experiences,
-            tokens_used: 0,
+            tokens_used: AtomicU64::new(0),
         }
     }
 
@@ -285,9 +291,9 @@ impl<E: ToolExecutor, L: LlmBridge> Planner<E, L> {
         h
     }
 
-    async fn llm_call(&mut self, kind: &str, prompt: &str) -> Result<String, AppError> {
+    async fn llm_call(&self, kind: &str, prompt: &str) -> Result<String, AppError> {
         let (text, tok) = self.llm.complete(kind, prompt).await?;
-        self.tokens_used += tok;
+        self.tokens_used.fetch_add(tok, Ordering::Relaxed);
         Ok(text)
     }
 
@@ -330,7 +336,7 @@ impl<E: ToolExecutor, L: LlmBridge> Planner<E, L> {
     }
 
     async fn run_node_react(
-        &mut self,
+        &self,
         node: &PlanNode,
         prev_results: &HashMap<String, String>,
         started: Instant,
@@ -347,7 +353,7 @@ impl<E: ToolExecutor, L: LlmBridge> Planner<E, L> {
             .join("\n");
         loop {
             // 终止：预算 / 墙钟 / 步数
-            if self.tokens_used >= TOKEN_BUDGET {
+            if self.tokens_used.load(Ordering::Relaxed) >= TOKEN_BUDGET {
                 return NodeOutcome {
                     obs: String::new(),
                     ok: false,
@@ -438,43 +444,73 @@ impl<E: ToolExecutor, L: LlmBridge> Planner<E, L> {
         'outer: for _attempt_round in 0..2u32 {
             let order = toposort(&nodes)?;
             let mut dirty: HashSet<usize> = HashSet::new();
-            for &i in &order {
-                let node = nodes[i].clone();
-                if node.status == NodeStatus::Done && !dirty.contains(&i) {
-                    continue; // 已完成缓存复用
+            'levels: loop {
+                // 同层并发：依赖全部就绪（Done 且未标脏）的待跑节点，一批最多 MAX_PARALLEL_NODES 个
+                let ready: Vec<usize> = order
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        let n = &nodes[i];
+                        let need_run = n.status == NodeStatus::Pending || dirty.contains(&i);
+                        need_run
+                            && n.deps.iter().all(|d| {
+                                nodes.iter().enumerate().any(|(j, x)| {
+                                    x.id == *d
+                                        && x.status == NodeStatus::Done
+                                        && !dirty.contains(&j)
+                                })
+                            })
+                    })
+                    .take(MAX_PARALLEL_NODES)
+                    .collect();
+                if ready.is_empty() {
+                    break 'levels;
                 }
-                let out = self.run_node_react(&node, &results, started).await;
-                nodes[i].status = if out.ok {
-                    NodeStatus::Done
-                } else {
-                    NodeStatus::Failed
-                };
-                nodes[i].attempts += 1;
-                nodes[i].result = out.obs.clone();
-                if let Some(r) = out.reason {
-                    reason = r;
-                    break 'outer;
-                }
-                if out.ok {
-                    results.insert(node.id.clone(), out.obs);
-                } else {
-                    // 失败：attempts≥2 → 局部重规划（脏区=失败节点+下游），本轮内重跑；否则外层重试
-                    if node.attempts >= REPLAN_ATTEMPTS {
-                        let mut downstream = HashSet::new();
-                        for (j, n) in nodes.iter().enumerate() {
-                            if n.deps.contains(&node.id) {
-                                downstream.insert(j);
-                            }
-                        }
-                        nodes[i].status = NodeStatus::Pending;
-                        dirty.insert(i);
-                        for &d in &downstream {
-                            nodes[d].status = NodeStatus::Pending;
-                        }
-                        dirty.extend(downstream.iter().copied());
+                let futs = ready.iter().map(|&i| {
+                    let node = nodes[i].clone();
+                    let planner = &*self;
+                    let results = &results;
+                    async move { (i, planner.run_node_react(&node, results, started).await) }
+                });
+                let outs = join_all(futs).await;
+                let mut retry_round = false;
+                for (i, out) in outs {
+                    let node_id = nodes[i].id.clone();
+                    nodes[i].status = if out.ok {
+                        NodeStatus::Done
                     } else {
-                        continue 'outer; // 外层重试整轮
+                        NodeStatus::Failed
+                    };
+                    nodes[i].attempts += 1;
+                    nodes[i].result = out.obs.clone();
+                    if let Some(r) = out.reason {
+                        reason = r;
+                        break 'outer;
                     }
+                    if out.ok {
+                        results.insert(node_id, out.obs);
+                    } else {
+                        // 失败：attempts≥2 → 局部重规划（脏区=失败节点+下游），本轮内重跑；否则外层重试
+                        if nodes[i].attempts >= REPLAN_ATTEMPTS {
+                            let downstream: Vec<usize> = nodes
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, n)| n.deps.contains(&node_id))
+                                .map(|(j, _)| j)
+                                .collect();
+                            nodes[i].status = NodeStatus::Pending;
+                            dirty.insert(i);
+                            for &d in &downstream {
+                                nodes[d].status = NodeStatus::Pending;
+                                dirty.insert(d);
+                            }
+                        } else {
+                            retry_round = true; // 外层重试整轮
+                        }
+                    }
+                }
+                if retry_round {
+                    continue 'outer;
                 }
             }
             // 全部完成 → root 结果即答案
