@@ -117,8 +117,10 @@ async fn main() {
         sup,
     ));
 
-    // 5.5) 子 Agent worker 循环（拉取 TaskAssign → 限权执行 → 回传 TaskResult）
-    tokio::spawn(rt.clone().subagent_worker_loop());
+    // 5.5) 子 Agent worker 循环 ×N 并行实例（N=[agent].max_subagents，各自拉自己信箱）
+    for i in 1..=cfg.agent.max_subagents.max(1) {
+        tokio::spawn(rt.clone().subagent_worker_loop(format!("worker-{i}")));
+    }
 
     // 6) Ctrl-C 收尾
     {

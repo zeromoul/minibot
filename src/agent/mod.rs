@@ -2,6 +2,7 @@
 //! 信封先落 agent_messages 再投递；任务九态 revision CAS；lease TTL 30s；
 //! reap_orphans 30s；中断级联 DFS 2s 未 ack→abort；子 Agent 间禁直连。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -416,6 +417,36 @@ impl AgentStore {
     }
 
     /// 子任务键列表（中断级联 DFS 用）。
+    /// 在 worker-{1..count} 中选 Running 任务最少的一个（全空闲返回 worker-1）。
+    /// 并行派发用：主 Agent spawn_task 不指定 worker 时自动负载均衡。
+    pub fn least_loaded_worker(&self, prefix: &str, count: usize) -> Result<String, AppError> {
+        let conn = self.db.lock();
+        let mut st = conn
+            .prepare(&format!(
+                "SELECT owner, COUNT(*) AS n FROM tasks WHERE status='Running' AND owner LIKE '{prefix}%' GROUP BY owner"
+            ))
+            .map_err(|e| AppError::db(format!("least_loaded: {e}")))?;
+        let mut counts: HashMap<String, i64> = HashMap::new();
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| AppError::db(format!("least_loaded: {e}")))?;
+        for row in rows {
+            let (k, c) = row.map_err(|e| AppError::db(format!("least_loaded: {e}")))?;
+            counts.insert(k, c);
+        }
+        drop(st);
+        let mut best = 1usize;
+        let mut best_n = i64::MAX;
+        for i in 1..=count.max(1) {
+            let n = counts.get(&format!("{prefix}{i}")).copied().unwrap_or(0);
+            if n < best_n {
+                best_n = n;
+                best = i;
+            }
+        }
+        Ok(format!("{prefix}{best}"))
+    }
+
     pub fn children_of(&self, task_key: &str) -> Result<Vec<String>, AppError> {
         let conn = self.db.lock();
         let mut st = conn
@@ -611,6 +642,58 @@ mod tests {
             !sup.store
                 .transition("t1", rev, TaskStatus::Completed, None, None, None)
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn least_loaded_worker_balances() {
+        let (_p, db) = tmp_db();
+        let sup = Supervisor::new(db, "supervisor");
+        let payload = DispatchPayload {
+            goal: "do x".into(),
+            context_refs: vec![],
+            tool_allowlist: vec![],
+            write_scope: vec![],
+            budget: Budget::default(),
+        };
+        // 全空闲 → worker-1
+        assert_eq!(
+            sup.store.least_loaded_worker("worker-", 4).unwrap(),
+            "worker-1"
+        );
+        // worker-1 领一个 Running → 均衡器应选 worker-2
+        sup.dispatch("t1", "t", "g", &payload, "worker-1", "c1", "tr1")
+            .unwrap();
+        let (rev, _, _) = sup.store.get_task("t1").unwrap().unwrap();
+        sup.store
+            .transition("t1", rev, TaskStatus::Running, Some("worker-1"), None, None)
+            .unwrap();
+        assert_eq!(
+            sup.store.least_loaded_worker("worker-", 4).unwrap(),
+            "worker-2"
+        );
+        // worker-2 也领一个 → worker-3/4 空闲，均衡器选 worker-3
+        sup.dispatch("t2", "t", "g", &payload, "worker-2", "c1", "tr1")
+            .unwrap();
+        let (rev2, _, _) = sup.store.get_task("t2").unwrap().unwrap();
+        sup.store
+            .transition(
+                "t2",
+                rev2,
+                TaskStatus::Running,
+                Some("worker-2"),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            sup.store.least_loaded_worker("worker-", 4).unwrap(),
+            "worker-3"
+        );
+        // 限 2 个 worker 时两者并列 1，取先者 worker-1
+        assert_eq!(
+            sup.store.least_loaded_worker("worker-", 2).unwrap(),
+            "worker-1"
         );
     }
 

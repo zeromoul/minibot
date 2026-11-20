@@ -407,14 +407,14 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
             "properties":{
                 "goal":{"type":"string","description":"任务目标，完整自包含描述"},
                 "title":{"type":"string","description":"任务标题，默认「子任务」"},
-                "worker":{"type":"string","description":"执行者名，默认 worker-1"},
+                "worker":{"type":"string","description":"执行者名，缺省=自动选最空闲的 worker（并行负载均衡）"},
                 "tool_allowlist":{"type":"array","items":{"type":"string"},"description":"子 Agent 可用工具白名单；空=默认集（不含 shell 与 agent 管理类工具）"},
                 "write_scope":{"type":"array","items":{"type":"string"},"description":"可写路径 glob 列表（可选）"},
                 "max_turns":{"type":"number","description":"最大步数，默认 24"},
                 "deadline_ms":{"type":"number","description":"任务截止毫秒，默认 300000"}
             }
         }),
-        deps = [sup = supervisor.clone()],
+        deps = [sup = supervisor.clone(), cfg2 = cfg.clone()],
         |args| {
             let goal = args
                 .get("goal")
@@ -426,11 +426,14 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
                 .and_then(Value::as_str)
                 .unwrap_or("子任务")
                 .to_string();
-            let worker = args
-                .get("worker")
-                .and_then(Value::as_str)
-                .unwrap_or("worker-1")
-                .to_string();
+            let worker = match args.get("worker").and_then(Value::as_str) {
+                Some(w) if !w.trim().is_empty() => w.to_string(),
+                // 缺省：在 worker-1..N 中选 Running 任务最少的（并行负载均衡）
+                _ => sup
+                    .store
+                    .least_loaded_worker("worker-", cfg2.agent.max_subagents)
+                    .unwrap_or_else(|_| "worker-1".to_string()),
+            };
             let conv = args
                 .get("conversation_id")
                 .and_then(Value::as_str)

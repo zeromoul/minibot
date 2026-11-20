@@ -729,19 +729,20 @@ fn wants_plan(s: &str) -> bool {
 // 子 Agent Worker：拉取 TaskAssign 信封 → 限权执行 → 回传 TaskResult
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Worker 名（spawn_task 默认派发给它；worker_loop 轮询它的信箱）。
-const WORKER_NAME: &str = "worker-1";
+/// Worker 名前缀：worker-{1..N} 并行实例（N=[agent].max_subagents）。
+pub const WORKER_PREFIX: &str = "worker-";
 /// Worker 轮询间隔。
 const WORKER_POLL: Duration = Duration::from_secs(2);
 
 impl Runtime {
-    /// 子 Agent 执行循环：每 2s 拉一次 worker-1 信箱，逐个执行 TaskAssign。
+    /// 子 Agent 执行循环（每实例一个，worker-{1..N} 并行）：每 2s 拉一次自己信箱，
+    /// 逐个执行 TaskAssign；CAS 占坑保证同一任务只被一个 worker 领走。
     /// 中断语义：interrupt_cascade 已把任务翻 Cancelled，worker 启动前 CAS 检查终态即跳过。
-    pub async fn subagent_worker_loop(self: Arc<Self>) {
-        info!("子 Agent worker 循环启动（worker={WORKER_NAME}）");
+    pub async fn subagent_worker_loop(self: Arc<Self>, worker: String) {
+        info!("子 Agent worker 循环启动（worker={worker}）");
         loop {
             tokio::time::sleep(WORKER_POLL).await;
-            let envelopes = match self.sup.store.fetch_inbox(WORKER_NAME, 2) {
+            let envelopes = match self.sup.store.fetch_inbox(&worker, 2) {
                 Ok(v) => v,
                 Err(e) => {
                     warn!("worker fetch_inbox 失败: {e}");
@@ -752,7 +753,7 @@ impl Runtime {
                 if env.kind != EnvelopeKind::TaskAssign {
                     continue;
                 }
-                if let Err(e) = self.worker_task_step(&env).await {
+                if let Err(e) = self.worker_task_step(&env, &worker).await {
                     error!("worker 执行任务失败: {e}（msg_id={}）", env.msg_id);
                 }
             }
@@ -760,7 +761,7 @@ impl Runtime {
     }
 
     /// 执行单个 TaskAssign：CAS 占坑 Running → 限权跑 planner → Completed/Failed + 回信。
-    async fn worker_task_step(&self, env: &AgentEnvelope) -> AppResult<()> {
+    async fn worker_task_step(&self, env: &AgentEnvelope, worker: &str) -> AppResult<()> {
         // msg_id = "m-{task_key}-{ts}"：剥前缀与尾时间戳还原 task_key
         let raw = env.msg_id.trim_start_matches("m-");
         let task_key = raw.rsplit_once('-').map(|(k, _)| k).unwrap_or(raw);
@@ -776,7 +777,7 @@ impl Runtime {
             task_key,
             rev,
             TaskStatus::Running,
-            Some(WORKER_NAME),
+            Some(worker),
             Some(lease),
             None,
         )? {
@@ -801,7 +802,7 @@ impl Runtime {
             .run_planner(
                 &payload.goal,
                 &env.conversation_id,
-                WORKER_NAME,
+                worker,
                 &env.msg_id,
                 &env.trace_id,
                 Some(allow),
@@ -827,7 +828,7 @@ impl Runtime {
                     task_key,
                     rev2,
                     TaskStatus::Completed,
-                    Some(WORKER_NAME),
+                    Some(worker),
                     None,
                     Some(&tr),
                 );
@@ -835,7 +836,7 @@ impl Runtime {
                     msg_id: format!("r-{}-{}", task_key, Db::now_ms()),
                     conversation_id: env.conversation_id.clone(),
                     trace_id: env.trace_id.clone(),
-                    from: WORKER_NAME.to_string(),
+                    from: worker.to_string(),
                     to: self.sup.self_name.clone(),
                     kind: EnvelopeKind::TaskResult,
                     payload: serde_json::to_value(&tr).map_err(AppError::Json)?,
@@ -866,7 +867,7 @@ impl Runtime {
                     task_key,
                     rev2,
                     TaskStatus::Failed,
-                    Some(WORKER_NAME),
+                    Some(worker),
                     None,
                     Some(&tr),
                 );
@@ -874,7 +875,7 @@ impl Runtime {
                     msg_id: format!("r-{}-{}", task_key, Db::now_ms()),
                     conversation_id: env.conversation_id.clone(),
                     trace_id: env.trace_id.clone(),
-                    from: WORKER_NAME.to_string(),
+                    from: worker.to_string(),
                     to: self.sup.self_name.clone(),
                     kind: EnvelopeKind::TaskResult,
                     payload: serde_json::to_value(&tr).map_err(AppError::Json)?,
