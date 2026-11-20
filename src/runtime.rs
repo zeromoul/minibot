@@ -42,6 +42,10 @@ struct RuntimeExecutor {
     cfg: Arc<Config>,
 }
 
+/// 仅管理员可用的工具：非 admin 用户（不在 guard.admin_openids）的
+/// allowlist 会被剔除这些工具，从 guard 白名单层硬拒。
+const ADMIN_ONLY_TOOLS: &[&str] = &["shell"];
+
 impl ToolExecutor for RuntimeExecutor {
     fn execute(
         &self,
@@ -56,6 +60,25 @@ impl ToolExecutor for RuntimeExecutor {
             let args: Value = serde_json::from_str(&args_json)
                 .map_err(|e| AppError::ParamError(format!("args json: {e}")))?;
             let trace_id = format!("{}-{}", ctx.session_id, ctx.msg_id);
+            // 角色 → allowlist：admin（扫码绑定的 user_openid 或配置白名单）拿全集；
+            // 其他用户剔除 ADMIN_ONLY_TOOLS。空 override = 全集（registry 语义）。
+            let is_admin = !self.cfg.guard.admin_openids.is_empty()
+                && self
+                    .cfg
+                    .guard
+                    .admin_openids
+                    .iter()
+                    .any(|a| a == &ctx.user_openid);
+            let allow: Vec<String> = if is_admin {
+                Vec::new()
+            } else {
+                self.reg
+                    .list()
+                    .into_iter()
+                    .filter(|d| !ADMIN_ONLY_TOOLS.contains(&d.name.as_str()))
+                    .map(|d| d.name.clone())
+                    .collect()
+            };
             let v = self
                 .reg
                 .dispatch(
@@ -66,7 +89,7 @@ impl ToolExecutor for RuntimeExecutor {
                     Some(&ctx.msg_id),
                     &self.cfg,
                     &self.db,
-                    &[],
+                    &allow,
                     None,
                 )
                 .await?;

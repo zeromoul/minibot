@@ -162,6 +162,9 @@ pub struct GuardCfg {
     /// 允许 shell 工具执行的目录（受限白名单；绝对路径）
     #[serde(default)]
     pub shell_allow_dirs: Vec<String>,
+    /// 允许使用 shell 等管理员工具的 QQ openid 白名单（空 = 无人可用 shell，安全默认）
+    #[serde(default)]
+    pub admin_openids: Vec<String>,
     /// 每用户每分钟最大回复条数（熔断）
     #[serde(default = "d_rate")]
     pub rate_limit_per_min: u32,
@@ -173,6 +176,7 @@ impl Default for GuardCfg {
     fn default() -> Self {
         Self {
             shell_allow_dirs: Vec::new(),
+            admin_openids: Vec::new(),
             rate_limit_per_min: d_rate(),
             sensitive_tools: Vec::new(),
         }

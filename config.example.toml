@@ -49,4 +49,5 @@ evolve_every_tasks = 10        # 每 N 次任务触发一次经验蒸馏
 
 [guard]
 shell_allow_dirs = ["C:/Users/25375/Desktop/minibot/sandbox"]  # shell 工具工作目录白名单
+admin_openids = []                                             # 可用 shell 的 QQ openid 白名单（扫码绑定回填 user_openid；空 = 无人可用 shell）
 rate_limit_per_min = 20                                        # 每用户每分钟回复上限
