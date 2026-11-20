@@ -6,7 +6,7 @@ app_id = ""            # [TARGET=QQ_APP_ID]
 app_secret = ""        # [TARGET=QQ_APP_SECRET]
 # true = 沙箱 sandbox.api.sgroup.qq.com（先在测试群验证）；false = 生产 api.sgroup.qq.com
 sandbox = true
-# intents 位组合；默认 1<<25 = 群 AT 消息 + 单聊消息（v2 事件）
+# intents 位组合；默认 1<<25 = 群 AT 消息 + 群全量消息(需平台白名单) + 单聊消息（v2 事件）
 intents = 33554432
 heartbeat_ms = 30000
 

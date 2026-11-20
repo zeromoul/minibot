@@ -4,7 +4,7 @@
 use serde::Deserialize;
 use std::path::Path;
 
-pub const INTENT_GROUP_AND_C2C: u32 = 1 << 25; // GROUP_AT_MESSAGE_CREATE / C2C_MESSAGE_CREATE ...
+pub const INTENT_GROUP_AND_C2C: u32 = 1 << 25; // GROUP_AT_MESSAGE_CREATE / GROUP_MESSAGE_CREATE(需白名单) / C2C_MESSAGE_CREATE ...
 pub const INTENT_DIRECT_MESSAGE: u32 = 1 << 12;
 pub const INTENT_PUBLIC_GUILD_MESSAGES: u32 = 1 << 30;
 

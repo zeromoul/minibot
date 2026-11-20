@@ -294,8 +294,10 @@ impl Runtime {
 
     async fn handle_event_inner(&self, ev: &QqEvent) -> AppResult<()> {
         // 1) 只处理群 AT / C2C 事件，解析会话键
+        // 群消息全量模式 GROUP_MESSAGE_CREATE：与 @ 模式同 intents 位（1<<25），
+        // 但需在 q.qq.com 平台单独申请白名单后才收到该事件；payload 结构与 @ 模式一致。
         let (conv_id, user_openid) = match ev.t.as_str() {
-            "GROUP_AT_MESSAGE_CREATE" => {
+            "GROUP_AT_MESSAGE_CREATE" | "GROUP_MESSAGE_CREATE" => {
                 let gid =
                     ev.d.get("group_openid")
                         .and_then(|v| v.as_str())
