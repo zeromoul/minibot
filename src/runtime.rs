@@ -333,6 +333,25 @@ impl Runtime {
             return Ok(());
         }
 
+        // 1.5) 用户白名单（nanobot allowFrom 同款）：空 = 放行；
+        // 未授权：C2C 回配对提示，群静默（不下载附件、不 ack）
+        if !self.cfg.qq.allow_from.is_empty()
+            && !self.cfg.qq.allow_from.iter().any(|a| a == &user_openid)
+        {
+            warn!(user = %user_openid, %conv_id, "用户不在 allow_from 白名单");
+            if conv_id.starts_with("c2c:") {
+                let _ = send_once(
+                    &self.api,
+                    &conv_id,
+                    &ev.msg_id,
+                    "你还没有接入本机器人的权限，请联系管理员将你的 openid 加入 allow_from。",
+                    None,
+                )
+                .await;
+            }
+            return Ok(());
+        }
+
         // 3) 提取正文（群 AT 事件 content 以 @机器人 开头）
         let mut content =
             ev.d.get("content")
@@ -345,9 +364,19 @@ impl Runtime {
                 None => content.clear(),
             }
         }
-        let content = content.trim().to_string();
-        // 3.5) 多模态：下载消息附件图片（≤3 张，每张 ≤10MB），转 OpenAI 协议 image_url 分段
+        let mut content = content.trim().to_string();
+        // 3.4) 引用消息上下文（v2 事件不回传原文，仅标注引用关系）
+        if let Some(r) = ev.d.get("message_reference") {
+            let rid = r.get("message_id").and_then(Value::as_str).unwrap_or("?");
+            if !content.is_empty() {
+                content = format!("（回复了引用消息 {rid}）\n{content}");
+            } else {
+                content = format!("（回复了引用消息 {rid}）");
+            }
+        }
+        // 3.5) 多模态 + 附件落盘：图片转 OpenAI image_url 分段；文件（含图片副本）下载到 media_dir
         let mut images: Vec<(String, String)> = Vec::new(); // (mime, base64)
+        let mut file_notes: Vec<String> = Vec::new();
         for att in
             ev.d.get("attachments")
                 .and_then(|v| v.as_array())
@@ -358,19 +387,30 @@ impl Runtime {
                 .get("content_type")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            let filename = att.get("filename").and_then(|v| v.as_str()).unwrap_or("");
             let Some(url) = att.get("url").and_then(|v| v.as_str()) else {
                 continue;
             };
-            if !ct.starts_with("image") && !url.contains("multimedia") {
-                continue;
-            }
-            match self.api.download_image(url).await {
-                Ok((bytes, mime)) => {
-                    use base64::Engine as _;
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    images.push((mime, b64));
+            let looks_image = ct.starts_with("image") || url.contains("multimedia");
+            if looks_image {
+                match self.api.download_image(url).await {
+                    Ok((bytes, mime)) => {
+                        use base64::Engine as _;
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        images.push((mime, b64));
+                    }
+                    Err(e) => warn!(error = %e, "附件图片下载失败（跳过）"),
                 }
-                Err(e) => warn!(error = %e, "附件图片下载失败（跳过）"),
+            }
+            // 统一落盘（图片也存副本），LLM 可用 read_file 等工具二次处理
+            if let Some(note) = self.save_attachment(url, filename).await {
+                file_notes.push(note);
+            }
+        }
+        if !file_notes.is_empty() {
+            content.push_str("\n\n收到的文件:");
+            for n in &file_notes {
+                content.push_str(&format!("\n- {n}"));
             }
         }
         if content.is_empty() && images.is_empty() {
@@ -401,6 +441,11 @@ impl Runtime {
         ) {
             warn!("限频命中 user={user_openid}，静默丢弃");
             return Ok(()); // 静默，避免回复风暴
+        }
+
+        // 4.2) 收到即回执（nanobot ackMessage 同款）：LLM 延迟期间先给用户反馈
+        if !self.cfg.qq.ack_message.is_empty() {
+            let _ = send_once(&self.api, &conv_id, &msg_id, &self.cfg.qq.ack_message, None).await;
         }
 
         // 4.5) 确认链短路：confirm <码> / confirm / cancel —— 在 LLM 之前处理
@@ -605,7 +650,9 @@ impl Runtime {
              <skill> 命中时严格按其中的步骤执行。\
              要发本地文件用 <<<file:路径>>>，发网络媒体用 <<<url:链接>>>，\
              发富文本用 <<<markdown>>>…<<<</markdown>>>；\
-             这些标记由系统解析后真实发送，不要在普通文字里解释它们。\n\n\
+             这些标记由系统解析后真实发送，不要在普通文字里解释它们；\
+             若确需展示标记本身（示例/说明），用反引号包裹（如 `<<<file:路径>>>`），\
+             反引号内的标记按普通文字发送。\n\n\
              {}\
              <memory>\n{mem_text}\n</memory>\n\n\
              <recent>\n{window_text}\n</recent>\n\n\
@@ -702,6 +749,67 @@ impl Runtime {
             out.push_str(&format!("\n（任务未完全达成：{reason:?}）"));
         }
         Ok(out)
+    }
+
+    /// 入站附件落盘（nanobot media_dir 同款）：SSRF 校验 + 文件名净化 + 扩展名嗅探。
+    /// 返回给 LLM 的说明行（"- {name}\n  saved: {path}"），失败返回 None。
+    async fn save_attachment(&self, url: &str, filename: &str) -> Option<String> {
+        const MAX_BYTES: u64 = 50 * 1024 * 1024;
+        if !matches!(crate::guard::Guard::check_http_url(url), Verdict::Allow) {
+            warn!(url = %crate::logging::truncate(url, 120), "附件 URL 未通过 SSRF 校验（跳过）");
+            return None;
+        }
+        let (bytes, ctype) = match self.api.download_file(url, MAX_BYTES).await {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(url = %crate::logging::truncate(url, 120), %e, "附件下载失败（跳过）");
+                return None;
+            }
+        };
+        let safe = sanitize_filename(filename);
+        let ts = Db::now_ms();
+        let ext = {
+            let from_name = std::path::Path::new(&safe)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!(".{e}"));
+            from_name.unwrap_or_else(|| ext_from_url_ctype(url, &ctype))
+        };
+        let name = if safe.is_empty() {
+            format!("qq_file_{ts}{ext}")
+        } else if std::path::Path::new(&safe).extension().is_some() {
+            safe.clone()
+        } else {
+            format!("{safe}{ext}")
+        };
+        let dir = std::path::Path::new(&self.cfg.qq.media_dir);
+        if std::fs::create_dir_all(dir).is_err() {
+            warn!("附件目录创建失败: {}", self.cfg.qq.media_dir);
+            return None;
+        }
+        let mut target = dir.join(&name);
+        if target.exists() {
+            target = dir.join(format!(
+                "{}_{}{}",
+                ts,
+                name.rsplit_once('.').map_or(name.as_str(), |(a, _)| a),
+                ext
+            ));
+        }
+        match std::fs::write(&target, &bytes) {
+            Ok(_) => {
+                info!(path = %target.display(), bytes = bytes.len(), "附件已保存");
+                Some(format!(
+                    "{}\n  saved: {}",
+                    if safe.is_empty() { name.clone() } else { safe },
+                    target.display()
+                ))
+            }
+            Err(e) => {
+                warn!(%e, "附件写盘失败");
+                None
+            }
+        }
     }
 
     /// 互动事件：PUT /interactions/{id} 回应（type=11 按钮回调 / 12 快捷菜单必须回应，
@@ -890,58 +998,97 @@ fn parse_reply_actions(seg: &str) -> Vec<ReplyAction> {
             pending.clear();
         }
     };
-    let mut buf = seg;
-    while let Some(pos) = buf.find("<<<") {
-        if pos > 0 {
-            pending.push_str(&buf[..pos]);
+    let b = seg.as_bytes();
+    let find_from = |hay: &[u8], pat: &str, from: usize| -> Option<usize> {
+        let p = pat.as_bytes();
+        if hay.len() < p.len() {
+            return None;
         }
-        let after = &buf[pos..];
-        if after.starts_with(MD_OPEN)
-            && let Some(end) = after.find(MD_CLOSE)
-        {
-            flush(&mut out, &mut pending, &mut pending_kb);
-            out.push(ReplyAction::Markdown(
-                after[MD_OPEN.len()..end].trim().to_string(),
-            ));
-            buf = &after[end + MD_CLOSE.len()..];
-            continue;
-        }
-        if let Some(end) = after.find(">>>") {
-            let inner = &after[3..end];
-            if let Some(src) = inner
-                .strip_prefix("file:")
-                .or_else(|| inner.strip_prefix("url:"))
-            {
-                flush(&mut out, &mut pending, &mut pending_kb);
-                out.push(ReplyAction::Media {
-                    src: src.trim().to_string(),
-                });
-                buf = &after[end + 3..];
-                continue;
+        (from..=hay.len() - p.len()).find(|&i| &hay[i..i + p.len()] == p)
+    };
+    let mut i = 0usize;
+    // 反引号奇偶开关：`...` 或 ```…``` 内的标记按字面保留（LLM 展示标记示例用）
+    let mut in_code = false;
+    while i < b.len() {
+        let tick = find_from(b, "`", i);
+        let mark = find_from(b, "<<<", i);
+        match (tick, mark) {
+            (Some(t), _) if mark.is_none() || t < mark.unwrap() => {
+                pending.push_str(&seg[i..t]);
+                in_code = !in_code;
+                i = t + 1;
             }
-            if let Some(spec) = inner.strip_prefix("buttons:") {
-                // 按钮键盘：优先附着到前文（"结果<<<buttons:..>>>"最常见）；
-                // 标记在文本前时挂到 pending，附着到下一段文本
-                if let Some(kb) = build_keyboard(spec) {
-                    if !pending.trim().is_empty() {
-                        out.push(ReplyAction::Text(pending.trim().to_string(), Some(kb)));
-                        pending.clear();
-                    } else if pending_kb.is_none() {
-                        pending_kb = Some(kb);
-                    }
+            (Some(t), None) => {
+                pending.push_str(&seg[i..t]);
+                in_code = !in_code;
+                i = t + 1;
+            }
+            (_, Some(m)) if !in_code => {
+                pending.push_str(&seg[i..m]);
+                let after = &seg[m..];
+                if after.starts_with(MD_OPEN)
+                    && let Some(end) = after.find(MD_CLOSE)
+                {
+                    flush(&mut out, &mut pending, &mut pending_kb);
+                    out.push(ReplyAction::Markdown(
+                        after[MD_OPEN.len()..end].trim().to_string(),
+                    ));
+                    i = m + MD_OPEN.len() + (end - MD_OPEN.len()) + MD_CLOSE.len();
+                    continue;
                 }
-                buf = &after[end + 3..];
-                continue;
+                if let Some(end) = after.find(">>>") {
+                    let inner = &after[3..end];
+                    if let Some(src) = inner
+                        .strip_prefix("file:")
+                        .or_else(|| inner.strip_prefix("url:"))
+                    {
+                        flush(&mut out, &mut pending, &mut pending_kb);
+                        out.push(ReplyAction::Media {
+                            src: src.trim().to_string(),
+                        });
+                        i = m + end + 3;
+                        continue;
+                    }
+                    if let Some(spec) = inner.strip_prefix("buttons:") {
+                        // 按钮键盘：优先附着到前文（"结果<<<buttons:..>>>"最常见）；
+                        // 标记在文本前时挂到 pending，附着到下一段文本
+                        if let Some(kb) = build_keyboard(spec) {
+                            if !pending.trim().is_empty() {
+                                out.push(ReplyAction::Text(pending.trim().to_string(), Some(kb)));
+                                pending.clear();
+                            } else if pending_kb.is_none() {
+                                pending_kb = Some(kb);
+                            }
+                        }
+                        i = m + end + 3;
+                        continue;
+                    }
+                    // 未知标记按字面文本保留
+                    pending.push_str(&after[..end + 3]);
+                    i = m + end + 3;
+                } else {
+                    pending.push_str(after);
+                    i = b.len();
+                }
             }
-            // 未知标记按字面文本保留
-            pending.push_str(&after[..end + 3]);
-            buf = &after[end + 3..];
-        } else {
-            pending.push_str(after);
-            buf = "";
+            // 代码区内：标记整段按字面（含包裹的 >>>）
+            (_, Some(m)) => match find_from(b, ">>>", m) {
+                Some(e) => {
+                    pending.push_str(&seg[m..e + 3]);
+                    i = e + 3;
+                }
+                None => {
+                    pending.push_str(&seg[m..]);
+                    i = b.len();
+                }
+            },
+            (None, None) => {
+                pending.push_str(&seg[i..]);
+                i = b.len();
+            }
         }
     }
-    pending.push_str(buf);
+    pending.push_str(&seg[i.min(b.len())..]);
     flush(&mut out, &mut pending, &mut pending_kb);
     if out.is_empty() {
         out.push(ReplyAction::Text(seg.to_string(), None));
@@ -998,6 +1145,44 @@ fn sniff_file_type(src: &str) -> u32 {
     } else {
         4
     }
+}
+
+/// 附件文件名净化（nanobot 同款语义）：仅保留字母数字 . - _ ( ) [ ] 与中日文字符。
+fn sanitize_filename(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric() || "._-()[]（）【】 ".contains(*c))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// 从 URL 路径或 content-type 嗅探扩展名（无后缀时兜底 .bin）。
+fn ext_from_url_ctype(url: &str, ctype: &str) -> String {
+    let from_url = url
+        .split(['?', '#'])
+        .next()
+        .and_then(|p| p.rsplit('/').next())
+        .and_then(|f| f.rsplit_once('.'))
+        .map(|(_, e)| format!(".{}", e.to_ascii_lowercase()))
+        .filter(|e| e.len() <= 6 && e[1..].chars().all(|c| c.is_ascii_alphanumeric()));
+    from_url.unwrap_or_else(|| {
+        let c = ctype.to_lowercase();
+        if c.contains("png") {
+            ".png".into()
+        } else if c.contains("jpeg") || c.contains("jpg") {
+            ".jpg".into()
+        } else if c.contains("gif") {
+            ".gif".into()
+        } else if c.contains("webp") {
+            ".webp".into()
+        } else if c.contains("pdf") {
+            ".pdf".into()
+        } else if c.contains("mp4") {
+            ".mp4".into()
+        } else {
+            ".bin".into()
+        }
+    })
 }
 
 /// Markdown 消息发送（msg_type=2，被动优先），共用 SEND_SEQ 防撞号。
@@ -1402,6 +1587,25 @@ mod reply_action_tests {
         match &acts[0] {
             ReplyAction::Text(_, Some(_)) => {}
             other => panic!("键盘应附着到后续文本，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn backtick_marker_kept_literal() {
+        let acts = parse_reply_actions("看这个：`<<<file:noexist>>>` 是标记示例");
+        assert_eq!(acts.len(), 1);
+        match &acts[0] {
+            ReplyAction::Text(t, None) => {
+                assert!(t.contains("<<<file:noexist>>>"), "应字面保留: {t}")
+            }
+            other => panic!("期望纯文本，实际 {other:?}"),
+        }
+        // ``` 围栏内同样字面保留
+        let acts2 = parse_reply_actions("```rust\n// <<<url:http://x>>>\n```");
+        assert_eq!(acts2.len(), 1);
+        match &acts2[0] {
+            ReplyAction::Text(t, None) => assert!(t.contains("<<<url:http://x>>>")),
+            other => panic!("期望纯文本，实际 {other:?}"),
         }
     }
 

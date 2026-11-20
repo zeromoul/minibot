@@ -40,6 +40,21 @@ pub struct QqCfg {
     /// 心跳间隔毫秒（若 Hello 未给则用此值）
     #[serde(default = "d_heartbeat")]
     pub heartbeat_ms: u64,
+    /// 用户白名单（openid）；空 = 允许所有人。未授权：C2C 回提示、群静默。
+    #[serde(default)]
+    pub allow_from: Vec<String>,
+    /// 收到消息即回执的提示语；空 = 关闭（nanobot ackMessage 同款）
+    #[serde(default = "d_ack")]
+    pub ack_message: String,
+    /// 入站附件保存目录
+    #[serde(default = "d_media_dir")]
+    pub media_dir: String,
+}
+fn d_ack() -> String {
+    "⏳ 处理中…".into()
+}
+fn d_media_dir() -> String {
+    "sandbox/attachments".into()
 }
 impl Default for QqCfg {
     fn default() -> Self {
@@ -49,6 +64,9 @@ impl Default for QqCfg {
             sandbox: d_true(),
             intents: d_intents(),
             heartbeat_ms: d_heartbeat(),
+            allow_from: Vec::new(),
+            ack_message: d_ack(),
+            media_dir: d_media_dir(),
         }
     }
 }

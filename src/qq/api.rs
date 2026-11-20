@@ -523,6 +523,43 @@ impl QqApi {
     }
 
     /// 任意 JSON body 的 POST（流式消息等非 SendMsg 结构复用 send 的日志/鉴权/错误路径）。
+    /// 通用文件下载（入站附件/出站 URL 媒体）：UA、大小上限、返回字节与 content-type。
+    /// SSRF 校验由调用方（guard::check_http_url）负责。
+    pub async fn download_file(
+        &self,
+        url: &str,
+        max_bytes: u64,
+    ) -> Result<(Vec<u8>, String), String> {
+        let resp = self
+            .http
+            .get(url)
+            .header("User-Agent", "minibot/0.1")
+            .timeout(std::time::Duration::from_secs(60))
+            .send()
+            .await
+            .map_err(|e| format!("下载失败: {e}"))?;
+        let status = resp.status();
+        if status != reqwest::StatusCode::OK {
+            return Err(format!("下载失败 status={status}"));
+        }
+        let ctype = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        if let Some(len) = resp.content_length()
+            && len > max_bytes
+        {
+            return Err(format!("文件超过上限 {max_bytes} 字节"));
+        }
+        let bytes = resp.bytes().await.map_err(|e| format!("读响应失败: {e}"))?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(format!("文件超过上限 {max_bytes} 字节"));
+        }
+        Ok((bytes.to_vec(), ctype))
+    }
+
     /// 互动事件响应：收到 INTERACTION_CREATE 后回应，告知 QQ 后台已收到。
     /// 仅 type=11（消息按钮）/12（快捷菜单）必须回应，否则客户端一直 loading；
     /// 同一 interaction_id 只能回应一次，code=0 成功。
