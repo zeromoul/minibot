@@ -7,7 +7,6 @@
 //! 遗忘扫描）走 `maintenance_loop`。
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,195 +20,17 @@ use crate::context::compress::Compression;
 use crate::context::embedder::Embedder;
 use crate::context::store::MemoryStore;
 use crate::error::{AppError, AppResult};
-use crate::guard::{Guard, Verdict};
+use crate::guard::Verdict;
 use crate::llm::client::{LlmClient, RouteKind};
 use crate::planner::{LlmBridge, Planner, TerminationReason, ToolCtx, ToolExecutor};
 use crate::qq::api::{QqApi, SendMsg};
 use crate::qq::gateway::QqEvent;
 use crate::skills;
 use crate::store::db::Db;
-use crate::tools::files;
-use crate::tools::mcp_pool::{McpPool, set_pool};
-use crate::tools::registry::{Registry, SideEffect, Tool, ToolDef};
+use crate::tools;
+use crate::tools::registry::Registry;
 
 const WINDOW_TOKEN_BUDGET: usize = 4000;
-const SHELL_TIMEOUT_SECS: u64 = 30;
-const FETCH_MAX_CHARS: usize = 2000;
-const SHELL_OUT_MAX_CHARS: usize = 4000;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 内置工具五件套（task-2 registry 契约）
-// ─────────────────────────────────────────────────────────────────────────────
-
-struct TimeNowTool;
-
-impl Tool for TimeNowTool {
-    fn run(
-        &self,
-        _args: Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<Value>> + Send + '_>> {
-        Box::pin(async move { Ok(Value::String(format!("unix_ms={}", Db::now_ms()))) })
-    }
-}
-
-struct WebFetchTool;
-
-impl Tool for WebFetchTool {
-    fn run(
-        &self,
-        args: Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<Value>> + Send + '_>> {
-        Box::pin(async move {
-            let url = args
-                .get("url")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| AppError::ParamError("缺少 url 参数".into()))?
-                .to_string();
-            if matches!(Guard::check_http_url(&url), Verdict::Deny) {
-                return Err(AppError::GuardDeny(format!("URL 被防护拒绝: {url}")));
-            }
-            let resp = reqwest::Client::new()
-                .get(&url)
-                .timeout(Duration::from_secs(20))
-                .send()
-                .await
-                .map_err(io_err)?;
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            Ok(Value::String(format!(
-                "[{status}] {}",
-                body.chars().take(FETCH_MAX_CHARS).collect::<String>()
-            )))
-        })
-    }
-}
-
-struct RememberTool {
-    db: Arc<Db>,
-    embedder: Arc<Embedder>,
-}
-
-impl Tool for RememberTool {
-    fn run(
-        &self,
-        args: Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<Value>> + Send + '_>> {
-        Box::pin(async move {
-            let content = args
-                .get("content")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| AppError::ParamError("缺少 content 参数".into()))?
-                .to_string();
-            let importance = args
-                .get("importance")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.6) as f32;
-            let kind = args
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .unwrap_or("fact")
-                .to_string();
-            let emb = self.embedder.embed(&content).await.map_err(io_err).ok();
-            let id = MemoryStore::new(&self.db)
-                .add(
-                    "global",
-                    "",
-                    "",
-                    &kind,
-                    &content,
-                    "",
-                    emb.as_ref(),
-                    importance,
-                    "tool:remember",
-                )
-                .map_err(AppError::db)?;
-            Ok(Value::String(format!("已记住（memory id={id}）")))
-        })
-    }
-}
-
-struct RecallTool {
-    db: Arc<Db>,
-    embedder: Arc<Embedder>,
-}
-
-impl Tool for RecallTool {
-    fn run(
-        &self,
-        args: Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<Value>> + Send + '_>> {
-        Box::pin(async move {
-            let query = args
-                .get("query")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| AppError::ParamError("缺少 query 参数".into()))?
-                .to_string();
-            let emb = self.embedder.embed(&query).await.map_err(io_err)?;
-            let hits = MemoryStore::new(&self.db)
-                .recall(&query, &emb, "")
-                .map_err(AppError::db)?;
-            if hits.is_empty() {
-                return Ok(Value::String("（没有相关记忆）".into()));
-            }
-            let text = hits
-                .iter()
-                .map(|h| format!("- [{}·{:.2}] {}", h.kind, h.score, h.content))
-                .collect::<Vec<_>>()
-                .join("\n");
-            Ok(Value::String(text))
-        })
-    }
-}
-
-fn io_err<E: std::fmt::Display>(e: E) -> AppError {
-    AppError::Io(std::io::Error::other(e.to_string()))
-}
-
-struct ShellTool {
-    cwd: Option<String>,
-}
-
-impl Tool for ShellTool {
-    fn run(
-        &self,
-        args: Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<Value>> + Send + '_>> {
-        Box::pin(async move {
-            let command = args
-                .get("command")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| AppError::ParamError("缺少 command 参数".into()))?
-                .to_string();
-            let mut cmd = if cfg!(windows) {
-                let mut c = tokio::process::Command::new("cmd");
-                c.args(["/C", &command]);
-                c
-            } else {
-                let mut c = tokio::process::Command::new("sh");
-                c.args(["-c", &command]);
-                c
-            };
-            cmd.kill_on_drop(true);
-            if let Some(dir) = &self.cwd {
-                cmd.current_dir(dir);
-            }
-            let out = tokio::time::timeout(Duration::from_secs(SHELL_TIMEOUT_SECS), cmd.output())
-                .await
-                .map_err(|_| AppError::Timeout(format!("shell 超时 {SHELL_TIMEOUT_SECS}s")))?
-                .map_err(io_err)?;
-            let text = format!(
-                "exit={} stdout={} stderr={}",
-                out.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr),
-            )
-            .chars()
-            .take(SHELL_OUT_MAX_CHARS)
-            .collect::<String>();
-            Ok(Value::String(text))
-        })
-    }
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // planner 适配层：ToolExecutor / LlmBridge
@@ -326,194 +147,16 @@ impl Runtime {
         let embedder = Arc::new(Embedder::from_cfg(&cfg.llm));
 
         let mut reg = Registry::new(&cfg.guard);
-        // 文件工具的允许目录与 shell 共用 [guard] shell_allow_dirs
-        let fs_roots = files::FsRoots::from_dirs(
-            cfg.guard
-                .shell_allow_dirs
-                .iter()
-                .map(PathBuf::from)
-                .collect(),
-        );
-        let defs: Vec<(ToolDef, Box<dyn Tool>)> = vec![
-            (
-                ToolDef {
-                    name: "time_now".into(),
-                    description: "获取当前时间（unix 毫秒时间戳）".into(),
-                    input_schema: json!({"type":"object","properties":{}}),
-                    side_effect: SideEffect::Read,
-                    timeout_secs: None,
-                },
-                Box::new(TimeNowTool),
-            ),
-            (
-                ToolDef {
-                    name: "web_fetch".into(),
-                    description: "抓取一个网页的文本内容（http/https，会被 SSRF 防护拦截内网地址）"
-                        .into(),
-                    input_schema: json!({
-                        "type":"object",
-                        "required":["url"],
-                        "properties":{"url":{"type":"string","description":"完整 URL"}}
-                    }),
-                    side_effect: SideEffect::Read,
-                    timeout_secs: None,
-                },
-                Box::new(WebFetchTool),
-            ),
-            (
-                ToolDef {
-                    name: "remember".into(),
-                    description: "把一条事实/偏好写入长期记忆（对话结束依然记得）".into(),
-                    input_schema: json!({
-                        "type":"object",
-                        "required":["content"],
-                        "properties":{
-                            "content":{"type":"string","description":"要记住的内容"},
-                            "kind":{"type":"string","enum":["fact","pref","skill","event"]},
-                            "importance":{"type":"number","description":"0.0-1.0，越高越不容易被遗忘"}
-                        }
-                    }),
-                    side_effect: SideEffect::Write,
-                    timeout_secs: None,
-                },
-                Box::new(RememberTool {
-                    db: db.clone(),
-                    embedder: embedder.clone(),
-                }),
-            ),
-            (
-                ToolDef {
-                    name: "recall".into(),
-                    description: "按语义查询长期记忆".into(),
-                    input_schema: json!({
-                        "type":"object",
-                        "required":["query"],
-                        "properties":{"query":{"type":"string","description":"检索问题"}}
-                    }),
-                    side_effect: SideEffect::Read,
-                    timeout_secs: None,
-                },
-                Box::new(RecallTool {
-                    db: db.clone(),
-                    embedder: embedder.clone(),
-                }),
-            ),
-            (
-                ToolDef {
-                    name: "shell".into(),
-                    description: "在本机执行一条 shell 命令并返回输出（仅限管理员授权流程使用）"
-                        .into(),
-                    input_schema: json!({
-                        "type":"object",
-                        "required":["command"],
-                        "properties":{"command":{"type":"string"}}
-                    }),
-                    side_effect: SideEffect::Irreversible,
-                    timeout_secs: Some(SHELL_TIMEOUT_SECS),
-                },
-                Box::new(ShellTool {
-                    cwd: cfg.guard.shell_allow_dirs.first().cloned(),
-                }),
-            ),
-            (
-                ToolDef {
-                    name: "read_file".into(),
-                    description: "读文件片段：带行号返回（offset 起始行 / limit 行数，默认 200 上限 1000）"
-                        .into(),
-                    input_schema: json!({
-                        "type":"object",
-                        "required":["path"],
-                        "properties":{
-                            "path":{"type":"string","description":"相对允许目录的路径或绝对路径"},
-                            "offset":{"type":"number","description":"1-based 起始行，默认 1"},
-                            "limit":{"type":"number","description":"返回行数，默认 200，上限 1000"}
-                        }
-                    }),
-                    side_effect: SideEffect::Read,
-                    timeout_secs: None,
-                },
-                Box::new(files::ReadFileTool { roots: fs_roots.clone() }),
-            ),
-            (
-                ToolDef {
-                    name: "list_dir".into(),
-                    description: "列出目录内容（名称/类型/大小/修改时间，目录优先，上限 500 项）"
-                        .into(),
-                    input_schema: json!({
-                        "type":"object",
-                        "properties":{"path":{"type":"string","description":"默认允许目录根"}}
-                    }),
-                    side_effect: SideEffect::Read,
-                    timeout_secs: None,
-                },
-                Box::new(files::ListDirTool { roots: fs_roots.clone() }),
-            ),
-            (
-                ToolDef {
-                    name: "write_file".into(),
-                    description: "新建/覆盖写文件（自动建父目录；已存在需 overwrite=true）"
-                        .into(),
-                    input_schema: json!({
-                        "type":"object",
-                        "required":["path","content"],
-                        "properties":{
-                            "path":{"type":"string","description":"目标文件路径"},
-                            "content":{"type":"string","description":"完整文件内容（UTF-8）"},
-                            "overwrite":{"type":"boolean","description":"覆盖已存在文件，默认 false"}
-                        }
-                    }),
-                    side_effect: SideEffect::Write,
-                    timeout_secs: None,
-                },
-                Box::new(files::WriteFileTool { roots: fs_roots.clone() }),
-            ),
-            (
-                ToolDef {
-                    name: "edit_file".into(),
-                    description: "精确文本替换编辑（old_string 必须唯一或 replace_all=true；每次修改前自动写 .bak 备份）"
-                        .into(),
-                    input_schema: json!({
-                        "type":"object",
-                        "required":["path","old_string"],
-                        "properties":{
-                            "path":{"type":"string","description":"目标文件路径"},
-                            "old_string":{"type":"string","description":"要替换的原文（建议带上下文保证唯一）"},
-                            "new_string":{"type":"string","description":"替换后的新文本，可空串表示删除"},
-                            "replace_all":{"type":"boolean","description":"全部替换，默认 false"}
-                        }
-                    }),
-                    side_effect: SideEffect::Write,
-                    timeout_secs: None,
-                },
-                Box::new(files::EditFileTool { roots: fs_roots }),
-            ),
-        ];
-        for (def, tool) in defs {
-            reg.register(def, tool)?;
-        }
-
-        // MCP 服务器接入（stdio / http），命名空间 mcp:<server>:<tool>
-        if !cfg.mcp.is_empty() {
-            let pool = Arc::new(McpPool::from_config(&cfg.mcp, 30_000).await?);
-            set_pool(pool.clone());
-            for server in pool.servers() {
-                let Some(client) = pool.get(&server) else {
-                    continue;
-                };
-                let mut c = client.lock().await;
-                match c.list_tools().await {
-                    Ok(tools) => {
-                        let n = reg.register_mcp_tools(
-                            &server,
-                            &tools,
-                            Some(cfg.agent.tool_timeout_secs),
-                        )?;
-                        info!("MCP[{server}] 注册 {n} 个工具");
-                    }
-                    Err(e) => warn!("MCP[{server}] tools/list 失败: {e}（跳过，不影响主流程）"),
-                }
-            }
-        }
+        // 内置工具 + MCP 接入集中在 tools::builtin（新增工具只改那里）
+        tools::builtin::register_all(
+            &mut reg,
+            &tools::builtin::BuiltinDeps {
+                db: db.clone(),
+                embedder: embedder.clone(),
+                cfg: cfg.clone(),
+            },
+        )
+        .await?;
 
         Ok(Arc::new(Self {
             cfg,
