@@ -221,7 +221,7 @@ pub struct Runtime {
     pub llm: Arc<LlmClient>,
     embedder: Arc<Embedder>,
     skills: skills::SharedSkills,
-    /// Write/Irreversible 工具的待确认队列（conv+user 维度，TTL 5min）。
+    /// Write/Irreversible 工具的待确认队列（conv+user 维度，TTL 1h，群被动窗口 60min）。
     pending: Arc<PendingConfirms>,
     /// 确认提示发送器（用 api 组装，execute 里 tokio::spawn 调用）。
     confirm_sender: ConfirmSender,
@@ -257,7 +257,7 @@ impl Runtime {
                 let api = api.clone();
                 Box::pin(async move {
                     let text = format!(
-                        "⚠️ 工具 {tool} 需要你确认后才会执行：\n回复「confirm {token}」执行，回复「cancel」取消（5 分钟内有效）"
+                        "⚠️ 工具 {tool} 需要你确认后才会执行：\n回复「confirm {token}」执行，回复「cancel」取消（1 小时内有效）"
                     );
                     let _ = send_once(&api, &conv, &msg_id, &text).await;
                 })
@@ -428,7 +428,7 @@ impl Runtime {
                     self.reply(
                         &conv_id,
                         &msg_id,
-                        "没有匹配的待确认请求（确认码错误或已超过 5 分钟，请重新发起）。",
+                        "没有匹配的待确认请求（确认码错误或已超过 1 小时，请重新发起）。",
                     )
                     .await?;
                 }
@@ -643,7 +643,7 @@ impl Runtime {
         Ok(out)
     }
 
-    /// 发送回复：group:/c2c: 前缀路由；带 msg_id+msg_seq 走被动 5min 窗口，失败重试一次。
+    /// 发送回复：group:/c2c: 前缀路由；带 msg_id+msg_seq 走被动窗口（群 60min/单聊 5min），失败重试一次。
     async fn reply(&self, conv_id: &str, msg_id: &str, seg: &str) -> AppResult<()> {
         for attempt in 0..2 {
             match send_once(&self.api, conv_id, msg_id, seg).await {

@@ -7,7 +7,12 @@
 - token: POST https://api.bot.qq.com/app/getAppAccessToken {appId, clientSecret} → {access_token, expires_in≈7200}；距过期 60s 内获取发新 token；业务错误在 body.code（100001/100007/100016/10004），HTTP 恒 200。头 `Authorization: QQBot {token}`。
 - WS: GET {base}/gateway → wss；op10 Hello{heartbeat_interval} → op2 Identify{token, intents, shard:[0,1]} → op0 READY{session_id}；心跳 op1{d=最新s}→op11；断线 op6 Resume{token, session_id, seq}→补发→RESUMED；op7 要求重连；op9 会话作废。
 - intents: 群/单聊=1<<25（GROUP_AT_MESSAGE_CREATE/C2C_MESSAGE_CREATE/FRIEND_ADD/GROUP_ADD_ROBOT…）；私信=1<<12；公域频道=1<<30。
-- 发送: 群 POST /v2/groups/{group_openid}/messages；单聊 POST /v2/users/{user_openid}/messages；body{msg_type 0文本/2md/7富媒体/8卡片, content, msg_id, msg_seq, media}；被动回复 msg_id 必填（5min 有效，同 msg_id ≤5 条，msg_seq 去重）；主动消息月 4 条。
+- 发送: 群 POST /v2/groups/{group_openid}/messages；单聊 POST /v2/users/{user_openid}/messages；body{msg_type 0文本/2md/7富媒体/8卡片, content, msg_id, msg_seq, media}。
+  被动回复（官方 docs/qq-bot-docs/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.md，2025-11 校对）：
+  群聊 msg_id **60 分钟有效、每条消息 ≤5 次回复**（机器人管理员群 50 次）；单聊 C2C msg_id 5 分钟有效；
+  群 msg_id 也可私聊回复发送者（需好友关系，共用同 msg_id 次数）；msg_seq 与 msg_id 联合去重。
+  主动消息：**非"月 4 条"**——Bot 维度 60/qpm（认证）/30/qpm（未认证），单关系维度 20/qpm，每群每天最多接收 1000 条；接口频率 100 QPS。
+  C2C 主动消息需用户在资料卡开启推送开关（C2C_MSG_RECEIVE/C2C_MSG_REJECT 事件）。旧 wiki 的"月 4 条"为频道机器人规则，已废弃，勿再引用。
 - base: 生产 https://api.sgroup.qq.com；沙箱 https://sandbox.api.sgroup.qq.com。
 - 扫码接入：q.qq.com 控制台扫码登录一键创建机器人 → AppID/AppSecret；minibot 做配置向导（打印控制台 URL+二维码引导+粘贴凭证写 config）。
 

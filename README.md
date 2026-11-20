@@ -6,7 +6,7 @@ QQ 官方机器人（API v2）+ 多 Agent 协同 + 记忆/自进化 + 工具与 
 
 | 模块 | 路径 | 职责 |
 | --- | --- | --- |
-| QQ 事实层 | `src/qq/{token,api,gateway,types}.rs` | getAppAccessToken、WS 主循环（Hello→Identify/Resume→READY→心跳、op7 重连、op9 校验失败）、群/单聊消息收发（被动 5min 窗口 + msg_seq 去重） |
+| QQ 事实层 | `src/qq/{token,api,gateway,types}.rs` | getAppAccessToken、WS 主循环（Hello→Identify/Resume→READY→心跳、op7 重连、op9 校验失败）、群/单聊消息收发（群被动窗口 60min/单聊 5min + msg_seq 去重） |
 | 运行时装配 | `src/runtime.rs` | 事件去重 → 防护三道闸 → 短期记忆/压缩 → 记忆检索 → 直答 / Planner → 内置五件套 + MCP → 分段回复；`maintenance_loop` 孤儿回收 + 遗忘扫描 |
 | 规划推理 | `src/planner/mod.rs` | Plan-and-Execute + ReAct + Reflexion-lite；节点 ≤12、重规划 ≤2、终止四条件 |
 | 上下文记忆 | `src/context/*` | 7 段 token 预算、FTS5+向量双路 RRF 检索、遗忘评分（audit 可回滚）、Embedder（HTTP + 哈希兜底） |

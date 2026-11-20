@@ -32,7 +32,7 @@ Planner 层同层并发：DAG 中依赖全部就绪的节点一批 ≤`MAX_PARAL
   熔断阈值复用 guard 常量（5 失败/10min → Open 300s，measured from src/guard/mod.rs）。
 - **写钩子（已接线）**：非 Read 工具执行前过 `confirm_hook: Option<ConfirmHook>`；
   IM 场景完整链路已落地——dispatch 确认钩子在 `src/confirm.rs::PendingConfirms` 注册
-  待确认项（conv+user 维度，TTL=QQ 被动窗口 5 分钟），QQ 推送
+  待确认项（conv+user 维度，TTL=群被动窗口 60 分钟），QQ 推送
   「⚠️ 工具 X 需要你确认：回复 confirm <确认码> / cancel」；用户下一条消息
   在 runtime 事件循环里短路处理（LLM 之前）：`confirm <码>`/`confirm`（唯一待确认项）
   → 取出待执行项走 dispatch（放行路径与 execute 共用同一角色 allowlist，shell 仍需 admin）

@@ -19,7 +19,7 @@ pub struct QqEvent {
     pub d: serde_json::Value,
     /// 事件 id（去重/审计用）
     pub id: String,
-    /// 群/单聊事件的 msg_id（被动回复 5 分钟窗口）
+    /// 群/单聊事件的 msg_id（被动回复：群 60min / 单聊 5min 窗口）
     pub msg_id: String,
 }
 

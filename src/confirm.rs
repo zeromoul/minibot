@@ -3,13 +3,14 @@
 //! 流程：planner 调用 shell 等 Irreversible 工具 → dispatch 确认钩子在此注册
 //! 待确认项并触发 QQ 提示（含确认码）→ 用户回复「confirm <确认码>」（或「confirm」
 //! 无码时接受唯一待确认项）/「cancel」→ runtime 短路处理，取出待执行项直接跑。
-//! 待确认项 TTL = QQ 被动回复窗口 5 分钟；同 conv+user 只保留最新一条。
+//! 待确认项 TTL = 1 小时（群聊被动窗口 60min；单聊 5min，但确认回复走新 msg_id 不受限）；
+//! 同 conv+user 只保留最新一条。
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-/// 确认有效期：QQ 被动消息 5 分钟窗口。
-pub const CONFIRM_TTL_MS: i64 = 5 * 60 * 1000;
+/// 确认有效期：群聊被动窗口 60 分钟（旧值 5min 基于已废弃的频道机器人规则）。
+pub const CONFIRM_TTL_MS: i64 = 60 * 60 * 1000;
 
 pub struct Pending {
     pub tool: String,

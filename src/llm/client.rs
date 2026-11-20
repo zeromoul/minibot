@@ -176,7 +176,7 @@ impl LlmClient {
         router.bad_until = Some(Instant::now() + Duration::from_millis(BAD_COOLDOWN_MS));
     }
 
-    /// 非流式补全（QQ 回复窗口 5min，直接整段返回再分段）。
+    /// 非流式补全（群被动窗口 60min，整段返回后按 1200 字符分段）。
     pub async fn complete(
         &self,
         kind: RouteKind,

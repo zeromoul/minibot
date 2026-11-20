@@ -3,7 +3,8 @@
 //! - POST /v2/groups/{group_openid}/messages          → 群消息
 //! - POST /v2/users/{user_openid}/messages            → 单聊消息
 //!
-//! 被动回复：msg_id 必填（5 分钟有效，同 msg_id 最多 5 条），msg_seq 去重。
+//! 被动回复：群聊 msg_id 60 分钟有效（每条 ≤5 次，管理员群 50 次）；单聊 C2C 5 分钟有效。
+//! msg_seq 与 msg_id 联合去重。主动消息走频控（60/30 qpm Bot 维度 + 20/qpm 单关系）。
 //! 主动消息：不带 msg_id（月度 4 条限额，调用方自行计数）。
 use crate::qq::token::TokenManager;
 use reqwest::Client;
