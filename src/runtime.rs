@@ -294,7 +294,7 @@ impl Runtime {
                             ]}
                         ]}
                     });
-                    let _ = send_with_keyboard(&api, &conv, &msg_id, &text, false, Some(&kb)).await;
+                    let _ = send_with_keyboard(&api, &conv, &msg_id, &text, true, Some(&kb)).await;
                 })
             })
         };
@@ -489,7 +489,7 @@ impl Runtime {
         if lower == "cancel"
             || lower == "取消"
             || lower.starts_with("confirm")
-            || lower.starts_with("grant ")
+            || lower.starts_with("grant")
         {
             let now = Db::now_ms();
             if lower == "cancel" || lower == "取消" {
@@ -506,12 +506,15 @@ impl Runtime {
                 .await?;
                 return Ok(());
             }
-            // 永久授权：grant <tool> —— 写 grants 表 + 放行当前待确认项
-            if let Some(tool) = lower.strip_prefix("grant ") {
-                let tool = tool.trim();
-                if tool.is_empty() {
-                    return Ok(());
-                }
+            // 永久授权：grant <tool>（容忍无空格/多空格，如 grantshell）——
+            // 写 grants 表 + 放行当前待确认项
+            let grant_tool = lower
+                .strip_prefix("grant ")
+                .or_else(|| lower.strip_prefix("grant"))
+                .map(|s| s.trim_matches(|c: char| !c.is_alphanumeric()))
+                .unwrap_or("");
+            if !grant_tool.is_empty() {
+                let tool = grant_tool;
                 self.grants.grant(&conv_id, &user_openid, tool);
                 // 顺带放行当前待确认项（同工具时直接执行，不同工具只登记授权）
                 let approved = self
