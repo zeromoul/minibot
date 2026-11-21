@@ -750,28 +750,32 @@ impl Runtime {
             } else {
                 RouteKind::Qa
             };
-        let prompt = format!(
+        // system prompt：稳定指令（身份/规则/回复协议/工具观），不含用户问题——
+        // 问题走独立 user 消息，便于缓存与多轮复用。
+        let sys_prompt = format!(
             "你是 minibot，一个跑在 QQ 上的助手。回答简洁、口语化、直接给结论；\
              <memory> 与 <recent> 是内部上下文，不要复述标签本身。\
              <skill> 命中时严格按其中的步骤执行。\
              {REPLY_PROTOCOL}\n\
              已提供若干工具（function calling）：需要查时间/读文件/执行命令/搜索网页等实际操作时，\
              先调用工具拿到结果，最终回复仍按上面的纯文本规则输出。\n\n\
-             {}\
-             <memory>\n{mem_text}\n</memory>\n\n\
-             <recent>\n{window_text}\n</recent>\n\n\
-             用户消息：{content}",
+             {}",
             if skill_text.is_empty() {
                 String::new()
             } else {
                 format!("{skill_text}\n\n")
             }
         );
-        // 多模态：有图片时 user 消息走 OpenAI content 分段（text + image_url）
+        // 用户消息：问题 + 注入的上下文（多模态时图片挂在同一条 user 消息上）
+        let user_text = format!(
+            "<memory>\n{mem_text}\n</memory>\n\n\
+             <recent>\n{window_text}\n</recent>\n\n\
+             用户消息：{content}"
+        );
         let first_user = if images.is_empty() {
-            json!({"role": "user", "content": prompt})
+            json!({"role": "user", "content": user_text})
         } else {
-            let mut parts = vec![json!({"type": "text", "text": prompt})];
+            let mut parts = vec![json!({"type": "text", "text": user_text})];
             for (mime, b64) in images {
                 parts.push(json!({
                     "type": "image_url",
@@ -814,7 +818,7 @@ impl Runtime {
             user_openid: user_openid.to_string(),
             conversation_id: conv_id.to_string(),
         };
-        let mut msgs = vec![first_user];
+        let mut msgs = vec![json!({"role": "system", "content": sys_prompt}), first_user];
         // nanobot 方案（agent/runner.py:710-734）：finish_reason=length（输出截断）
         // 时不丢内容——已产出片段入 parts，追加续写提示让模型从已投递尾部之后无缝
         // 继续，最多 3 次；最终拼接返回。
