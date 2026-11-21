@@ -678,12 +678,21 @@ impl Runtime {
             .await?
         };
 
-        // 9) 分段发送 + assistant 原文落库
-        let segs = LlmClient::split_reply(&answer);
+        // 9) 先解析回复协议（text/media），再对纯文本分段发送；
+        //    若先分段再解析，JSON 会被切成两半导致协议原文被当正文发出。
+        let (reply_text, media) = parse_reply_json(&answer);
+        let segs = LlmClient::split_reply(&reply_text);
         for (i, seg) in segs.iter().enumerate() {
             tracing::debug!(conv = %conv_id, trace_id = %trace_id, seg = i + 1, total = segs.len(), chars = seg.chars().count(), "发送分段");
-            self.reply(&conv_id, &msg_id, seg).await?;
+            self.send_text(&conv_id, &msg_id, seg).await?;
             self.append_short_term(&conv_id, "assistant", seg, "")?;
+        }
+        for src in &media {
+            if let Err(e) = send_media(&self.api, &conv_id, &msg_id, src).await {
+                tracing::warn!("媒体发送失败({src}): {e}");
+                self.send_text(&conv_id, &msg_id, &format!("（附件发送失败：{e}）"))
+                    .await?;
+            }
         }
         tracing::info!(
             conv = %conv_id, trace_id = %trace_id, segs = segs.len(),
