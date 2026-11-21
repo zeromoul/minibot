@@ -7,6 +7,7 @@
 - token: POST https://api.bot.qq.com/app/getAppAccessToken {appId, clientSecret} → {access_token, expires_in≈7200}；距过期 60s 内获取发新 token；业务错误在 body.code（100001/100007/100016/10004），HTTP 恒 200。头 `Authorization: QQBot {token}`。
 - WS: GET {base}/gateway → wss；op10 Hello{heartbeat_interval} → op2 Identify{token, intents, shard:[0,1]} → op0 READY{session_id}；心跳 op1{d=最新s}→op11；断线 op6 Resume{token, session_id, seq}→补发→RESUMED；op7 要求重连；op9 会话作废。
 - intents: 群/单聊=1<<25（GROUP_AT_MESSAGE_CREATE/C2C_MESSAGE_CREATE/FRIEND_ADD/GROUP_ADD_ROBOT…）；私信=1<<12；公域频道=1<<30。
+- markdown 与按钮（2025-11 官方 FAQ 校对，bot_FAQ/index.md:107）：**单聊/群聊自定义 Markdown 消息、消息按钮已开放给所有机器人，无需申请 Markdown 模板**；keyboard 按钮只能挂 markdown 消息（msg-btn.md:9，msg_type=0 纯文本上会被平台静默忽略）；按钮结构 Button{render_data{label,style},action{type 0跳转/1回调/2指令,permission,data},unsupport_tips}，回调走 INTERACTION_CREATE→PUT /interactions/{id}。
 - 发送: 群 POST /v2/groups/{group_openid}/messages；单聊 POST /v2/users/{user_openid}/messages；body{msg_type 0文本/2md/7富媒体/8卡片, content, msg_id, msg_seq, media}。
   被动回复（官方 docs/qq-bot-docs/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.md，2025-11 校对）：
   群聊 msg_id **60 分钟有效、每条消息 ≤5 次回复**（机器人管理员群 50 次）；单聊 C2C msg_id 5 分钟有效；
