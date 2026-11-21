@@ -88,6 +88,8 @@ struct ChatResp {
 #[derive(Debug, Deserialize)]
 struct Choice {
     message: Message,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,6 +128,8 @@ pub struct ToolCallOut {
 pub struct LlmOut {
     pub content: String,
     pub tool_calls: Vec<ToolCallOut>,
+    /// OpenAI finish_reason（stop/length/tool_calls/…），length=输出截断（续写恢复用）。
+    pub finish_reason: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -495,6 +499,11 @@ impl LlmClient {
             params![today(), conv_id, format!("{tier:?}"), cost, pt, ct, estimated],
         );
         Ok(LlmOut {
+            finish_reason: body
+                .choices
+                .first()
+                .and_then(|c| c.finish_reason.clone())
+                .unwrap_or_default(),
             content,
             tool_calls,
         })

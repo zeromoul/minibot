@@ -678,24 +678,13 @@ impl Runtime {
             .await?
         };
 
-        // 9) 先解析回复协议（text/media），再对纯文本分段发送；
-        //    若先分段再解析，JSON 会被切成两半导致协议原文被当正文发出。
-        let (reply_text, media) = parse_reply_json(&answer);
-        let segs = LlmClient::split_reply(&reply_text);
-        for (i, seg) in segs.iter().enumerate() {
-            tracing::debug!(conv = %conv_id, trace_id = %trace_id, seg = i + 1, total = segs.len(), chars = seg.chars().count(), "发送分段");
-            self.send_text(&conv_id, &msg_id, seg).await?;
-            self.append_short_term(&conv_id, "assistant", seg, "")?;
-        }
-        for src in &media {
-            if let Err(e) = send_media(&self.api, &conv_id, &msg_id, src).await {
-                tracing::warn!("媒体发送失败({src}): {e}");
-                self.send_text(&conv_id, &msg_id, &format!("（附件发送失败：{e}）"))
-                    .await?;
-            }
-        }
+        // 9) nanobot 方案：整条回复直发（本地不切分，超长由 QQ 服务端裁决；
+        //    单聊长文本走流式打字机），媒体由模型在回合中经 send_file 工具主动发送。
+        //    reply 保留宽容解析：模型若仍输出旧 JSON 协议也能正确渲染。
+        self.reply(&conv_id, &msg_id, &answer).await?;
+        self.append_short_term(&conv_id, "assistant", &answer, "")?;
         tracing::info!(
-            conv = %conv_id, trace_id = %trace_id, segs = segs.len(),
+            conv = %conv_id, trace_id = %trace_id,
             total_ms = t0.elapsed().as_millis() as u64,
             answer = %crate::logging::truncate(&answer, 200),
             "回复完成"
@@ -826,13 +815,43 @@ impl Runtime {
             conversation_id: conv_id.to_string(),
         };
         let mut msgs = vec![first_user];
+        // nanobot 方案（agent/runner.py:710-734）：finish_reason=length（输出截断）
+        // 时不丢内容——已产出片段入 parts，追加续写提示让模型从已投递尾部之后无缝
+        // 继续，最多 3 次；最终拼接返回。
+        let mut parts: Vec<String> = Vec::new();
+        let mut recoveries = 0u32;
+        const MAX_LENGTH_RECOVERIES: u32 = 3;
+        const LENGTH_RECOVERY_TAIL_CHARS: usize = 400;
         for round in 0..DIRECT_TOOL_ROUNDS {
             let out = self
                 .llm
                 .complete_with_tools(kind, &msgs, &tools, conv_id, trace_id, &self.db)
                 .await?;
+            if out.tool_calls.is_empty()
+                && out.finish_reason == "length"
+                && recoveries < MAX_LENGTH_RECOVERIES
+            {
+                recoveries += 1;
+                let tail: String = {
+                    let chars: Vec<char> = out.content.chars().collect();
+                    let start = chars.len().saturating_sub(LENGTH_RECOVERY_TAIL_CHARS);
+                    chars[start..].iter().collect()
+                };
+                tracing::info!(conv = %conv_id, trace_id, round, recoveries, "输出截断，触发续写恢复");
+                parts.push(out.content.clone());
+                msgs.push(json!({"role": "assistant", "content": out.content}));
+                msgs.push(json!({
+                    "role": "user",
+                    "content": format!(
+                        "你的上一条回复因达到输出长度上限被截断。以下尾部已投递给用户，视为不可变上下文，不要再输出：\n<already_delivered_tail>\n{tail}\n</already_delivered_tail>\n请从该尾部之后紧接的内容开始继续输出，不要重复已投递文本，也不要输出任何解释。"
+                    )
+                }));
+                continue;
+            }
             if out.tool_calls.is_empty() {
-                return Ok(out.content);
+                let mut final_text = parts.join("");
+                final_text.push_str(&out.content);
+                return Ok(final_text);
             }
             // assistant 轮：原样回传（content 可能为 null）+ tool_calls
             let raw_calls: Vec<serde_json::Value> = out
@@ -1121,7 +1140,7 @@ impl Runtime {
 }
 
 /// 回复协议说明（注入 system prompt；JSON 示例不能直接写在 format! 模板里，故用常量）。
-const REPLY_PROTOCOL: &str = "回复必须输出一段 JSON：{\"text\":\"给用户看的正文\",\"media\":[\"本地文件路径或http链接\",...]}；没有附件时 media 用 []；正文里不要出现任何 <<< >>> 之类的标记。";
+const REPLY_PROTOCOL: &str = "最终回复直接输出纯文本正文（不要 JSON、不要任何包裹标记或前后缀说明）。需要把文件/图片发给用户时，先调用 send_file 工具发送附件，再输出正文；没有附件就不调用任何工具。";
 
 /// 全局发送序号：QQ 按 msg_id+msg_seq 去重，所有发送统一递增避免撞号。
 static SEND_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
