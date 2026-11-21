@@ -23,10 +23,11 @@ QQ 官方机器人（API v2）+ 多 Agent 协同 + 记忆/自进化 + 工具与 
 
 ## Skill（技能）
 
-技能 = Markdown 指令包，命中触发词后注入 prompt（直答与规划任务都支持）：
+技能 = Markdown 指令包，nanobot 同款渐进式加载（无关键词触发，由 LLM 自主决定何时读取）：
 
-1. 在 `skills/` 下放一个 `.md`（环境变量 `MINIBOT_SKILLS_DIR` 可改目录），格式见 [skills/daily-report.md](skills/daily-report.md)：`---` frontmatter 声明 `name` / `description` / `trigger`（`|` 分隔关键词，大小写不敏感包含匹配），正文为给 LLM 的步骤指令。
-2. 启动时自动加载，单个文件解析失败只 warn 跳过；目录缺失 = 空技能集。
+1. 在 `skills/` 下放一个 `.md`（环境变量 `MINIBOT_SKILLS_DIR` 可改目录），格式见 [skills/daily-report.md](skills/daily-report.md)：`---` frontmatter 声明 `name` / `description` / `always`（true = 全文常驻 system prompt），正文为给 LLM 的步骤指令。
+2. 注入规则：`always: true` 的技能全文进 system prompt `# Active Skills` 段；其余技能在 `# Skills` 段只列摘要（name — description — 文件路径），模型按需 `read_file` 读全文后遵循执行。直答（system prompt）与规划任务（goal 前缀）两条路径均生效。
+3. 启动时自动加载，单个文件解析失败只 warn 跳过；目录缺失 = 空技能集。
 3. 命中后直答把正文包在 `<skill>` 段注入，规划任务把正文附加到任务目标前。
 
 ## 日志排错

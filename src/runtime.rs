@@ -736,34 +736,26 @@ impl Runtime {
             .window_segment(conv_id, WINDOW_TOKEN_BUDGET)
             .unwrap_or_default();
         let window_text = window.join("\n");
-        let skill_text = self
-            .skills
-            .match_skill(content)
-            .map(|s| format!("<skill name=\"{}\">\n{}\n</skill>", s.name, s.instructions))
-            .unwrap_or_default();
-        if !skill_text.is_empty() {
-            tracing::debug!(conv = %conv_id, trace_id = %trace_id, "技能命中注入");
-        }
         let kind =
             if content.chars().count() <= 12 && !content.contains('？') && !content.contains('?') {
                 RouteKind::Chitchat
             } else {
                 RouteKind::Qa
             };
-        // system prompt：稳定指令（身份/规则/回复协议/工具观），不含用户问题——
+        // system prompt：稳定指令（身份/规则/回复协议/工具观/技能清单），不含用户问题——
         // 问题走独立 user 消息，便于缓存与多轮复用。
+        // 技能走 nanobot 同款渐进式加载：always 全文常驻 + 其余列摘要由模型自主 read_file。
+        let skill_sections = self.skills.system_sections();
         let sys_prompt = format!(
             "你是 minibot，一个跑在 QQ 上的助手。回答简洁、口语化、直接给结论；\
              <memory> 与 <recent> 是内部上下文，不要复述标签本身。\
-             <skill> 命中时严格按其中的步骤执行。\
              {REPLY_PROTOCOL}\n\
              已提供若干工具（function calling）：需要查时间/读文件/执行命令/搜索网页等实际操作时，\
-             先调用工具拿到结果，最终回复仍按上面的纯文本规则输出。\n\n\
-             {}",
-            if skill_text.is_empty() {
+             先调用工具拿到结果，最终回复仍按上面的纯文本规则输出。{}",
+            if skill_sections.is_empty() {
                 String::new()
             } else {
-                format!("{skill_text}\n\n")
+                format!("\n\n{skill_sections}")
             }
         );
         // 用户消息：问题 + 注入的上下文（多模态时图片挂在同一条 user 消息上）
@@ -936,16 +928,13 @@ impl Runtime {
         };
         let mut planner = Planner::new(exec, llm, ctx, experiences);
         planner.set_max_parallel(self.cfg.agent.max_parallel_nodes);
-        // 技能命中：把指令包注入目标（规划任务同样支持 skill）
-        let goal_owned = match self.skills.match_skill(goal) {
-            Some(s) => {
-                tracing::debug!(conv = %conv_id, trace_id = %trace_id, skill = %s.name, "规划任务技能命中");
-                format!(
-                    "【技能 {} 要求】\n{}\n\n【任务目标】\n{goal}",
-                    s.name, s.instructions
-                )
-            }
-            None => goal.to_string(),
+        // 技能段（nanobot 渐进式加载，无关键词匹配）：随任务目标注入，
+        // 规划器与节点内的 LLM 均可按摘要 read_file 读取技能全文。
+        let skill_ctx = self.skills.system_sections();
+        let goal_owned = if skill_ctx.is_empty() {
+            goal.to_string()
+        } else {
+            format!("{skill_ctx}\n\n【任务目标】\n{goal}")
         };
         let (answer, reason) = planner.run(&goal_owned).await?;
 
