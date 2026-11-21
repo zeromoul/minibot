@@ -756,7 +756,7 @@ impl Runtime {
              <skill> 命中时严格按其中的步骤执行。\
              {REPLY_PROTOCOL}\n\
              已提供若干工具（function calling）：需要查时间/读文件/执行命令/搜索网页等实际操作时，\
-             先调用工具拿到结果再给最终 JSON 回复；无需工具的问题直接回复 JSON。\n\n\
+             先调用工具拿到结果，最终回复仍按上面的纯文本规则输出。\n\n\
              {}\
              <memory>\n{mem_text}\n</memory>\n\n\
              <recent>\n{window_text}\n</recent>\n\n\
