@@ -140,6 +140,18 @@ pub struct MemCfg {
     /// 已终结任务保留天数（tasks+plan_nodes，超过即清除）
     #[serde(default = "d_task_retention")]
     pub task_retention_days: u32,
+    /// 空闲自动压缩阈值（分钟）：会话超过该时长无新消息且未压缩条数
+    /// ≥ idle_compress_min_msgs 时触发摘要压缩（nanobot AutoCompact 同款；
+    /// 0 = 禁用）
+    #[serde(default = "d_idle_compress_minutes")]
+    pub idle_compress_minutes: u64,
+    /// 空闲压缩的最小未压缩消息数（低于此数不值得压）
+    #[serde(default = "d_idle_compress_min_msgs")]
+    pub idle_compress_min_msgs: usize,
+    /// Dream 式沉淀周期（分钟）：周期性把近期会话摘要/记忆蒸馏进长期记忆
+    /// （0 = 禁用）
+    #[serde(default = "d_dream_minutes")]
+    pub dream_minutes: u64,
     #[serde(default = "d_dbpath")]
     pub db_path: String,
 }
@@ -151,6 +163,9 @@ impl Default for MemCfg {
             long_max_items: d_lt_max(),
             msg_retention_days: d_msg_retention(),
             task_retention_days: d_task_retention(),
+            idle_compress_minutes: d_idle_compress_minutes(),
+            idle_compress_min_msgs: d_idle_compress_min_msgs(),
+            dream_minutes: d_dream_minutes(),
             forget_half_life_hours: d_half_life(),
             db_path: d_dbpath(),
         }
@@ -254,6 +269,15 @@ fn d_temp() -> f32 {
 }
 fn d_short_max() -> usize {
     24
+}
+fn d_idle_compress_minutes() -> u64 {
+    15
+}
+fn d_idle_compress_min_msgs() -> usize {
+    20
+}
+fn d_dream_minutes() -> u64 {
+    360
 }
 fn d_summ_ratio() -> f32 {
     0.75

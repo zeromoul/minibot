@@ -78,6 +78,28 @@ impl<'a> Compression<'a> {
         Ok(true)
     }
 
+    /// 空闲会话列表（AutoCompact 同款）：最近一条消息 ts 距 now 超过
+    /// idle_minutes、且未压缩条数 ≥ min_msgs 的 conv_id。nanobot 语义：
+    /// 空闲时后台压，而不是等下一条消息进来才压。
+    pub fn idle_conv_ids(
+        &self,
+        idle_minutes: u64,
+        min_msgs: usize,
+    ) -> rusqlite::Result<Vec<String>> {
+        if idle_minutes == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.db.lock();
+        let cutoff = Db::now_ms() - (idle_minutes.saturating_mul(60_000) as i64);
+        let mut stmt = conn.prepare(
+            "SELECT conv_id, COUNT(*) AS n, MAX(ts) AS last_ts
+             FROM short_term_log WHERE compressed=0
+             GROUP BY conv_id HAVING MAX(ts) <= ?1 AND n >= ?2",
+        )?;
+        let it = stmt.query_map(params![cutoff, min_msgs as i64], |r| r.get::<_, String>(0))?;
+        it.collect::<Result<Vec<_>, _>>()
+    }
+
     /// 取会话上下文窗口段：摘要栈（旧→新）+ 未压缩原文。
     pub fn window_segment(&self, conv_id: &str, budget: usize) -> rusqlite::Result<Vec<String>> {
         let conn = self.db.lock();

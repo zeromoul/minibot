@@ -32,6 +32,7 @@ use crate::skills;
 use crate::store::db::Db;
 use crate::tools;
 use crate::tools::registry::{Registry, SideEffect};
+use rusqlite::params;
 
 const WINDOW_TOKEN_BUDGET: usize = 4000;
 /// 直答工具循环上限：模型连续请求工具超过此轮数视为失控，终止并报错。
@@ -1544,6 +1545,21 @@ pub async fn maintenance_loop(db: Arc<Db>, cfg: Arc<Config>, supervisor: Supervi
     let mut reap = tokio::time::interval(crate::agent::REAP_INTERVAL);
     let mut forget = tokio::time::interval(Duration::from_secs(600));
     let mut purge = tokio::time::interval(Duration::from_secs(3600));
+    // 空闲压缩 / Dream 沉淀节拍器（0 = 禁用对应分支）
+    let idle_secs = if cfg.memory.idle_compress_minutes == 0 {
+        0
+    } else {
+        60
+    };
+    let dream_secs = if cfg.memory.dream_minutes == 0 {
+        0
+    } else {
+        cfg.memory.dream_minutes * 60
+    };
+    let mut idle_tick = tokio::time::interval(Duration::from_secs(idle_secs.max(1)));
+    let mut dream_tick = tokio::time::interval(Duration::from_secs(dream_secs.max(1)));
+    idle_tick.reset();
+    dream_tick.reset();
     loop {
         tokio::select! {
             _ = reap.tick() => {
@@ -1578,8 +1594,171 @@ pub async fn maintenance_loop(db: Arc<Db>, cfg: Arc<Config>, supervisor: Supervi
                     Err(e) => warn!("purge_tasks 失败: {e}"),
                 }
             }
+            _ = idle_tick.tick() => {
+                // AutoCompact 空闲自动压缩：空闲会话后台压，不等下一条消息。
+                if idle_secs > 0 {
+                    match Compression::new(&db).idle_conv_ids(
+                        cfg.memory.idle_compress_minutes,
+                        cfg.memory.idle_compress_min_msgs,
+                    ) {
+                        Ok(convs) => {
+                            for conv in convs {
+                                let llm = llm_for_maintenance(&cfg, &db);
+                                if Compression::new(&db)
+                                    .maybe_compress(&conv, cfg.memory.short_max_msgs, llm.as_ref())
+                                    .await
+                                    .unwrap_or(false)
+                                {
+                                    info!("空闲压缩: {conv}");
+                                }
+                            }
+                        }
+                        Err(e) => warn!("idle_conv_ids 失败: {e}"),
+                    }
+                }
+            }
+            _ = dream_tick.tick() => {
+                // Dream 式沉淀：把近期会话摘要蒸馏成长期记忆（facts/rules）。
+                if dream_secs > 0 {
+                    match dream_digest(&db, &cfg, &llm_for_maintenance(&cfg, &db)).await {
+                        Ok((added, promoted)) if added > 0 || promoted > 0 => {
+                            info!("Dream 沉淀: 新增 {added} 条, 提升 {promoted} 条");
+                        }
+                        Ok(_) => {}
+                        Err(e) => warn!("Dream 沉淀失败: {e}"),
+                    }
+                }
+            }
         }
     }
+}
+
+/// 维护任务的 LLM 句柄（复用全局配置构建；构建失败返回 None → 走离线兜底）。
+fn llm_for_maintenance(cfg: &Config, _db: &Arc<Db>) -> Option<LlmClient> {
+    LlmClient::new(&cfg.llm).into()
+}
+
+/// Dream 沉淀：读最近 6 条会话摘要 + 近期低重要度记忆，让 LLM 蒸馏出值得
+/// 长期保留的事实/规则，写回 memories 表；已存在的高重要度条目跳过。
+/// nanobot Dream 的 SQLite 等效实现（无文件态 SOUL/MEMORY.md，落 memories）。
+async fn dream_digest(
+    db: &Arc<Db>,
+    cfg: &Config,
+    llm: &Option<LlmClient>,
+) -> AppResult<(usize, usize)> {
+    use crate::context::embedder::Embedder;
+
+    // 1) 收集材料：全部会话的最新摘要（栈头=最新）——锁作用域块包裹，不含 await
+    let stacks: Vec<(String, String)> = {
+        let conn = db.lock();
+        let mut stmt = conn
+            .prepare("SELECT conv_id, summary_stack FROM context_state ORDER BY updated_ts DESC LIMIT 20")
+            .map_err(AppError::Db)?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(AppError::Db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(AppError::Db)?;
+        rows
+    };
+
+    let mut material = String::new();
+    for (conv, stack) in &stacks {
+        if let Ok(arr) = serde_json::from_str::<Vec<String>>(stack)
+            && let Some(latest) = arr.first()
+        {
+            material.push_str(&format!("[会话 {conv}] {latest}\n"));
+        }
+    }
+    if material.trim().is_empty() {
+        return Ok((0, 0));
+    }
+
+    // 2) LLM 蒸馏：输出 JSON 行数组 [{kind, content, importance}]
+    let distilled: Vec<(String, String, f32)> = match llm {
+        Some(llm) => {
+            let prompt = format!(
+                "以下是若干会话的近期摘要。请提炼出值得长期保留的\"事实/偏好/经验规则\"，\
+                 每条独立、自包含（不含指代）。只输出 JSON 数组，元素形如 \
+                 {{\"kind\":\"fact|pref|skill\",\"content\":\"...\",\"importance\":0.0-1.0}}。\
+                 最多 8 条，没有值得保留的就输出 []。\n\n{material}"
+            );
+            let messages = [json!({"role": "user", "content": prompt})];
+            match llm
+                .complete(RouteKind::Summarize, &messages, false, "dream", "dream", db)
+                .await
+            {
+                Ok(out) => parse_dream_json(&out),
+                Err(_) => Vec::new(),
+            }
+        }
+        None => Vec::new(),
+    };
+
+    // 3) 写回 memories（查重：同 content 已存在则提升 importance 而非重复插入）
+    let store = MemoryStore::new(db);
+    let embedder = Embedder::from_cfg(&cfg.llm);
+    let mut added = 0usize;
+    let mut promoted = 0usize;
+    for (kind, content, importance) in distilled {
+        let exists: Option<i64> = {
+            let conn = db.lock();
+            conn.query_row(
+                "SELECT id FROM memories WHERE content=?1 AND status='active' LIMIT 1",
+                params![content],
+                |r| r.get(0),
+            )
+            .ok()
+        };
+        if let Some(id) = exists {
+            let conn = db.lock();
+            let _ = conn.execute(
+                "UPDATE memories SET importance=MIN(1.0, importance+0.1), access_count=access_count+1 WHERE id=?1",
+                params![id],
+            );
+            promoted += 1;
+        } else {
+            let emb = embedder.embed(&content).await.ok();
+            let _ = store.add(
+                "global",
+                "",
+                "",
+                &kind,
+                &content,
+                "",
+                emb.as_ref(),
+                importance.clamp(0.0, 1.0),
+                "dream",
+            );
+            added += 1;
+        }
+    }
+    Ok((added, promoted))
+}
+
+/// 解析 Dream LLM 输出（容忍 ```json 围栏；坏行丢弃）。
+fn parse_dream_json(out: &str) -> Vec<(String, String, f32)> {
+    let text = out.trim();
+    let text = text
+        .strip_prefix("```json")
+        .or_else(|| text.strip_prefix("```"))
+        .unwrap_or(text)
+        .strip_suffix("```")
+        .unwrap_or(text)
+        .trim();
+    serde_json::from_str::<Vec<serde_json::Value>>(text)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| {
+            let kind = v.get("kind")?.as_str()?.to_string();
+            let content = v.get("content")?.as_str()?.trim().to_string();
+            if content.is_empty() {
+                return None;
+            }
+            let importance = v.get("importance").and_then(|x| x.as_f64()).unwrap_or(0.5) as f32;
+            Some((kind, content, importance))
+        })
+        .collect()
 }
 
 #[cfg(test)]
