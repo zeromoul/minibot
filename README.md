@@ -23,6 +23,15 @@ QQ 官方机器人（API v2）+ 多 Agent 协同 + 记忆/自进化 + 工具与 
 
 ## Skill（技能）
 
+Skills 目录默认 `skills/`（`MINIBOT_SKILLS_DIR` 可覆盖）。`always: true` 的技能全文常驻 system prompt；其余只列摘要，模型按需 `read_file` 读取全文（nanobot 同款渐进式加载）。
+
+## 定时任务与 Heartbeat
+
+- **cron**：对 bot 说「每天早上 9 点提醒我…」→ 模型调 `cron_create`（支持 `at` 一次性 / `every` 间隔 / `cron` 表达式三种调度），到点自动执行并把结果回投原会话。管理：`cron_list` / `cron_pause` / `cron_resume` / `cron_delete` / `cron_run`（跨会话操作需 admin，`heartbeat` 任务受保护）。停机错过的任务不补跑。
+- **heartbeat**：编辑工作目录下 `HEARTBEAT.md` 的 `## Active Tasks` 段写下巡检任务（间隔 `[agent] heartbeat_minutes`，默认 30 分钟）。bot 定期读取并执行，结果先经「值得通知」评估（fail-closed），只有值得打扰你的才推送到最近活跃会话——监控类用 heartbeat（只报异常），提醒类用 cron（到点必发）。
+
+## 日志排错
+
 技能 = Markdown 指令包，nanobot 同款渐进式加载（无关键词触发，由 LLM 自主决定何时读取）：
 
 1. 在 `skills/` 下放一个 `.md`（环境变量 `MINIBOT_SKILLS_DIR` 可改目录），格式见 [skills/daily-report.md](skills/daily-report.md)：`---` frontmatter 声明 `name` / `description` / `always`（true = 全文常驻 system prompt），正文为给 LLM 的步骤指令。

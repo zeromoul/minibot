@@ -107,8 +107,13 @@ impl ToolExecutor for RuntimeExecutor {
         let args_json = args_json.to_string();
         let ctx = ctx.clone();
         Box::pin(async move {
-            let args: Value = serde_json::from_str(&args_json)
+            let mut args: Value = serde_json::from_str(&args_json)
                 .map_err(|e| AppError::ParamError(format!("args json: {e}")))?;
+            // 注入会话上下文（cron 等会话级工具用；对其他工具是无害多余键）
+            if let Value::Object(m) = &mut args {
+                m.insert("conv_id".into(), Value::String(ctx.conversation_id.clone()));
+                m.insert("user_id".into(), Value::String(ctx.user_openid.clone()));
+            }
             let trace_id = format!("{}-{}", ctx.session_id, ctx.msg_id);
             let allow = match &self.allow_override {
                 Some(list) => list.clone(),
@@ -299,6 +304,33 @@ impl Runtime {
                 })
             })
         };
+
+        // heartbeat：受保护的常驻 cron 任务（nanobot gateway.heartbeat 同款）。
+        // heartbeat_minutes>0 时 upsert（重启不重复建，间隔可热调）；
+        // 0=禁用且若之前存在则停用。
+        {
+            let store = crate::cron::CronStore::new(db.clone());
+            let hb_minutes = cfg.agent.heartbeat_minutes;
+            match store.get("heartbeat") {
+                Some(_) => {
+                    let _ = store.set_enabled("heartbeat", hb_minutes > 0);
+                }
+                None => {
+                    if hb_minutes > 0 {
+                        let _ = store.create(
+                            "heartbeat",
+                            "",
+                            "system",
+                            "every",
+                            None,
+                            Some((hb_minutes * 60_000) as i64),
+                            None,
+                            "",
+                        );
+                    }
+                }
+            }
+        }
 
         Ok(Arc::new(Self {
             cfg,
@@ -1371,9 +1403,134 @@ pub const WORKER_PREFIX: &str = "worker-";
 const WORKER_POLL: Duration = Duration::from_secs(2);
 
 impl Runtime {
-    /// 子 Agent 执行循环（每实例一个，worker-{1..N} 并行）：每 2s 拉一次自己信箱，
-    /// 逐个执行 TaskAssign；CAS 占坑保证同一任务只被一个 worker 领走。
-    /// 中断语义：interrupt_cascade 已把任务翻 Cancelled，worker 启动前 CAS 检查终态即跳过。
+    // 子 Agent 执行循环（每实例一个，worker-{1..N} 并行）：每 2s 拉一次自己信箱，
+    // 逐个执行 TaskAssign；CAS 占坑保证同一任务只被一个 worker 领走。
+    // 中断语义：interrupt_cascade 已把任务翻 Cancelled，worker 启动前 CAS 检查终态即跳过。
+    // ============ 定时任务与 heartbeat（nanobot cron 同款） ============
+    /// 调度循环：每 30s 扫描到期 cron 任务，逐个 spawn 执行（互不阻塞）。
+    pub async fn cron_loop(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            let now = Db::now_ms();
+            let store = crate::cron::CronStore::new(self.db.clone());
+            for job in store.due(now) {
+                let rt = self.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = rt.run_cron_job(job).await {
+                        tracing::error!("cron job 执行失败: {e}");
+                    }
+                });
+            }
+        }
+    }
+
+    /// 推进水位 → 执行（heartbeat 特殊路由）→ 落下次运行时间。
+    async fn run_cron_job(&self, job: crate::cron::CronJob) -> AppResult<()> {
+        let now = Db::now_ms();
+        let next = crate::cron::compute_next_run(
+            &job.kind,
+            job.at_ms,
+            job.every_ms,
+            job.cron_expr.as_deref(),
+            now,
+        )?;
+        let res = if crate::cron::CronStore::is_protected(&job.name) {
+            self.run_heartbeat().await
+        } else {
+            self.run_cron_turn(&job).await
+        };
+        crate::cron::CronStore::new(self.db.clone()).mark_run(&job.id, now, next);
+        res
+    }
+
+    /// 普通定时任务：message 作为一轮 agent 任务执行，结果主动回投创建会话。
+    async fn run_cron_turn(&self, job: &crate::cron::CronJob) -> AppResult<()> {
+        if job.conv_id.is_empty() {
+            return Ok(()); // 无投递目标的异常行，跳过
+        }
+        let msg_id = format!("cron-{}-{}", job.id, Db::now_ms());
+        let trace_id = format!("cron-{}", job.id);
+        let mem_text = self.recall_text(&job.message, &job.conv_id).await;
+        let answer = self
+            .direct_reply(
+                &job.message,
+                &job.conv_id,
+                &trace_id,
+                &mem_text,
+                vec![],
+                &msg_id,
+                &job.user_id,
+            )
+            .await?;
+        self.append_short_term(&job.conv_id, "user", &job.message, &msg_id)?;
+        self.append_short_term(&job.conv_id, "assistant", &answer, "")?;
+        // 主动发送：msg_id 传空 = 不走被动窗口（受平台频控约束）
+        send_once(&self.api, &job.conv_id, "", &answer, false).await?;
+        tracing::info!(job = %job.name, conv = %job.conv_id, answer = %crate::logging::truncate(&answer, 200), "cron 任务完成");
+        Ok(())
+    }
+
+    /// heartbeat 巡检（nanobot 同款）：读 HEARTBEAT.md Active Tasks →
+    /// 有任务才跑 → 评估「是否值得通知」→ 值得才投递最近活跃会话。
+    /// 评估失败 fail-closed（静默），避免巡检噪声刷屏。
+    async fn run_heartbeat(&self) -> AppResult<()> {
+        let path = std::path::Path::new(&self.cfg.agent.heartbeat_file);
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return Ok(()); // 无文件 = 无巡检任务
+        };
+        let active = content
+            .split("## Active Tasks")
+            .nth(1)
+            .map(|s| s.trim())
+            .unwrap_or("");
+        if active.is_empty() {
+            return Ok(());
+        }
+        // 目标：最近活跃的真实会话（排除 cron/heartbeat 自身伪会话）
+        let target: Option<String> = {
+            let conn = self.db.lock();
+            conn.query_row(
+                "SELECT conv_id FROM short_term_log \
+                 WHERE role='user' AND conv_id NOT LIKE 'cron:%' \
+                 GROUP BY conv_id ORDER BY MAX(ts) DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+        };
+        let Some(target) = target else { return Ok(()) };
+
+        // 伪会话内跑一轮评估：该通知吗？
+        let now = Db::now_ms();
+        let _msg_id = format!("hb-{now}");
+        let prompt = format!(
+            "你正在执行周期巡检任务（HEARTBEAT.md）。\n\n## Active Tasks\n{active}\n\n\
+             请判断：巡检结果是否值得主动通知用户（有新进展/异常/需要动作才通知；\
+             一切正常、无事发生则不通知）。只输出一个 JSON 对象：{{\"notify\": true/false, \"reason\": \"一句话理由\"}}"
+        );
+        let reply = match self.llm.complete_small(&prompt).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("heartbeat 评估失败(fail-closed 静默): {e}");
+                return Ok(());
+            }
+        };
+        let notify = serde_json::from_str::<serde_json::Value>(&reply)
+            .ok()
+            .and_then(|v| v.get("notify").and_then(|b| b.as_bool()))
+            .unwrap_or(false); // fail-closed
+        if notify {
+            send_once(&self.api, &target, "", &reply, false).await?;
+            tracing::info!(target = %target, "heartbeat 通知已投递");
+        } else {
+            tracing::debug!(reason = %crate::logging::truncate(&reply, 120), "heartbeat 判定无需通知");
+        }
+        self.append_short_term("cron:heartbeat", "assistant", &reply, "")
+            .ok();
+        Ok(())
+    }
+
     pub async fn subagent_worker_loop(self: Arc<Self>, worker: String) {
         info!("子 Agent worker 循环启动（worker={worker}）");
         loop {

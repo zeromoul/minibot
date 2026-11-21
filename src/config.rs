@@ -195,6 +195,13 @@ pub struct AgentCfg {
     /// 自进化：每 N 次任务成功触发一次蒸馏/技能归纳
     #[serde(default = "d_evolve_every")]
     pub evolve_every_tasks: u32,
+    /// heartbeat 巡检间隔（分钟，0=禁用）：读 heartbeat_file 执行 Active Tasks，
+    /// 结果经「值得通知」评估后才投递最近活跃会话（nanobot heartbeat 同款）
+    #[serde(default = "d_hb_minutes")]
+    pub heartbeat_minutes: u64,
+    /// heartbeat 任务清单文件路径（含 "## Active Tasks" 段）
+    #[serde(default = "d_hb_file")]
+    pub heartbeat_file: String,
 }
 impl Default for AgentCfg {
     fn default() -> Self {
@@ -206,6 +213,8 @@ impl Default for AgentCfg {
             max_read_concurrency: d_max_read(),
             kill_grace_secs: d_kill_grace(),
             evolve_every_tasks: d_evolve_every(),
+            heartbeat_minutes: d_hb_minutes(),
+            heartbeat_file: d_hb_file(),
         }
     }
 }
@@ -313,6 +322,14 @@ fn d_max_parallel() -> usize {
 
 fn d_max_read() -> usize {
     4
+}
+
+fn d_hb_minutes() -> u64 {
+    30
+}
+
+fn d_hb_file() -> String {
+    "HEARTBEAT.md".into()
 }
 fn d_kill_grace() -> u64 {
     3

@@ -124,6 +124,9 @@ async fn main() {
         tokio::spawn(rt.clone().subagent_worker_loop(format!("worker-{i}")));
     }
 
+    // 5.6) 定时任务调度循环（cron/heartbeat，30s tick）
+    tokio::spawn(rt.clone().cron_loop());
+
     // 6) Ctrl-C 收尾
     {
         let stop_tx = stop_tx.clone();

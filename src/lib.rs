@@ -5,6 +5,7 @@ pub mod agent;
 pub mod config;
 pub mod confirm;
 pub mod context;
+pub mod cron;
 pub mod error;
 pub mod guard;
 pub mod knowledge;

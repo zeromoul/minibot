@@ -605,6 +605,202 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
         }
     );
 
+    // ── cron 定时任务（nanobot 同款：at/every/cron 三种 schedule，结果回投创建会话）──
+    let cron_store = crate::cron::CronStore::new(db.clone());
+    let admin_list = cfg.guard.admin_openids.clone();
+    let is_admin_of =
+        |list: &[String], user: &str| !list.is_empty() && list.iter().any(|a| a == user);
+    tool!(
+        reg,
+        "cron_create",
+        "创建定时任务（结果回投创建会话）。kind: at=一次性(at_ms 毫秒时间戳) / every=固定间隔(every_minutes 分钟) / cron=crontab 表达式(分 时 日 月 周)",
+        SideEffect::Write,
+        Some(10),
+        json!({"type":"object","properties":{
+            "name":{"type":"string","description":"任务名（唯一；heartbeat 为系统保留名）"},
+            "message":{"type":"string","description":"到点执行的 agent prompt，结果发送到创建会话"},
+            "kind":{"type":"string","enum":["at","every","cron"]},
+            "at_ms":{"type":"integer","description":"kind=at 时必填：触发时间（毫秒时间戳）"},
+            "every_minutes":{"type":"integer","description":"kind=every 时必填：间隔分钟数（≥1）"},
+            "cron_expr":{"type":"string","description":"kind=cron 时必填：5 字段 crontab 表达式，如 0 9 * * 1-5"}
+        },
+        "required":["name","message","kind"]}),
+        deps = [cs = cron_store.clone()],
+        |args| {
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let message = args
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let kind = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() || message.is_empty() || kind.is_empty() {
+                return Err(AppError::ParamError("name/message/kind 均必填".into()));
+            }
+            if crate::cron::CronStore::is_protected(&name) {
+                return Err(AppError::GuardDeny(format!("任务名 {name} 为系统保留")));
+            }
+            let at = args.get("at_ms").and_then(Value::as_i64);
+            let every = args
+                .get("every_minutes")
+                .and_then(Value::as_i64)
+                .map(|m| (m.max(1)) * 60_000);
+            let expr = args
+                .get("cron_expr")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string());
+            let conv = args
+                .get("conv_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let user = args
+                .get("user_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let job = cs.create(
+                &name,
+                &conv,
+                &user,
+                &kind,
+                at,
+                every,
+                expr.as_deref(),
+                &message,
+            )?;
+            Ok(job.summary_json())
+        }
+    );
+    tool!(
+        reg,
+        "cron_list",
+        "列出定时任务（默认本会话；all=true 且管理员时列全部）",
+        SideEffect::Read,
+        Some(5),
+        json!({"type":"object","properties":{"all":{"type":"boolean","description":"管理员可看全部会话的任务"}}}),
+        deps = [cs = cron_store.clone(), al = admin_list.clone()],
+        |args| {
+            let user = args.get("user_id").and_then(Value::as_str).unwrap_or("");
+            let conv = args.get("conv_id").and_then(Value::as_str).unwrap_or("");
+            let admin = is_admin_of(&al, user);
+            let want_all = args.get("all").and_then(Value::as_bool).unwrap_or(false) && admin;
+            let jobs = if want_all {
+                cs.list(None)
+            } else {
+                cs.list(Some(conv))
+            };
+            Ok(json!(
+                jobs.iter().map(|j| j.summary_json()).collect::<Vec<_>>()
+            ))
+        }
+    );
+    tool!(
+        reg,
+        "cron_pause",
+        "暂停定时任务",
+        SideEffect::Write,
+        Some(5),
+        json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}),
+        deps = [cs = cron_store.clone(), al = admin_list.clone()],
+        |args| {
+            let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+            let Some(job) = cs.get(id) else {
+                return Err(AppError::ParamError(format!("任务不存在: {id}")));
+            };
+            if crate::cron::CronStore::is_protected(&job.name) {
+                return Err(AppError::GuardDeny("系统任务不可操作".into()));
+            }
+            let conv = args.get("conv_id").and_then(Value::as_str).unwrap_or("");
+            let user = args.get("user_id").and_then(Value::as_str).unwrap_or("");
+            if job.conv_id != conv && !is_admin_of(&al, user) {
+                return Err(AppError::GuardDeny("只能操作本会话创建的任务".into()));
+            }
+            cs.set_enabled(id, false)?;
+            Ok(json!({"paused": true, "id": id}))
+        }
+    );
+    tool!(
+        reg,
+        "cron_resume",
+        "恢复定时任务",
+        SideEffect::Write,
+        Some(5),
+        json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}),
+        deps = [cs = cron_store.clone(), al = admin_list.clone()],
+        |args| {
+            let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+            let Some(job) = cs.get(id) else {
+                return Err(AppError::ParamError(format!("任务不存在: {id}")));
+            };
+            if crate::cron::CronStore::is_protected(&job.name) {
+                return Err(AppError::GuardDeny("系统任务不可操作".into()));
+            }
+            let conv = args.get("conv_id").and_then(Value::as_str).unwrap_or("");
+            let user = args.get("user_id").and_then(Value::as_str).unwrap_or("");
+            if job.conv_id != conv && !is_admin_of(&al, user) {
+                return Err(AppError::GuardDeny("只能操作本会话创建的任务".into()));
+            }
+            cs.set_enabled(id, true)?;
+            Ok(json!({"resumed": true, "id": id}))
+        }
+    );
+    tool!(
+        reg,
+        "cron_delete",
+        "删除定时任务",
+        SideEffect::Write,
+        Some(5),
+        json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}),
+        deps = [cs = cron_store.clone(), al = admin_list.clone()],
+        |args| {
+            let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+            let Some(job) = cs.get(id) else {
+                return Err(AppError::ParamError(format!("任务不存在: {id}")));
+            };
+            if crate::cron::CronStore::is_protected(&job.name) {
+                return Err(AppError::GuardDeny("系统任务不可操作".into()));
+            }
+            let conv = args.get("conv_id").and_then(Value::as_str).unwrap_or("");
+            let user = args.get("user_id").and_then(Value::as_str).unwrap_or("");
+            if job.conv_id != conv && !is_admin_of(&al, user) {
+                return Err(AppError::GuardDeny("只能操作本会话创建的任务".into()));
+            }
+            cs.delete(id)?;
+            Ok(json!({"deleted": true, "id": id}))
+        }
+    );
+    tool!(
+        reg,
+        "cron_run",
+        "立即触发一次定时任务（管理员）",
+        SideEffect::Write,
+        Some(5),
+        json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}),
+        deps = [cs = cron_store.clone(), al = admin_list.clone()],
+        |args| {
+            let user = args.get("user_id").and_then(Value::as_str).unwrap_or("");
+            if !is_admin_of(&al, user) {
+                return Err(AppError::GuardDeny("cron_run 仅管理员可用".into()));
+            }
+            let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+            if cs.get(id).is_none() {
+                return Err(AppError::ParamError(format!("任务不存在: {id}")));
+            }
+            let now = Db::now_ms();
+            cs.mark_run(id, now, Some(now)); // next_run=now → 下个调度 tick 即触发
+            Ok(json!({"scheduled": true, "id": id}))
+        }
+    );
+
     // ── MCP 服务器接入（stdio / http），命名空间 mcp_<server>_<tool>（sanitize 符合
     //    OpenAI function name 规范），纯配置零代码 ──
     if !cfg.mcp.is_empty() {

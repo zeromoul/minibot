@@ -188,6 +188,25 @@ CREATE TABLE IF NOT EXISTS grants (
 );
 CREATE INDEX IF NOT EXISTS idx_grants ON grants(conv_id, user_id);
 
+-- 用户级定时任务（nanobot cron 同款；name=heartbeat 为受保护系统任务）
+CREATE TABLE IF NOT EXISTS cron_jobs (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  conv_id TEXT NOT NULL DEFAULT '',          -- 投递会话 group:/c2c:；空=heartbeat 动态目标
+  user_id TEXT NOT NULL DEFAULT '',          -- 创建者（决定运行时权限）
+  schedule_kind TEXT NOT NULL,               -- at | every | cron
+  at_ms INTEGER,
+  every_ms INTEGER,
+  cron_expr TEXT,
+  message TEXT NOT NULL DEFAULT '',          -- 到点执行的 agent prompt
+  enabled INTEGER NOT NULL DEFAULT 1,
+  next_run_ms INTEGER NOT NULL,
+  last_run_ms INTEGER,
+  run_count INTEGER NOT NULL DEFAULT 0,
+  created_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cron_next ON cron_jobs(enabled, next_run_ms);
+
 -- 上下文快照（会话态）
 CREATE TABLE IF NOT EXISTS context_state (
   conv_id TEXT PRIMARY KEY,
