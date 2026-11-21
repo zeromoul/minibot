@@ -9,6 +9,90 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::tools::mcp::McpClient;
 
+/// Windows stdio 归一化（nanobot `_normalize_windows_stdio_command` 同款）：
+/// npx/npm/pnpm/yarn/bunx 在 Windows 上是 .cmd shim，`Command::new("npx")` 直 spawn
+/// 会报 program not found —— 需要经 `cmd /C` 包裹启动。
+fn normalize_stdio_command(cmd: &str, args: &[String]) -> (String, Vec<String>) {
+    if !cfg!(windows) {
+        return (cmd.to_string(), args.to_vec());
+    }
+    let base = std::path::Path::new(cmd)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(cmd)
+        .to_ascii_lowercase();
+    if matches!(base.as_str(), "npx" | "npm" | "pnpm" | "yarn" | "bunx") {
+        let mut wrapped = vec!["/C".to_string(), cmd.to_string()];
+        wrapped.extend(args.iter().cloned());
+        ("cmd".to_string(), wrapped)
+    } else {
+        (cmd.to_string(), args.to_vec())
+    }
+}
+
+/// OpenAI 兼容 schema 归一化（nanobot `_normalize_schema_for_openai` 精简版）：
+/// - `type` 为数组且含 `null` → 取首个非 null 类型（nullable 字段照常描述）；
+/// - 非 dict 的顶层/属性值 → 兜底 `{"type":"object"}`；
+/// - 递归 properties / items / additionalProperties / anyOf / oneOf / allOf。
+///
+/// 布尔值（如 `additionalProperties: false`）原样保留。
+pub fn normalize_openai_schema(v: &Value) -> Value {
+    match v {
+        Value::Bool(_) => v.clone(),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, val) in map {
+                match k.as_str() {
+                    "type" => match val {
+                        Value::String(s) => {
+                            out.insert("type".into(), Value::String(s.clone()));
+                        }
+                        Value::Array(a) => {
+                            let t = a
+                                .iter()
+                                .find(|x| x.as_str().map(|s| s != "null").unwrap_or(true))
+                                .cloned()
+                                .unwrap_or_else(|| Value::String("object".into()));
+                            out.insert("type".into(), t);
+                        }
+                        other => {
+                            out.insert("type".into(), other.clone());
+                        }
+                    },
+                    "properties" => {
+                        if let Value::Object(props) = val {
+                            let mut p = serde_json::Map::with_capacity(props.len());
+                            for (pk, pv) in props {
+                                p.insert(pk.clone(), normalize_openai_schema(pv));
+                            }
+                            out.insert("properties".into(), Value::Object(p));
+                        }
+                    }
+                    "items" | "additionalProperties" => {
+                        out.insert(k.clone(), normalize_openai_schema(val));
+                    }
+                    "anyOf" | "oneOf" | "allOf" => {
+                        if let Value::Array(arr) = val {
+                            out.insert(
+                                k.clone(),
+                                Value::Array(arr.iter().map(normalize_openai_schema).collect()),
+                            );
+                        }
+                    }
+                    _ => {
+                        out.insert(k.clone(), val.clone());
+                    }
+                }
+            }
+            if !out.contains_key("type") {
+                out.insert("type".into(), Value::String("object".into()));
+            }
+            Value::Object(out)
+        }
+        _ => serde_json::json!({ "type": "object" }),
+    }
+}
+
 /// 活跃 MCP 连接池：server 名 → 客户端。启动时 initialize + tools/list 完成。
 pub struct McpPool {
     clients: Mutex<HashMap<String, Arc<AsyncMutex<McpClient>>>>,
@@ -30,7 +114,8 @@ impl McpPool {
                             c.name
                         )));
                     }
-                    McpClient::connect_stdio(cmd, &c.args).await?
+                    let (prog, sargs) = normalize_stdio_command(cmd, &c.args);
+                    McpClient::connect_stdio(&prog, &sargs).await?
                 }
                 "http" => {
                     let url = c.url.as_deref().unwrap_or_default();

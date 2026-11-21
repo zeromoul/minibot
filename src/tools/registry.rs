@@ -19,6 +19,42 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+/// nanobot 同款 MCP 工具命名 sanitize：OpenAI function name 只允许
+/// `[a-zA-Z0-9_-]{1,64}` —— 原始 `mcp:<server>:<tool>` 里的冒号会被
+/// 服务端直接拒绝。规则：非 `[a-zA-Z0-9_-]` 折叠为单个 `_`，前缀
+/// `mcp_`；名字超 64 截断并追加 sha1 前 8 位消撞（nanobot 同款策略）。
+pub fn sanitize_mcp_tool_name(server: &str, tool: &str) -> String {
+    use sha1::{Digest, Sha1};
+
+    fn fold(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut prev_us = false;
+        for ch in s.chars() {
+            if ch.is_ascii_alphanumeric() {
+                out.push(ch);
+                prev_us = false;
+            } else if !prev_us {
+                out.push('_');
+                prev_us = true;
+            }
+        }
+        out.trim_matches('_').to_string()
+    }
+
+    let mut name = format!("mcp_{}_{}", fold(server), fold(tool));
+    if name.len() > 64 {
+        let mut h = Sha1::new();
+        h.update(name.as_bytes());
+        let bytes = h.finalize();
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        // fold 后纯 ASCII，truncate 不会切在字符边界外。
+        name.truncate(55);
+        name.push('_');
+        name.push_str(&hex[..8]);
+    }
+    name
+}
+
 pub const WRITE_SERIAL_GATE: &str = "write";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +127,8 @@ impl Registry {
         Ok(())
     }
 
-    /// MCP 工具接入：命名空间 mcp:<server>:<tool>；inputSchema 原样进 ToolDef。
+    /// MCP 工具接入：命名空间 mcp_<server>_<tool>（sanitize 后符合 OpenAI
+    /// function name 规 ^[a-zA-Z0-9_-]{1,64}$）；inputSchema 走 normalize_openai_schema。
     pub fn register_mcp_tools(
         &mut self,
         server: &str,
@@ -99,14 +136,19 @@ impl Registry {
         timeout_secs: Option<u64>,
     ) -> AppResult<usize> {
         for t in tools {
-            let name = format!("mcp:{server}:{}", t.name);
+            let name = sanitize_mcp_tool_name(server, &t.name);
             if self.tools.contains_key(&name) {
                 return Err(AppError::Config(format!("工具重名: {name}")));
             }
+            let schema = if t.input_schema.is_object() {
+                crate::tools::mcp_pool::normalize_openai_schema(&t.input_schema)
+            } else {
+                json!({ "type": "object" })
+            };
             let def = ToolDef {
                 name: name.clone(),
                 description: t.description.clone(),
-                input_schema: t.input_schema.clone(),
+                input_schema: schema,
                 side_effect: SideEffect::Write, // 外部工具保守按 Write（串行+闸门）
                 timeout_secs,
             };
@@ -312,4 +354,64 @@ pub fn args_hash(args: &Value) -> String {
     let mut h = DefaultHasher::new();
     serde_json::to_string(args).unwrap_or_default().hash(&mut h);
     format!("{:016x}", h.finish())
+}
+
+#[cfg(test)]
+mod mcp_name_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_keeps_openai_charset() {
+        let n = sanitize_mcp_tool_name("github", "get_pull_request");
+        assert_eq!(n, "mcp_github_get_pull_request");
+        let n2 = sanitize_mcp_tool_name("fs.server", "read:file");
+        assert_eq!(n2, "mcp_fs_server_read_file");
+        for name in [n, n2] {
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                "非法字符残留: {name}"
+            );
+            assert!(name.len() <= 64);
+        }
+    }
+
+    #[test]
+    fn sanitize_truncates_with_sha1_suffix() {
+        let long_tool = "a".repeat(80);
+        let n = sanitize_mcp_tool_name("srv", &long_tool);
+        assert!(n.len() <= 64);
+        assert!(n.starts_with("mcp_srv_"));
+        assert_eq!(n.len(), 64);
+        let n2 = sanitize_mcp_tool_name("srv", &format!("{long_tool}b"));
+        assert_ne!(n, n2, "sha1 后缀应消撞");
+    }
+
+    #[test]
+    fn normalize_schema_type_array_and_nested() {
+        let s = serde_json::json!({
+            "type": ["string", "null"],
+            "properties": {
+                "q": {"type": ["string", "null"], "description": "query"},
+                "limit": "string", // 非法非 dict → 兜底 object
+                "nested": {"type": "object", "properties": {"x": {"type": ["number", "null"]}}}
+            },
+            "additionalProperties": false
+        });
+        let n = crate::tools::mcp_pool::normalize_openai_schema(&s);
+        assert_eq!(n["type"], "string");
+        assert_eq!(n["properties"]["q"]["type"], "string");
+        assert_eq!(n["properties"]["limit"]["type"], "object");
+        assert_eq!(
+            n["properties"]["nested"]["properties"]["x"]["type"],
+            "number"
+        );
+        assert_eq!(n["additionalProperties"], false);
+    }
+
+    #[test]
+    fn normalize_schema_non_dict_falls_back() {
+        let n = crate::tools::mcp_pool::normalize_openai_schema(&serde_json::json!("string"));
+        assert_eq!(n["type"], "object");
+    }
 }

@@ -605,7 +605,8 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
         }
     );
 
-    // ── MCP 服务器接入（stdio / http），命名空间 mcp:<server>:<tool>，纯配置零代码 ──
+    // ── MCP 服务器接入（stdio / http），命名空间 mcp_<server>_<tool>（sanitize 符合
+    //    OpenAI function name 规范），纯配置零代码 ──
     if !cfg.mcp.is_empty() {
         let pool = Arc::new(McpPool::from_config(&cfg.mcp, 30_000).await?);
         set_pool(pool.clone());
