@@ -168,7 +168,7 @@ fn parse_skill(text: &str) -> Result<Skill, String> {
 
 /// 环境变量 `MINIBOT_SKILLS_DIR` 覆盖默认 `skills/`。
 pub fn skills_dir() -> String {
-    std::env::var("MINIBOT_SKILLS_DIR").unwrap_or_else(|_| "skills".into())
+    std::env::var("MINIBOT_SKILLS_DIR").unwrap_or_else(|_| crate::service::home_path("skills"))
 }
 
 /// 运行期共享句柄。

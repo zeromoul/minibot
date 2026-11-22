@@ -9,7 +9,7 @@ pub struct Db {
     conn: Mutex<Connection>,
 }
 
-/// 单例入口：minibot.db（工作区根）。
+/// 单例入口：`<home>/minibot.db`（home 默认 `~/.minibot`）。
 pub fn open(path: &Path) -> AppResult<Db> {
     let conn = Connection::open(path).map_err(AppError::Db)?;
     conn.busy_timeout(std::time::Duration::from_millis(5000))?;

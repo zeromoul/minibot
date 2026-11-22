@@ -25,7 +25,7 @@ ack_message = "⏳ 处理中…"
 # 需要平台 markdown 权限，个人沙箱可能被拒 40034xxx）
 msg_format = "plain"
 # 入站附件保存目录
-media_dir = "sandbox/attachments"
+# media_dir = 留空则默认 <home>/sandbox/attachments（home 见文末说明）
 
 [llm]
 # OpenAI 兼容接口（DeepSeek / 通义 / 本地 Ollama 均可）
@@ -50,7 +50,7 @@ short_max_msgs = 40            # 短期窗口上限（超出触发 LLM 摘要压
 summarize_at_ratio = 0.75
 long_max_items = 5000          # 长期记忆容量上限（超出按遗忘评分归档）
 forget_half_life_hours = 168.0 # 遗忘评分半衰期：7 天
-db_path = "minibot.db"
+# db_path = 留空则默认 <home>/minibot.db
 msg_retention_days = 7          # 已投递 Agent 信封保留天数（超期清除）
 task_retention_days = 30        # 已终结任务保留天数（tasks+plan_nodes 超期清除）
 
@@ -65,7 +65,7 @@ max_read_concurrency = 4
 kill_grace_secs = 5
 evolve_every_tasks = 10        # 每 N 次任务触发一次经验蒸馏
 heartbeat_minutes = 30         # heartbeat 巡检间隔（分钟，0=禁用）
-heartbeat_file = "HEARTBEAT.md"
+# heartbeat_file = 留空则默认 <home>/HEARTBEAT.md
 
 # MCP 服务器接入（可选，多个 [[mcp]] 块）
 # [[mcp]]
@@ -80,7 +80,7 @@ heartbeat_file = "HEARTBEAT.md"
 # url = "http://127.0.0.1:8811/mcp"
 
 [guard]
-shell_allow_dirs = ["C:/Users/25375/Desktop/minibot/sandbox"]  # shell 工作目录白名单（必须是绝对路径）
+# shell_allow_dirs = 留空则默认 ["<home>/sandbox"]；自定义时必须是绝对路径
 admin_openids = []                                             # 可用 shell / spawn_task 的 QQ openid（扫码绑定自动回填）
 rate_limit_per_min = 20                                        # 每用户每分钟回复上限
 sensitive_tools = []                                           # 额外要求二次确认的工具名
@@ -99,3 +99,14 @@ sensitive_tools = []                                           # 额外要求二
 #             rate_limit_per_min、agent.max_parallel_nodes/heartbeat_minutes、memory.*（除 db_path）
 #   需重启：  qq.app_id/app_secret/sandbox/intents/heartbeat_ms、llm.*（全部）、mcp、
 #             agent.max_subagents/max_read_concurrency、memory.db_path、guard.shell_allow_dirs
+
+# ─── 数据目录（home）──────────────────────────────────────────────────────────
+# 所有状态集中在 home 目录，默认 Windows %USERPROFILE%\.minibot、Linux/macOS $HOME/.minibot：
+#   <home>/config.toml            配置文件本身
+#   <home>/minibot.db  (+wal/shm) 记忆/任务/审计/成本
+#   <home>/logs/minibot.log.*     滚动日志
+#   <home>/run/minibot.json|lock|stop   后台实例状态/启动锁/停止信号
+#   <home>/sandbox/               附件与 shell 工作目录
+#   <home>/skills/                技能目录
+# 想换位置：export MINIBOT_HOME=/data/minibot
+# 上面 media_dir / db_path / heartbeat_file / shell_allow_dirs 留空即落到 home 下。

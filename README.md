@@ -41,6 +41,27 @@ minibot config check                       # 体检：逐字段报错，退出�
 默认沙箱 `sandbox=true`；先在测试群/测试单聊验证。验证：`cargo test --lib`（83 个单测）；对 bot 发「你好」→ 回复；发「记住：我喜欢咖啡」→ 再问「我喜欢什么」→ 用记忆回答。
 
 ## 配置
+### 数据目录
+
+所有状态集中在一个 home 目录，**不再跟着 cwd 跑**（在哪个目录启动都一样）：
+
+```
+~/.minibot/                     # Windows: %USERPROFILE%\.minibot
+├── config.toml                 # 配置（minibot onboard 生成）
+├── minibot.db  (+wal/shm)      # 记忆 / 任务 / 审计 / 成本
+├── logs/minibot.log.YYYY-MM-DD # 滚动日志（UTC 日期）
+├── run/minibot.json|lock|stop  # 后台实例状态、启动锁、停止标志
+├── sandbox/                    # 附件与 shell 工作目录（默认）
+└── skills/                     # 可选：技能目录
+```
+
+覆盖顺序：`MINIBOT_HOME` 环境变量 > `%USERPROFILE%\.minibot`（Windows）/ `$HOME/.minibot`。
+
+```bash
+MINIBOT_HOME=/tmp/mb minibot config check   # 换个 home 跑测试实例，互不干扰
+minibot status                              # 打印的路径就是真实生效路径
+```
+
 
 三套机制叠加，互不干扰（优先级 文件 < `${ENV}` < `MINIBOT_*`）：
 

@@ -23,8 +23,70 @@ pub const SPAWNED_ENV: &str = "MINIBOT_SPAWNED";
 /// 默认优雅停止等待秒数（对齐 nanobot `--timeout 20`）。
 pub const DEFAULT_STOP_TIMEOUT_SECS: u64 = 20;
 
-fn run_dir() -> PathBuf {
-    PathBuf::from("run")
+/// 统一数据目录（所有状态都在这里，不再跟着 cwd 跑）：
+/// `MINIBOT_HOME` > Windows `%USERPROFILE%\.minibot` > `$HOME/.minibot`。
+pub fn home() -> PathBuf {
+    home_with(std::env::var("MINIBOT_HOME").ok().as_deref())
+}
+
+/// 纯函数版本（便于测试，不读进程环境）。
+fn home_with(override_home: Option<&str>) -> PathBuf {
+    if let Some(h) = override_home
+        && !h.trim().is_empty()
+    {
+        return absolutize(PathBuf::from(h.trim()));
+    }
+    let base = if cfg!(windows) {
+        std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into())
+    } else {
+        std::env::var("HOME").unwrap_or_else(|_| ".".into())
+    };
+    absolutize(PathBuf::from(base).join(".minibot"))
+}
+
+/// home 必须是绝对路径（默认值会被写进配置并参与校验，相对路径没有意义）。
+fn absolutize(p: PathBuf) -> PathBuf {
+    if p.is_absolute() {
+        return p;
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(p),
+        Err(_) => p,
+    }
+}
+
+/// 首次运行自动建目录树（后台进程不能因为缺目录起不来）。
+pub fn ensure_home() -> std::io::Result<PathBuf> {
+    let h = home();
+    ensure_home_at(&h)?;
+    Ok(h)
+}
+
+/// 纯函数版本：在指定目录建树（便于测试/自定义 home）。
+fn ensure_home_at(h: &std::path::Path) -> std::io::Result<()> {
+    for sub in ["logs", "run", "sandbox", "sandbox/attachments"] {
+        std::fs::create_dir_all(h.join(sub))?;
+    }
+    Ok(())
+}
+
+/// 数据目录下的子路径（绝对路径字符串，供配置默认值用）。
+pub fn home_path(sub: &str) -> String {
+    home().join(sub).to_string_lossy().to_string()
+}
+
+/// 默认配置文件：`<home>/config.toml`。
+pub fn default_config_path() -> PathBuf {
+    home().join("config.toml")
+}
+
+pub fn run_dir() -> PathBuf {
+    home().join("run")
+}
+
+/// 日志目录（滚动文件与 out.log 都在这）。
+pub fn log_dir() -> PathBuf {
+    home().join("logs")
 }
 
 fn state_path() -> PathBuf {
@@ -41,7 +103,7 @@ fn stop_path() -> PathBuf {
 
 /// 当天的滚动日志文件（`tracing_appender::rolling::daily` 用 UTC 日期命名）。
 fn daily_log_path() -> PathBuf {
-    PathBuf::from("logs").join(format!(
+    log_dir().join(format!(
         "minibot.log.{}",
         chrono::Utc::now().format("%Y-%m-%d")
     ))
@@ -49,7 +111,7 @@ fn daily_log_path() -> PathBuf {
 
 /// 目录下最新的日志文件（按文件名排序，`YYYY-MM-DD` 天然可比）。
 fn newest_log_file() -> Option<PathBuf> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir("logs")
+    let mut files: Vec<PathBuf> = std::fs::read_dir(log_dir())
         .ok()?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -123,7 +185,7 @@ fn now_text() -> String {
 
 fn ensure_dirs() -> std::io::Result<()> {
     fs::create_dir_all(run_dir())?;
-    fs::create_dir_all("logs")?;
+    fs::create_dir_all(log_dir())?;
     Ok(())
 }
 
@@ -407,7 +469,10 @@ pub fn stop(timeout_secs: u64) -> Result<String, String> {
 /// 读取日志尾部（`minibot.out.log` 优先，缺失回落按天滚动的 `minibot.log.*`）。
 pub fn read_log_tail(lines: usize) -> Result<String, String> {
     let Some(path) = newest_log_file() else {
-        return Err("未找到日志文件（logs/minibot.log.*）".to_string());
+        return Err(format!(
+            "未找到日志文件（{}/minibot.log.*）",
+            log_dir().display()
+        ));
     };
     let text =
         fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
@@ -795,5 +860,42 @@ mod tests {
         let back: State = serde_json::from_str(&text).unwrap();
         assert_eq!(back.pid, 4242);
         assert_eq!(back.command.len(), 2);
+    }
+
+    #[test]
+    fn home_override_wins_and_defaults_to_dot_minibot() {
+        let abs = std::env::temp_dir().join("mb-home-test");
+        assert_eq!(home_with(Some(&abs.to_string_lossy())), abs);
+        // 空串/纯空白视为未设置 → 回落到 ~/.minibot
+        assert!(home_with(Some("  ")).ends_with(".minibot"));
+        assert!(home_with(None).ends_with(".minibot"));
+    }
+
+    #[test]
+    fn relative_home_is_absolutized() {
+        let h = home_with(Some("rel-home-test"));
+        assert!(h.is_absolute(), "home 必须是绝对路径：{}", h.display());
+        assert!(h.ends_with("rel-home-test"));
+    }
+
+    #[test]
+    fn state_paths_live_under_home() {
+        let h = home();
+        assert!(run_dir().starts_with(&h));
+        assert!(log_dir().starts_with(&h));
+        assert!(default_config_path().starts_with(&h));
+        assert!(state_path().ends_with("minibot.json"));
+        assert!(stop_path().ends_with("minibot.stop"));
+    }
+
+    #[test]
+    fn ensure_home_creates_full_tree() {
+        let dir = crate::testutil::tmp_dir("home");
+        ensure_home_at(&dir).unwrap();
+        for sub in ["logs", "run", "sandbox", "sandbox/attachments"] {
+            assert!(dir.join(sub).is_dir(), "缺少 {sub}");
+        }
+        // 幂等：重复调用不报错
+        ensure_home_at(&dir).unwrap();
     }
 }

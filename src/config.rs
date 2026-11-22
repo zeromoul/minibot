@@ -66,7 +66,7 @@ fn d_ack() -> String {
     "⏳ 处理中…".into()
 }
 fn d_media_dir() -> String {
-    "sandbox/attachments".into()
+    crate::service::home_path("sandbox/attachments")
 }
 impl Default for QqCfg {
     fn default() -> Self {
@@ -244,7 +244,7 @@ pub struct McpServerCfg {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GuardCfg {
     /// 允许 shell 工具执行的目录（受限白名单；绝对路径）
-    #[serde(default)]
+    #[serde(default = "d_shell_dirs")]
     pub shell_allow_dirs: Vec<String>,
     /// 允许使用 shell 等管理员工具的 QQ openid 白名单（空 = 无人可用 shell，安全默认）
     #[serde(default)]
@@ -259,7 +259,7 @@ pub struct GuardCfg {
 impl Default for GuardCfg {
     fn default() -> Self {
         Self {
-            shell_allow_dirs: Vec::new(),
+            shell_allow_dirs: d_shell_dirs(),
             admin_openids: Vec::new(),
             rate_limit_per_min: d_rate(),
             sensitive_tools: Vec::new(),
@@ -311,7 +311,12 @@ fn d_half_life() -> f64 {
     168.0
 } // 7 天
 fn d_dbpath() -> String {
-    "minibot.db".into()
+    crate::service::home_path("minibot.db")
+}
+
+/// shell 工作目录白名单默认值：`<home>/sandbox`（绝对路径，单值）。
+fn d_shell_dirs() -> Vec<String> {
+    vec![crate::service::home_path("sandbox")]
 }
 fn d_msg_retention() -> u32 {
     7
@@ -342,7 +347,7 @@ fn d_hb_minutes() -> u64 {
 }
 
 fn d_hb_file() -> String {
-    "HEARTBEAT.md".into()
+    crate::service::home_path("HEARTBEAT.md")
 }
 fn d_kill_grace() -> u64 {
     3

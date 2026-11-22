@@ -83,7 +83,7 @@ struct Cli {
 
 impl Cli {
     fn parse(argv: &[String]) -> Result<Self, String> {
-        let mut config = "config.toml".to_string();
+        let mut config = service::default_config_path().to_string_lossy().to_string();
         let mut name = "minibot".to_string();
         let mut timeout = service::DEFAULT_STOP_TIMEOUT_SECS;
         let mut lines = 50usize;
@@ -210,7 +210,7 @@ fn print_help() {
          \x20 cleanup             清理残留状态/锁文件\n\
          \n\
          选项:\n\
-         \x20 -c, --config <PATH> 配置文件（默认 config.toml）\n\
+         \x20 -c, --config <PATH> 配置文件（默认 ~/.minibot/config.toml）\n\
          \x20 --name <NAME>       服务名（默认 minibot）\n\
          \x20 --timeout <SECS>    停止等待秒数（默认 20）\n\
          \x20 -n, --lines <N>     日志行数（默认 50）\n\
@@ -223,7 +223,7 @@ fn print_help() {
 fn print_status() {
     let view = service::status();
     match &view.state {
-        None => println!("状态: 未在后台运行（无 run/minibot.json）"),
+        None => println!("状态: 未在后台运行（无 ~/.minibot/run/minibot.json）"),
         Some(st) => {
             println!(
                 "状态: {}",
@@ -254,6 +254,12 @@ async fn main() {
             std::process::exit(2);
         }
     };
+
+    // 所有状态都在 <home>（默认 ~/.minibot）下，先保证目录树存在
+    if let Err(e) = service::ensure_home() {
+        eprintln!("创建数据目录失败（{}）: {e}", service::home().display());
+        std::process::exit(2);
+    }
 
     match cli.cmd {
         Cmd::Help => print_help(),

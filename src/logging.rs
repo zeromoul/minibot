@@ -18,7 +18,7 @@ fn filter() -> EnvFilter {
 }
 
 pub fn init() -> WorkerGuard {
-    let appender = tracing_appender::rolling::daily("logs", "minibot.log");
+    let appender = tracing_appender::rolling::daily(crate::service::log_dir(), "minibot.log");
     let (writer, guard) = tracing_appender::non_blocking(appender);
 
     if crate::service::is_background() {
