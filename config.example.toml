@@ -57,6 +57,10 @@ task_retention_days = 30        # 已终结任务保留天数（tasks+plan_nodes
 [agent]
 max_react_steps = 8
 tool_timeout_secs = 30
+# 直答模式的工具调用轮数上限（nanobot max_tool_iterations 同款，默认 200）。
+# 到顶后不再给工具，改发一次「无工具收尾」请求让模型基于已有证据作答，
+# 真答不出来才回兜底说明（不再直接报错中断）。
+max_direct_tool_rounds = 200
 max_subagents = 4
 # Planner 同层节点最大并发数（1 = 完全串行执行）
 max_parallel_nodes = 4

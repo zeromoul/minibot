@@ -189,6 +189,10 @@ pub struct AgentCfg {
     /// 单工具执行超时（秒）
     #[serde(default = "d_tool_timeout")]
     pub tool_timeout_secs: u64,
+    /// 直答模式的工具调用轮数上限（nanobot max_tool_iterations 同款，默认 200）：
+    /// 到顶后不再给工具，强制模型基于已有证据收尾，而不是硬截断。
+    #[serde(default = "d_direct_rounds")]
+    pub max_direct_tool_rounds: usize,
     /// 最大并发子 Agent 数
     #[serde(default = "d_max_sub")]
     pub max_subagents: usize,
@@ -217,6 +221,7 @@ impl Default for AgentCfg {
         Self {
             max_react_steps: d_max_steps(),
             tool_timeout_secs: d_tool_timeout(),
+            max_direct_tool_rounds: d_direct_rounds(),
             max_subagents: d_max_sub(),
             max_parallel_nodes: d_max_parallel(),
             max_read_concurrency: d_max_read(),
@@ -326,6 +331,11 @@ fn d_task_retention() -> u32 {
 }
 fn d_max_steps() -> usize {
     12
+}
+
+/// 直答工具轮数默认值：200（与 nanobot `agents.defaults.max_tool_iterations` 一致）。
+fn d_direct_rounds() -> usize {
+    200
 }
 fn d_tool_timeout() -> u64 {
     30
@@ -635,6 +645,12 @@ fn apply_env_overrides(cfg: &mut Config, issues: &mut Vec<ConfigIssue>) {
         "agent.heartbeat_minutes",
         issues,
     );
+    set_num(
+        &mut cfg.agent.max_direct_tool_rounds,
+        "MINIBOT_MAX_DIRECT_ROUNDS",
+        "agent.max_direct_tool_rounds",
+        issues,
+    );
 
     set_list(&mut cfg.guard.admin_openids, "MINIBOT_ADMIN_OPENIDS");
     set_num(
@@ -799,6 +815,20 @@ impl Config {
             issues.push(ConfigIssue::warn(
                 "agent.max_read_concurrency",
                 "并发上限 > 32，可能触发模型服务限流",
+            ));
+        }
+        if self.agent.max_direct_tool_rounds == 0 {
+            issues.push(ConfigIssue::error(
+                "agent.max_direct_tool_rounds",
+                "至少为 1",
+            ));
+        } else if self.agent.max_direct_tool_rounds > 1000 {
+            issues.push(ConfigIssue::warn(
+                "agent.max_direct_tool_rounds",
+                format!(
+                    "{} 过大，单轮耗时可能很长",
+                    self.agent.max_direct_tool_rounds
+                ),
             ));
         }
         if self.agent.tool_timeout_secs == 0 {
@@ -1037,6 +1067,23 @@ mod tests {
         assert_eq!(issues.len(), 1);
         assert!(issues[0].msg.contains("MINIBOT_T_NOT_SET"));
         unsafe { std::env::remove_var("MINIBOT_T_KEY") };
+    }
+
+    #[test]
+    fn direct_rounds_default_is_200_and_validated() {
+        // 默认值与 nanobot `agents.defaults.max_tool_iterations` 对齐
+        assert_eq!(Config::default().agent.max_direct_tool_rounds, 200);
+        let mut cfg = Config::default();
+        cfg.agent.max_direct_tool_rounds = 0;
+        let paths: Vec<String> = cfg.check().iter().map(|i| i.path.clone()).collect();
+        assert!(paths.contains(&"agent.max_direct_tool_rounds".to_string()));
+        cfg.agent.max_direct_tool_rounds = 5000;
+        let warn = cfg
+            .check()
+            .into_iter()
+            .find(|i| i.path == "agent.max_direct_tool_rounds")
+            .expect("应给出 warn");
+        assert!(!warn.is_error(), "过大只是 warn");
     }
 
     #[test]

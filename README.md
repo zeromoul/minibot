@@ -174,6 +174,22 @@ cargo test --lib --release && cargo build --release
 2. 注入规则：`always: true` 的技能全文进 system prompt `# Active Skills` 段；其余技能在 `# Skills` 段只列摘要（name — description — 文件路径），模型按需 `read_file` 读全文后遵循执行。直答与规划两条路径均生效。
 3. 启动时自动加载，单个文件解析失败只 warn 跳过；目录缺失 = 空技能集。
 
+## 直答工具预算（max_direct_tool_rounds）
+
+直答路径可以多轮调用工具（查时间、读文件、跑命令、搜网页……）。预算由
+`[agent] max_direct_tool_rounds` 控制，默认 **200**（与 nanobot 的
+`agents.defaults.max_tool_iterations` 对齐），改了即时生效。
+
+到顶不是硬报错，而是转入**无工具收尾**（nanobot `_try_finalize_after_max_iterations` 同款）：
+
+1. 最后一次请求把 `tools` 摘掉——物理上不允许模型再请求工具；
+2. 提示它「仅根据以上对话与工具结果给终答，说明做了什么/还剩什么/下一步」；
+3. 这次答复有效就用它当最终回复；仍无效则把已产出的片段接上兜底说明
+   「（已达到本轮工具调用上限 N 次，任务可能尚未完成，建议拆成更小的步骤再试。）」。
+
+`cargo test --test direct_rounds` 是端到端证据：mock LLM 永远请求工具，断言恰好 3 次请求
+（2 轮工具 + 1 次收尾）、收尾请求体**没有** `tools` 字段、最终回复带兜底文案。
+
 ## 定时任务与 Heartbeat
 
 - **cron**：对 bot 说「每天早上 9 点提醒我…」→ 模型调 `cron_create`（支持 `at` 一次性 / `every` 间隔 / `cron` 表达式），到点自动执行并把结果回投原会话。管理：`cron_list` / `cron_pause` / `cron_resume` / `cron_delete` / `cron_run`（跨会话操作需 admin，`heartbeat` 任务受保护）。停机错过的任务不补跑。

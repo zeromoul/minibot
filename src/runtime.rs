@@ -36,8 +36,11 @@ use crate::tools::registry::{Registry, SideEffect};
 use rusqlite::params;
 
 const WINDOW_TOKEN_BUDGET: usize = 4000;
-/// 直答工具循环上限：模型连续请求工具超过此轮数视为失控，终止并报错。
-const DIRECT_TOOL_ROUNDS: usize = 6;
+/// 直答工具预算耗尽时的收尾提示（nanobot `BUDGET_EXHAUSTED_FINALIZATION_PROMPT` 同款）。
+/// 关键：这次请求不带工具（tools=[]），物理上不允许模型再"请求工具"，只能基于已有证据作答。
+const BUDGET_EXHAUSTED_FINALIZE_PROMPT: &str = "本轮工具调用预算已用尽。仅根据以上对话与工具结果，\
+给出简洁的最终答复；不要调用或请求工具；除非上面的证据明确显示任务已完成，否则不要声称已完成；\
+说明已经做了什么、还剩什么、下一步建议。";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // planner 适配层：ToolExecutor / LlmBridge
@@ -764,7 +767,7 @@ impl Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn direct_reply(
+    pub async fn direct_reply(
         &self,
         content: &str,
         conv_id: &str,
@@ -860,7 +863,9 @@ impl Runtime {
         let mut recoveries = 0u32;
         const MAX_LENGTH_RECOVERIES: u32 = 3;
         const LENGTH_RECOVERY_TAIL_CHARS: usize = 400;
-        for round in 0..DIRECT_TOOL_ROUNDS {
+        // 预算来自配置（agent.max_direct_tool_rounds，默认 200），clamp 兜住手改配置的越界值。
+        let rounds = self.cfg().agent.max_direct_tool_rounds.clamp(1, 1000);
+        for round in 0..rounds {
             let out = self
                 .llm
                 .complete_with_tools(kind, &msgs, &tools, conv_id, trace_id, &self.db)
@@ -927,9 +932,41 @@ impl Runtime {
                 }));
             }
         }
-        Err(AppError::BudgetExhausted(
-            "直答工具轮数超限（模型持续请求工具）".into(),
-        ))
+        // 预算耗尽：不是硬失败，而是转入一次「无工具收尾」请求
+        // （nanobot agent/runner.py:1336 _try_finalize_after_max_iterations 同款语义）。
+        tracing::warn!(conv = %conv_id, trace_id, rounds, "直答工具预算耗尽，转入无工具收尾");
+        let mut final_msgs = msgs.clone();
+        final_msgs.push(json!({"role": "user", "content": BUDGET_EXHAUSTED_FINALIZE_PROMPT}));
+        let mut text = parts.join("");
+        let fin = self
+            .llm
+            .complete_with_tools(kind, &final_msgs, &[], conv_id, trace_id, &self.db)
+            .await;
+        match fin {
+            Ok(o) if o.tool_calls.is_empty() && !o.content.trim().is_empty() => {
+                text.push_str(&o.content);
+                tracing::info!(conv = %conv_id, trace_id, rounds, "收尾成功，任务以答复结束");
+                Ok(text)
+            }
+            other => {
+                let why = match &other {
+                    Ok(o) => format!(
+                        "收尾答复无效（tool_calls={}, len={}）",
+                        o.tool_calls.len(),
+                        o.content.len()
+                    ),
+                    Err(e) => format!("收尾请求失败：{e}"),
+                };
+                tracing::warn!(conv = %conv_id, trace_id, rounds, "{why}");
+                if !text.trim().is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&format!(
+                    "（已达到本轮工具调用上限 {rounds} 次，任务可能尚未完成，建议拆成更小的步骤再试。）"
+                ));
+                Ok(text)
+            }
+        }
     }
 
     async fn run_planner(
