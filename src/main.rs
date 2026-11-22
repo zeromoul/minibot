@@ -62,6 +62,8 @@ enum Cmd {
     },
     Cleanup,
     Help,
+    /// 打印版本与构建目标后退出（`--version` / `-V`）。
+    Version,
 }
 
 /// `minibot config <action>`
@@ -140,6 +142,10 @@ impl Cli {
                     positional.push("help".to_string());
                     i += 1;
                 }
+                "--version" | "-V" | "version" => {
+                    positional.push("version".to_string());
+                    i += 1;
+                }
                 other if other.starts_with('-') => {
                     return Err(format!("未知参数: {other}"));
                 }
@@ -181,6 +187,7 @@ impl Cli {
             }
             "cleanup" => Cmd::Cleanup,
             "help" => Cmd::Help,
+            "version" => Cmd::Version,
             other => return Err(format!("未知子命令: {other}")),
         };
         Ok(Self { cmd })
@@ -263,6 +270,12 @@ async fn main() {
 
     match cli.cmd {
         Cmd::Help => print_help(),
+        Cmd::Version => println!(
+            "minibot {} （{} / {}）",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
         Cmd::Status => print_status(),
         Cmd::Cleanup => println!("{}", service::cleanup_stale()),
         Cmd::Logs { lines, follow } => {

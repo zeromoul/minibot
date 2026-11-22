@@ -128,6 +128,44 @@ agent 可以重启自己（`restart_self` 工具，admin-only + 确认）：
 实测（`pid 9472 → 24812`，`session` 重新建立）。给一次永久授权后，agent 改完配置/代码可自助生效：
 `grant restart_self`。
 
+## 跨平台（Windows / Linux）
+
+同一份源码两平台等价能力，差异只在「脱离方式」和「登录自启」两处：
+
+| 能力 | Windows | Linux |
+|---|---|---|
+| 后台脱离 | `CREATE_NO_WINDOW \| CREATE_NEW_PROCESS_GROUP` | `process_group(0)`（setsid 等价） |
+| 优雅停止 | 写 `~/.minibot/run/minibot.stop` → 超时 `taskkill /PID <pid> /T /F` | 同左 → 超时 `kill -9 <pid>` |
+| 进程身份校验 | `tasklist /FI "PID eq N"` + 镜像名 | `/proc/<pid>/comm` 比对镜像名（15 字符截断） |
+| 登录自启 | 启动文件夹 `%APPDATA%\...\Startup\minibot.vbs`（免管理员） | `~/.config/systemd/user/minibot.service`（`systemctl --user enable`） |
+| 外部命令报错 | 按 OEM 代码页解码（GBK） | UTF-8 |
+
+**Linux 实机验证记录**（WSL2 Kali，x86_64-unknown-linux-gnu，`cargo build --release`）：
+
+```
+cargo test --lib --release   →  86 passed; 0 failed
+cargo build --release        →  0 warning
+./minibot --version          →  minibot 0.1.0 （linux / x86_64）
+./minibot config check       →  逐字段报错，默认值全部落在 ~/.minibot 下
+               config show   →  db_path=/home/u/.minibot/minibot.db / shell_allow_dirs=[/home/u/.minibot/sandbox] ...
+               start/status  →  已在后台启动（pid=338671）；status 显示 pid/平台/配置/可执行/日志
+               stop          →  已优雅停止（pid=338671，用时 <15s），run/minibot.json 被清理
+强杀路径（伪造 state 指向 sleep 300，--timeout 1） → 已强制停止（pid=338735，优雅超时 1s），sleep 收到 SIGKILL
+install-service               →  systemd user unit 写入并 enabled；uninstall-service 清理干净
+onboard（非 TTY）              →  打印「非交互环境，跳过向导」+ 环境变量指引，不阻塞
+```
+
+Linux 上没有 systemd 的环境（容器、精简发行版）用 `minibot logs -f` + 前台 `run` 即可，`start/stop`
+依赖的只是 `kill` 与 `/proc`，不依赖 init 系统。
+
+跨平台构建：
+
+```bash
+cargo build --release          # 本机（Windows 出 .exe，Linux 出 ELF）
+# 或在 Linux 上（SQLite 走 bundled，无需系统 sqlite3 头文件）
+cargo test --lib --release && cargo build --release
+```
+
 ## Skill（技能）
 
 技能 = Markdown 指令包，nanobot 同款渐进式加载（无关键词触发，由 LLM 自主决定何时读取）：

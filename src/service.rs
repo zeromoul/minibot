@@ -4,7 +4,7 @@
 //! - **state JSON**：`run/minibot.json` 记录 pid、启动时间、exe、配置文件、日志路径，原子写。
 //! - **文件锁**：`run/minibot.lock` 用 `create_new` 抢占，内含 pid；持锁进程已死则自动回收，防并发启停。
 //! - **平台脱离**：Windows `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`，POSIX `process_group(0)`。
-//! - **优雅停止**：写 `run/minibot.stop` 标志文件，被守护进程 1s 轮询到即收尾退出；超时才 `taskkill /T /F`。
+//! - **优雅停止**：写 `run/minibot.stop` 标志文件，被守护进程 1s 轮询到即收尾退出；超时才强杀：Windows `taskkill /T /F`，POSIX `kill -9`。
 //! - **日志**：后台子进程 stdout/stderr 重定向到 `logs/minibot.out.log`（与按天滚动的 `minibot.log.*` 互补）。
 //! - **服务化**：Windows 写「启动」文件夹的隐藏启动脚本（免管理员），Linux 走 systemd user unit。
 
@@ -297,7 +297,16 @@ fn pid_matches(pid: u32, exe: &str) -> bool {
     }
     #[cfg(not(windows))]
     {
-        true
+        // Linux：/proc/<pid>/comm 是内核记录的进程名（最长 15 字符，截断比较）
+        let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
+            return false;
+        };
+        let name = comm.trim();
+        let stem = Path::new(exe)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        !stem.is_empty() && name.starts_with(&stem[..stem.len().min(15)])
     }
 }
 
@@ -486,11 +495,19 @@ pub fn stop(timeout_secs: u64) -> Result<String, String> {
         std::thread::sleep(Duration::from_millis(200));
     }
 
-    let mut cmd = Command::new("taskkill");
+    // 平台差异：Windows 用 taskkill /T 杀进程树；POSIX 用 kill -9（-9 = SIGKILL）
     #[cfg(windows)]
-    cmd.args(["/PID", &state.pid.to_string(), "/T", "/F"]);
+    let mut cmd = {
+        let mut c = Command::new("taskkill");
+        c.args(["/PID", &state.pid.to_string(), "/T", "/F"]);
+        c
+    };
     #[cfg(not(windows))]
-    cmd.args(["-9", &state.pid.to_string()]);
+    let mut cmd = {
+        let mut c = Command::new("kill");
+        c.args(["-9", &state.pid.to_string()]);
+        c
+    };
     hide_window(&mut cmd);
     let out = cmd.output().map_err(|e| format!("强制停止失败: {e}"))?;
 
@@ -633,13 +650,14 @@ fn stderr_text(out: &std::process::Output) -> String {
     }
     #[cfg(not(windows))]
     {
-        stderr_text(&out).to_string()
+        String::from_utf8_lossy(&out.stderr).trim().to_string()
     }
 }
 
 /// 生成 Windows 隐藏启动脚本：wscript 用 `Run ..., 0, False` 拉起 `minibot start`（隐藏窗口）。
 /// 用 `start` 而非 `run`，是为了让被拉起的实例写 state 文件，从而 status/stop 可见；
 /// 且 `start` 自带「已在运行则直接返回」的幂等语义，登录时重复触发不会起第二个实例。
+#[cfg(windows)]
 fn windows_launcher_vbs(exe: &Path, config: &str, workdir: &Path) -> String {
     format!(
         "' minibot 隐藏启动器（由 minibot install-service 生成）\r\n\
@@ -855,6 +873,7 @@ pub fn cleanup_stale() -> String {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn vbs_escapes_quotes_and_escapes_nothing_else() {
         let text = windows_launcher_vbs(
