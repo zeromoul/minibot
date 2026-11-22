@@ -117,6 +117,17 @@ cargo build --release
 - **单实例**：后台实例在跑时前台 `run` 会直接拒绝（退出码 3），避免双实例抢同一条 WS 与同一份数据库；自启脚本走 `start`，同样是幂等的。
 - **验证过的实机路径**：`start`（pid 落盘）→ 前台重复启动 exit 3 → `restart`（新 pid）→ `stop` 1.3s 优雅退出并清理 state → `wscript <启动文件夹副本>` 拉起且 status 可见 → 再次 `wscript` 仍单实例 → `uninstall-service` 清干净。
 
+### 自我重启
+
+agent 可以重启自己（`restart_self` 工具，admin-only + 确认）：
+
+1. 拉一个**脱离进程树**的 `minibot restart` 助手（`DETACHED_PROCESS`/新进程组），否则 `taskkill /T` 会把它一起杀掉；
+2. 1.2 秒后写自己的停止标志（`<home>/run/minibot.stop`），守护循环优雅退场，回复能先发到 QQ；
+3. 助手等旧 pid 消失 → 清理 state → 用相同参数 `start`，pid 换新、会话重新 READY。
+
+实测（`pid 9472 → 24812`，`session` 重新建立）。给一次永久授权后，agent 改完配置/代码可自助生效：
+`grant restart_self`。
+
 ## Skill（技能）
 
 技能 = Markdown 指令包，nanobot 同款渐进式加载（无关键词触发，由 LLM 自主决定何时读取）：

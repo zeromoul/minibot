@@ -78,6 +78,7 @@ const ADMIN_ONLY_TOOLS: &[&str] = &[
     "spawn_task",
     "send_to_agent",
     "interrupt_agent",
+    "restart_self",
     "recall_message",
 ];
 

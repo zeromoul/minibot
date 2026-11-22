@@ -101,6 +101,48 @@ fn stop_path() -> PathBuf {
     run_dir().join("minibot.stop")
 }
 
+/// 写停止标志（后台守护进程 ≤500ms 内优雅退出）。进程内自重启也用它收尾。
+pub fn request_stop() -> Result<(), String> {
+    fs::write(stop_path(), now_text()).map_err(|e| format!("写入停止标志失败: {e}"))
+}
+
+/// 自重启：拉一个**脱离当前进程树**的 `minibot restart` 助手，然后让调用方尽快退出。
+///
+/// 为什么必须脱离：`taskkill /T` 会连带杀掉子孙，助手若留在树里会被自己那次 stop 干掉；
+/// 用 `detach()` 后它是独立进程组，旧进程死掉它照跑，等旧 pid 消失后再 `start`。
+/// 返回助手的 pid（仅用于日志），失败返回错误字符串。
+pub fn spawn_restart_helper(timeout_secs: u64) -> Result<u32, String> {
+    let cur = std::env::current_exe().map_err(|e| format!("取可执行路径失败: {e}"))?;
+    let exe = abs_path(&cur.to_string_lossy());
+    fs::create_dir_all(log_dir()).map_err(|e| format!("创建日志目录失败: {e}"))?;
+    let out = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_dir().join("minibot.out.log"))
+        .map_err(|e| format!("打开 out.log 失败: {e}"))?;
+    let err = out.try_clone().map_err(|e| format!("复制句柄失败: {e}"))?;
+    let mut cmd = Command::new(&exe);
+    cmd.args([
+        "restart",
+        "--timeout",
+        &timeout_secs.to_string(),
+        "--config",
+        &default_config_path().to_string_lossy(),
+    ])
+    .current_dir(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    .stdin(Stdio::null())
+    .stdout(Stdio::from(out))
+    .stderr(Stdio::from(err));
+    detach(&mut cmd);
+    let child = cmd.spawn().map_err(|e| format!("拉起重启助手失败: {e}"))?;
+    Ok(child.id())
+}
+
+/// 本进程是否有后台 state 记录（有才需要"退干净再起"，否则由助手直接 start 兜住）。
+pub fn has_live_state() -> bool {
+    read_state().map(|s| pid_alive(s.pid)).unwrap_or(false)
+}
+
 /// 当天的滚动日志文件（`tracing_appender::rolling::daily` 用 UTC 日期命名）。
 fn daily_log_path() -> PathBuf {
     log_dir().join(format!(
@@ -431,7 +473,7 @@ pub fn stop(timeout_secs: u64) -> Result<String, String> {
     }
 
     ensure_dirs().ok();
-    fs::write(stop_path(), now_text()).map_err(|e| format!("写入停止标志失败: {e}"))?;
+    request_stop()?;
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     while Instant::now() < deadline {
         if !pid_alive(state.pid) {

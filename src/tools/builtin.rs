@@ -384,6 +384,45 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
         |args| { files::edit_file(&roots, args).await }
     );
 
+    // ── restart_self：自己重启自己（admin-only，走 confirm）──
+    // 机制：拉一个脱离进程树的 `minibot restart` 助手 → 1.2s 后写自己的停止标志
+    // → 守护循环优雅退出 → 助手等到 pid 消失再 start。回复能先发出去，再断线重连。
+    tool!(
+        reg,
+        "restart_self",
+        "重启自己：拉起脱离进程树的重启助手，2 秒后本进程优雅退出并自动以相同参数重新启动（改完配置/代码后自我更新用）",
+        SideEffect::Write,
+        None,
+        json!({
+            "type":"object",
+            "properties":{
+                "delay_ms":{"type":"integer","description":"退出前等待毫秒数，默认 1200（让回复先发出去）"},
+                "timeout_secs":{"type":"integer","description":"等待旧进程退出的秒数，默认 20"}
+            }
+        }),
+        deps = [],
+        |args| {
+            let delay = args.get("delay_ms").and_then(Value::as_u64).unwrap_or(1200);
+            let timeout = args
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(20);
+            let pid = crate::service::spawn_restart_helper(timeout).map_err(AppError::io_msg)?;
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                if let Err(e) = crate::service::request_stop() {
+                    tracing::error!(error = %e, "自重启：写停止标志失败，进程将保持运行");
+                }
+            });
+            Ok(json!({
+                "restart":"scheduled",
+                "helper_pid":pid,
+                "exit_after_ms":delay,
+                "note":"本进程即将优雅退出并由助手重新拉起；如何确认：minibot status 看 pid 是否变化"
+            }))
+        }
+    );
+
     // ── 多 Agent 协同（admin-only 三件 + 主 Agent 收件箱）──
     // spawn_task/send_to_agent/interrupt_agent 在 runtime.rs ADMIN_ONLY_TOOLS 里，
     // 非 admin allowlist 自动剔除；子 Agent worker 默认工具集同样剔除（防递归派生）。
