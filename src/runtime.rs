@@ -24,6 +24,7 @@ use crate::context::embedder::Embedder;
 use crate::context::store::MemoryStore;
 use crate::error::{AppError, AppResult};
 use crate::guard::Verdict;
+use crate::hotcfg::HotCfg;
 use crate::llm::client::{LlmClient, RouteKind};
 use crate::planner::{LlmBridge, Planner, TerminationReason, ToolCtx, ToolExecutor};
 use crate::qq::api::{MediaSrc, QqApi, SendMsg};
@@ -115,9 +116,11 @@ impl ToolExecutor for RuntimeExecutor {
                 m.insert("user_id".into(), Value::String(ctx.user_openid.clone()));
             }
             let trace_id = format!("{}-{}", ctx.session_id, ctx.msg_id);
+            // 快照一次：同一次工具调用内配置保持一致（不会被并发热重载切半）
+            let cfg = self.cfg.clone();
             let allow = match &self.allow_override {
                 Some(list) => list.clone(),
-                None => allow_for(&self.cfg, &self.reg, &ctx.user_openid),
+                None => allow_for(&cfg, &self.reg, &ctx.user_openid),
             };
             // Write/Irreversible 工具 → 注册待确认项 + 发 QQ 确认卡片；
             // dispatch 确认钩子返回 false 后以 AWAIT_CONFIRM 标记返回。
@@ -160,7 +163,7 @@ impl ToolExecutor for RuntimeExecutor {
                     "main",
                     &trace_id,
                     Some(&ctx.msg_id),
-                    &self.cfg,
+                    &cfg,
                     &self.db,
                     &allow,
                     hook_ref,
@@ -233,7 +236,7 @@ impl LlmBridge for RuntimeLlm {
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct Runtime {
-    pub cfg: Arc<Config>,
+    pub cfg: Arc<HotCfg>,
     pub db: Arc<Db>,
     pub api: Arc<QqApi>,
     pub reg: Arc<Registry>,
@@ -251,9 +254,14 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// 取当前配置快照（热重载在此生效：每条消息/每个节拍都重新取）
+    fn cfg(&self) -> Arc<Config> {
+        self.cfg.get()
+    }
+
     /// 装配：LLM 客户端、防护、内置五件套、MCP 池接入。
-    pub async fn new(cfg: Config, db: Arc<Db>, api: Arc<QqApi>) -> AppResult<Arc<Self>> {
-        let cfg = Arc::new(cfg);
+    pub async fn new(hot: Arc<HotCfg>, db: Arc<Db>, api: Arc<QqApi>) -> AppResult<Arc<Self>> {
+        let cfg = hot.get();
         let llm = Arc::new(LlmClient::new(&cfg.llm));
         let embedder = Arc::new(Embedder::from_cfg(&cfg.llm));
 
@@ -333,7 +341,7 @@ impl Runtime {
         }
 
         Ok(Arc::new(Self {
-            cfg,
+            cfg: hot,
             db,
             api,
             reg: Arc::new(reg),
@@ -397,8 +405,8 @@ impl Runtime {
 
         // 1.5) 用户白名单（nanobot allowFrom 同款）：空 = 放行；
         // 未授权：C2C 回配对提示，群静默（不下载附件、不 ack）
-        if !self.cfg.qq.allow_from.is_empty()
-            && !self.cfg.qq.allow_from.iter().any(|a| a == &user_openid)
+        if !self.cfg().qq.allow_from.is_empty()
+            && !self.cfg().qq.allow_from.iter().any(|a| a == &user_openid)
         {
             warn!(user = %user_openid, %conv_id, "用户不在 allow_from 白名单");
             if conv_id.starts_with("c2c:") {
@@ -498,7 +506,7 @@ impl Runtime {
         if matches!(
             self.reg
                 .guard
-                .check_rate(&user_openid, self.cfg.guard.rate_limit_per_min),
+                .check_rate(&user_openid, self.cfg().guard.rate_limit_per_min),
             Verdict::Deny
         ) {
             warn!("限频命中 user={user_openid}，静默丢弃");
@@ -506,12 +514,12 @@ impl Runtime {
         }
 
         // 4.2) 收到即回执（nanobot ackMessage 同款）：LLM 延迟期间先给用户反馈
-        if !self.cfg.qq.ack_message.is_empty() {
+        if !self.cfg().qq.ack_message.is_empty() {
             let _ = send_once(
                 &self.api,
                 &conv_id,
                 &msg_id,
-                &self.cfg.qq.ack_message,
+                &self.cfg().qq.ack_message,
                 false,
             )
             .await;
@@ -557,7 +565,7 @@ impl Runtime {
                     .and_then(|(_, tok)| self.pending.approve(&conv_id, &user_openid, &tok, now));
                 match approved {
                     Some(p) => {
-                        let allow = allow_for(&self.cfg, &self.reg, &user_openid);
+                        let allow = allow_for(&self.cfg(), &self.reg, &user_openid);
                         let trace = format!("{conv_id}-{msg_id}");
                         let res = self
                             .reg
@@ -567,7 +575,7 @@ impl Runtime {
                                 "main",
                                 &trace,
                                 Some(&msg_id),
-                                &self.cfg,
+                                &self.cfg(),
                                 &self.db,
                                 &allow,
                                 None,
@@ -609,7 +617,7 @@ impl Runtime {
             match approved {
                 Some(p) => {
                     // 放行路径与 execute 同一角色 allowlist（shell 仍需 admin）
-                    let allow = allow_for(&self.cfg, &self.reg, &user_openid);
+                    let allow = allow_for(&self.cfg(), &self.reg, &user_openid);
                     let trace = format!("{conv_id}-{msg_id}");
                     let res = self
                         .reg
@@ -619,7 +627,7 @@ impl Runtime {
                             "main",
                             &trace,
                             Some(&msg_id),
-                            &self.cfg,
+                            &self.cfg(),
                             &self.db,
                             &allow,
                             None, // 已人工确认，不再走确认钩子
@@ -682,7 +690,7 @@ impl Runtime {
         };
         self.append_short_term(&conv_id, "user", &log_content, &msg_id)?;
         let _ = Compression::new(&self.db)
-            .maybe_compress(&conv_id, self.cfg.memory.short_max_msgs, Some(&self.llm))
+            .maybe_compress(&conv_id, self.cfg().memory.short_max_msgs, Some(&self.llm))
             .await;
 
         // 7) 长期记忆检索（<memory> 注入）
@@ -811,7 +819,7 @@ impl Runtime {
         };
         // 工具循环：按调用者角色过滤工具集，全链路走 registry（guard/审计/确认/熔断）
         // allow_for 语义与 dispatch 一致：admin 返回空=不过限（全集）；非 admin=全集减管理工具。
-        let from_allow_for = allow_for(&self.cfg, &self.reg, user_openid);
+        let from_allow_for = allow_for(&self.cfg(), &self.reg, user_openid);
         let allow: std::collections::HashSet<String> = if from_allow_for.is_empty() {
             self.reg
                 .list()
@@ -831,7 +839,7 @@ impl Runtime {
         let exec = RuntimeExecutor {
             reg: self.reg.clone(),
             db: self.db.clone(),
-            cfg: self.cfg.clone(),
+            cfg: self.cfg.get(),
             pending: self.pending.clone(),
             grants: self.grants.clone(),
             confirm_sender: self.confirm_sender.clone(),
@@ -935,7 +943,7 @@ impl Runtime {
         let exec = Arc::new(RuntimeExecutor {
             reg: self.reg.clone(),
             db: self.db.clone(),
-            cfg: self.cfg.clone(),
+            cfg: self.cfg.get(),
             pending: self.pending.clone(),
             grants: self.grants.clone(),
             confirm_sender: self.confirm_sender.clone(),
@@ -960,7 +968,7 @@ impl Runtime {
             conversation_id: conv_id.to_string(),
         };
         let mut planner = Planner::new(exec, llm, ctx, experiences);
-        planner.set_max_parallel(self.cfg.agent.max_parallel_nodes);
+        planner.set_max_parallel(self.cfg().agent.max_parallel_nodes);
         // 技能段（nanobot 渐进式加载，无关键词匹配）：随任务目标注入，
         // 规划器与节点内的 LLM 均可按摘要 read_file 读取技能全文。
         let skill_ctx = self.skills.system_sections();
@@ -1022,9 +1030,10 @@ impl Runtime {
         } else {
             format!("{safe}{ext}")
         };
-        let dir = std::path::Path::new(&self.cfg.qq.media_dir);
+        let media_dir = self.cfg().qq.media_dir.clone();
+        let dir = std::path::Path::new(&media_dir);
         if std::fs::create_dir_all(dir).is_err() {
-            warn!("附件目录创建失败: {}", self.cfg.qq.media_dir);
+            warn!("附件目录创建失败: {media_dir}");
             return None;
         }
         let mut target = dir.join(&name);
@@ -1151,7 +1160,7 @@ impl Runtime {
             }
         }
         for attempt in 0..2 {
-            let use_md = self.cfg.qq.msg_format.eq_ignore_ascii_case("markdown");
+            let use_md = self.cfg().qq.msg_format.eq_ignore_ascii_case("markdown");
             match send_once(&self.api, conv_id, msg_id, seg, use_md).await {
                 Ok(_) => return Ok(()),
                 Err(e) if attempt == 0 => {
@@ -1475,7 +1484,8 @@ impl Runtime {
     /// 有任务才跑 → 评估「是否值得通知」→ 值得才投递最近活跃会话。
     /// 评估失败 fail-closed（静默），避免巡检噪声刷屏。
     async fn run_heartbeat(&self) -> AppResult<()> {
-        let path = std::path::Path::new(&self.cfg.agent.heartbeat_file);
+        let hb_file = self.cfg().agent.heartbeat_file.clone();
+        let path = std::path::Path::new(&hb_file);
         let Ok(content) = std::fs::read_to_string(path) else {
             return Ok(()); // 无文件 = 无巡检任务
         };
@@ -1698,26 +1708,29 @@ impl Runtime {
 }
 
 /// 周期维护：Supervisor 孤儿回收 30s 一次；长期记忆遗忘扫描 10min 一次。
-pub async fn maintenance_loop(db: Arc<Db>, cfg: Arc<Config>, supervisor: Supervisor) {
+pub async fn maintenance_loop(db: Arc<Db>, hot: Arc<HotCfg>, supervisor: Supervisor) {
     let mut reap = tokio::time::interval(crate::agent::REAP_INTERVAL);
     let mut forget = tokio::time::interval(Duration::from_secs(600));
     let mut purge = tokio::time::interval(Duration::from_secs(3600));
-    // 空闲压缩 / Dream 沉淀节拍器（0 = 禁用对应分支）
-    let idle_secs = if cfg.memory.idle_compress_minutes == 0 {
+    // 空闲压缩 / Dream 沉淀节拍器（0 = 禁用对应分支）；节拍按启动时配置定，
+    // 具体阈值在每次 tick 内现取 hot（改配置无需重启）
+    let boot = hot.get();
+    let idle_secs = if boot.memory.idle_compress_minutes == 0 {
         0
     } else {
         60
     };
-    let dream_secs = if cfg.memory.dream_minutes == 0 {
+    let dream_secs = if boot.memory.dream_minutes == 0 {
         0
     } else {
-        cfg.memory.dream_minutes * 60
+        boot.memory.dream_minutes * 60
     };
     let mut idle_tick = tokio::time::interval(Duration::from_secs(idle_secs.max(1)));
     let mut dream_tick = tokio::time::interval(Duration::from_secs(dream_secs.max(1)));
     idle_tick.reset();
     dream_tick.reset();
     loop {
+        let cfg = hot.get();
         tokio::select! {
             _ = reap.tick() => {
                 match supervisor.reap() {

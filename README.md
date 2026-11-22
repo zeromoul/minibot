@@ -9,6 +9,7 @@ QQ 官方机器人（API v2）+ 多 Agent 协同 + 记忆/自进化 + 工具与 
 | QQ 事实层 | `src/qq/{token,api,gateway,types}.rs` | getAppAccessToken、WS 主循环（Hello→Identify/Resume→READY→心跳、op7 重连、op9 校验失败）、群/单聊消息收发（群被动窗口 60min/单聊 5min + msg_seq 去重） |
 | 扫码绑定 | `src/qq/bind.rs` | q.qq.com/lite 建任务→终端二维码→2s 轮询→AES-256-GCM 解密凭据→写 `config.toml` |
 | 进程生命周期 | `src/service.rs` | 前台/后台/系统服务三形态：state JSON + 文件锁 + 平台脱离标志 + stop 标志优雅退出 |
+| 配置体系 | `src/config.rs`、`src/hotcfg.rs`、`src/onboard.rs` | 全量默认值 + `${ENV}` 内存展开 + `MINIBOT_*` 覆盖 + 逐字段校验；`hotcfg` 2s 轮询热重载（冷/热分区）；`onboard` 交互向导（LLM→联网自测→QQ 扫码→管理员自动回填） |
 | 运行时装配 | `src/runtime.rs` | 事件去重 → 防护三道闸 → 短期记忆/压缩 → 记忆检索 → 直答 / Planner → 内置五件套 + MCP → 分段回复；`maintenance_loop` 孤儿回收 + 遗忘扫描 |
 | 规划推理 | `src/planner/mod.rs` | Plan-and-Execute + ReAct + Reflexion-lite；节点 ≤12、重规划 ≤2、终止四条件、同层并发 |
 | 上下文记忆 | `src/context/*` | 7 段 token 预算、FTS5+向量双路 RRF 检索、遗忘评分（audit 可回滚）、Embedder（HTTP + 哈希兜底） |
@@ -19,10 +20,53 @@ QQ 官方机器人（API v2）+ 多 Agent 协同 + 记忆/自进化 + 工具与 
 
 ## 快速开始
 
-1. `cargo run` —— 首次运行若 `config.qq.app_id/app_secret` 为空，自动进入**扫码绑定**：终端打印二维码，用手机 QQ 扫一下即可，AppID/AppSecret 自动解密写入 `config.toml` 并继续启动（与 openclaw-qqbot 相同的 q.qq.com/lite 协议；二维码过期自动刷新）。
-2. 编辑 `config.toml` 填 `llm.api_key`（QQ 凭据已自动写入）。
-3. 默认沙箱 `sandbox=true`；先在测试群/测试单聊验证。
-4. 验证：`cargo test --lib`（70 个单测）；对 bot 发「你好」→ 回复；发「记住：我喜欢咖啡」→ 再问「我喜欢什么」→ 用记忆回答。
+最快路径是**一条命令 + 两次回车 + 一次扫码**，不用先写配置文件：
+
+```bash
+minibot onboard        # 配置向导：选模型 → 填/替换 API Key → 手机 QQ 扫二维码 → 存盘
+minibot start          # 后台常驻（或 minibot run 前台跑）
+```
+
+向导会自动把**扫码人登记为管理员**（`guard.admin_openids`），所以 shell / `spawn_task` 这类工具开箱就对你有权限，不需要手抄 openid。
+
+也可以走非交互路径（脚本 / CI）：
+
+```bash
+minibot config refresh                     # 生成全量默认值（保留已有值）
+export MINIBOT_LLM_API_KEY=sk-xxx          # 或写进 config.toml: api_key = "${DEEPSEEK_API_KEY}"
+export MINIBOT_QQ_APPID= / MINIBOT_QQ_APPSECRET=   # 扫码一次即可自动写入
+minibot config check                       # 体检：逐字段报错，退出码 2 表示不可用
+```
+
+默认沙箱 `sandbox=true`；先在测试群/测试单聊验证。验证：`cargo test --lib`（83 个单测）；对 bot 发「你好」→ 回复；发「记住：我喜欢咖啡」→ 再问「我喜欢什么」→ 用记忆回答。
+
+## 配置
+
+三套机制叠加，互不干扰（优先级 文件 < `${ENV}` < `MINIBOT_*`）：
+
+| 机制 | 说明 |
+| --- | --- |
+| 全量默认值 | 缺字段就用内置默认，`minibot config refresh` 可把默认值写进文件当"文档" |
+| `${VAR}` 占位符 | 任意字符串值可写 `${DEEPSEEK_API_KEY}`；**只在内存展开、绝不回写**，缺变量则 fail-fast 指出字段路径且不回显值 |
+| `MINIBOT_*` 环境变量 | 容器/CI 覆盖：`MINIBOT_LLM_API_BASE`/`API_KEY`/`MODEL`、`MINIBOT_QQ_APPID`/`APPSECRET`、`MINIBOT_ADMIN_OPENIDS`、`MINIBOT_RATE_LIMIT` 等（完整清单在 `config.example.toml` 末尾） |
+
+命令：
+
+```bash
+minibot config check      # 解析 + 逐字段校验（不联网）；有错退出码 2，错误带 toml 行列号
+minibot config show       # 打印生效值（${ENV} 已展开，密钥掩码，能看出最终到底用的是什么）
+minibot config refresh    # 补齐新增默认值，保留现有值
+minibot config reload     # 让运行中的进程立刻重读（平时 2s 内自动生效）
+```
+
+**热重载分区**（改完是否要重启，日志会直接告诉你）：
+
+- 立即生效：`qq.allow_from / ack_message / msg_format / media_dir`、`guard.admin_openids / rate_limit_per_min`、`agent.max_parallel_nodes / heartbeat_minutes`、`memory.*`（除 `db_path`）
+- 需 `minibot restart`：`qq.app_id / app_secret / sandbox / intents / heartbeat_ms`、`llm.*`、`[[mcp]]`、`agent.max_subagents / max_read_concurrency`、`memory.db_path`、`guard.shell_allow_dirs`
+
+这些值是装配期固化进 TokenManager / LlmClient / Embedder / Registry / Db 的，热换会半新半旧——所以只提示、不硬改。
+
+**fail-open**：新文件写坏了（语法错/校验不过），日志给诊断后**继续用旧配置跑**，线上 bot 不会因为一次手滑的编辑掉线。
 
 ## 后台运行与服务化
 

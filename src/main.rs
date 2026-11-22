@@ -6,6 +6,7 @@
 //! - `minibot start`：后台运行（关终端不死），`minibot status/stop/restart/logs` 管理
 //! - `minibot install-service`：登录自启（Windows 启动文件夹 / Linux systemd user unit）
 
+use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ use tracing::{error, info};
 
 use minibot::agent::Supervisor;
 use minibot::config::Config;
+use minibot::hotcfg::HotCfg;
 use minibot::qq::api::QqApi;
 use minibot::qq::gateway::Gateway;
 use minibot::qq::token::TokenManager;
@@ -50,8 +52,29 @@ enum Cmd {
         name: String,
         dry_run: bool,
     },
+    Onboard {
+        config: String,
+        force: bool,
+    },
+    Config {
+        action: ConfigAct,
+        config: String,
+    },
     Cleanup,
     Help,
+}
+
+/// `minibot config <action>`
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfigAct {
+    /// 体检：解析 + 逐字段校验
+    Check,
+    /// 打印生效配置（密钥掩码）
+    Show,
+    /// 补齐新增默认值（保留现值）
+    Refresh,
+    /// 触发运行中进程热重载（等价于 touch 配置文件）
+    Reload,
 }
 
 struct Cli {
@@ -66,6 +89,7 @@ impl Cli {
         let mut lines = 50usize;
         let mut follow = true;
         let mut dry_run = false;
+        let mut force = false;
         let mut positional: Vec<String> = Vec::new();
 
         let mut i = 0;
@@ -108,6 +132,10 @@ impl Cli {
                     dry_run = true;
                     i += 1;
                 }
+                "--force" => {
+                    force = true;
+                    i += 1;
+                }
                 "--help" | "-h" | "help" => {
                     positional.push("help".to_string());
                     i += 1;
@@ -136,6 +164,21 @@ impl Cli {
                 dry_run,
             },
             "uninstall-service" => Cmd::UninstallService { name, dry_run },
+            "onboard" | "init" | "setup" => Cmd::Onboard { config, force },
+            "config" | "cfg" => {
+                let action = match positional.get(1).map(|s| s.as_str()).unwrap_or("check") {
+                    "check" | "verify" | "validate" => ConfigAct::Check,
+                    "show" | "print" | "dump" => ConfigAct::Show,
+                    "refresh" | "upgrade" | "migrate" => ConfigAct::Refresh,
+                    "reload" => ConfigAct::Reload,
+                    other => {
+                        return Err(format!(
+                            "未知 config 动作: {other}（可选 check/show/refresh/reload）"
+                        ));
+                    }
+                };
+                Cmd::Config { action, config }
+            }
             "cleanup" => Cmd::Cleanup,
             "help" => Cmd::Help,
             other => return Err(format!("未知子命令: {other}")),
@@ -159,6 +202,11 @@ fn print_help() {
          \x20 logs                查看日志（默认跟随）\n\
          \x20 install-service     安装登录自启（Windows 启动文件夹 / Linux systemd user）\n\
          \x20 uninstall-service   卸载登录自启\n\
+         \x20 onboard             交互式配置向导（LLM + QQ 扫码 + 管理员，零手填）\n\
+         \x20 config check        体检配置（逐字段报错/警告）\n\
+         \x20 config show         打印生效配置（密钥掩码）\n\
+         \x20 config refresh      补齐新增默认值（保留现有值）\n\
+         \x20 config reload       让运行中的进程立刻重读配置（默认每 2s 自动）\n\
          \x20 cleanup             清理残留状态/锁文件\n\
          \n\
          选项:\n\
@@ -167,7 +215,8 @@ fn print_help() {
          \x20 --timeout <SECS>    停止等待秒数（默认 20）\n\
          \x20 -n, --lines <N>     日志行数（默认 50）\n\
          \x20 -f, --follow        跟随日志（logs 默认开启）\n\
-         \x20 --dry-run           只打印服务安装动作，不执行\n"
+         \x20 --dry-run           只打印服务安装动作，不执行\n\
+         \x20 --force             onboard 时从默认值开始（忽略现有文件）\n"
     );
 }
 
@@ -282,7 +331,150 @@ async fn main() {
                 }
             }
         }
+        Cmd::Onboard { config, force } => {
+            if let Err(e) = minibot::onboard::run(Path::new(&config), force).await {
+                eprintln!("配置向导失败: {e}");
+                std::process::exit(1);
+            }
+        }
+        Cmd::Config { action, config } => config_cmd(action, &config),
         Cmd::Run { config } => run_foreground(config).await,
+    }
+}
+
+/// `minibot config <action>`：全部走同一套 try_load 诊断（与启动路径一致）。
+fn config_cmd(action: ConfigAct, config: &str) {
+    let path = Path::new(config);
+    match action {
+        ConfigAct::Check => match Config::try_load(path) {
+            Ok(cfg) => {
+                println!("✅ 配置可用：{}", path.display());
+                let warns: Vec<_> = cfg.check().into_iter().filter(|i| !i.is_error()).collect();
+                if warns.is_empty() {
+                    println!("   无警告");
+                } else {
+                    for w in warns {
+                        println!("   - {w}");
+                    }
+                }
+                println!(
+                    "   LLM: {} / {}    QQ: {}    DB: {}",
+                    cfg.llm.api_base,
+                    cfg.llm.model,
+                    if cfg.qq.app_id.is_empty() {
+                        "（待扫码）"
+                    } else {
+                        &cfg.qq.app_id
+                    },
+                    cfg.memory.db_path
+                );
+            }
+            Err(e) => {
+                eprintln!("❌ 配置不可用：{e}");
+                std::process::exit(2);
+            }
+        },
+        ConfigAct::Show => match Config::try_load(path) {
+            Ok(cfg) => {
+                let text = match cfg.to_value() {
+                    Ok(mut v) => {
+                        mask_secrets(&mut v, "");
+                        toml::to_string_pretty(&v).unwrap_or_default()
+                    }
+                    Err(e) => {
+                        eprintln!("序列化失败：{e}");
+                        std::process::exit(2);
+                    }
+                };
+                println!(
+                    "# 生效配置（${{ENV}} 已展开、密钥已掩码；来源 {}）",
+                    path.display()
+                );
+                println!("{text}");
+            }
+            Err(e) => {
+                eprintln!("❌ 配置不可用：{e}");
+                std::process::exit(2);
+            }
+        },
+        ConfigAct::Refresh => match minibot::config::refresh_file(path) {
+            Ok(added) => {
+                if added.is_empty() {
+                    println!("✅ {} 已是最新（无新增字段）", path.display());
+                } else {
+                    println!("✅ 已补 {} 个新增字段：", added.len());
+                    for a in added {
+                        println!("   + {a}");
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("补齐失败：{e}");
+                std::process::exit(1);
+            }
+        },
+        ConfigAct::Reload => {
+            // watcher 每 2s 轮询 mtime；重写自身即 bump mtime（内容不变）
+            match std::fs::read_to_string(path) {
+                Ok(text) => match minibot::config::write_atomic(path, &text) {
+                    Ok(()) => println!(
+                        "已触发重载（运行中进程最多 2s 内生效；冷区字段需 minibot restart）"
+                    ),
+                    Err(e) => {
+                        eprintln!("触发失败：{e}");
+                        std::process::exit(1);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("读取 {} 失败：{e}", path.display());
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+}
+
+/// 掩码密钥字段（show 用）：只留首尾，长度固定。
+fn mask_secrets(v: &mut toml::Value, prefix: &str) {
+    const SECRET_KEYS: &[&str] = &[
+        "api_key",
+        "app_secret",
+        "embed_api_key",
+        "token",
+        "token_issue_secret",
+    ];
+    match v {
+        toml::Value::Table(t) => {
+            for (k, child) in t.iter_mut() {
+                let p = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                if SECRET_KEYS.contains(&k.as_str())
+                    && let toml::Value::String(sv) = child
+                    && !sv.is_empty()
+                {
+                    let chars: Vec<char> = sv.chars().collect();
+                    let masked = if chars.len() <= 4 {
+                        "****".to_string()
+                    } else {
+                        let head: String = chars[..2].iter().collect();
+                        let tail: String = chars[chars.len() - 2..].iter().collect();
+                        format!("{head}********{tail}")
+                    };
+                    *sv = masked;
+                } else {
+                    mask_secrets(child, &p);
+                }
+            }
+        }
+        toml::Value::Array(items) => {
+            for (i, child) in items.iter_mut().enumerate() {
+                mask_secrets(child, &format!("{prefix}[{i}]"));
+            }
+        }
+        _ => {}
     }
 }
 
@@ -302,13 +494,25 @@ async fn run_foreground(cfg_path: String) {
     let _log_guard = minibot::logging::init();
     minibot::logging::install_panic_hook();
 
-    // 1) 配置（toml + env 覆盖）
-    let mut cfg = match Config::load(Path::new(&cfg_path)) {
+    // 1) 配置（toml + ${ENV} + env 覆盖 + 逐字段校验）
+    //    首次运行（无配置文件）且是交互终端 → 直接进向导，零手填。
+    if !Path::new(&cfg_path).exists() && std::io::stdin().is_terminal() && !service::is_background()
+    {
+        println!(
+            "未找到 {}，进入首次配置向导（Ctrl-C 可随时放弃）……\n",
+            cfg_path
+        );
+        if let Err(e) = minibot::onboard::run(Path::new(&cfg_path), true).await {
+            eprintln!("配置向导失败: {e}");
+            std::process::exit(2);
+        }
+    }
+    let mut cfg = match Config::try_load(Path::new(&cfg_path)).map_err(|e| e.to_string()) {
         Ok(c) => Arc::new(c),
         Err(e) => {
             eprintln!("配置加载失败: {e}");
             eprintln!(
-                "请先复制 config.example.toml → config.toml，填 LLM api_key（QQ 凭据可扫码自动获取）。"
+                "下一步：`minibot onboard`（选模型 + 扫码，零手填），或参照 config.example.toml 手写配置。"
             );
             std::process::exit(2);
         }
@@ -332,7 +536,7 @@ async fn run_foreground(cfg_path: String) {
                             creds.app_id,
                             creds.user_openid.as_deref().unwrap_or("未知")
                         );
-                        cfg = match Config::load(Path::new(&cfg_path)) {
+                        cfg = match Config::try_load(Path::new(&cfg_path)) {
                             Ok(c) => Arc::new(c),
                             Err(e) => {
                                 eprintln!("重载配置失败: {e}");
@@ -362,6 +566,11 @@ async fn run_foreground(cfg_path: String) {
         std::process::exit(2);
     }
 
+    // 1.9) 热配置：之后所有读取都走 hot.get()，文件改动 2s 内自动生效
+    let hot = HotCfg::new((*cfg).clone(), Path::new(&cfg_path).to_path_buf());
+    let _watcher = minibot::hotcfg::spawn_watcher(hot.clone());
+    info!(path = %cfg_path, "配置热重载已启用（冷区字段改动会提示重启）");
+
     // 2) 存储（WAL 单写者）
     let db = match db_open(Path::new(&cfg.memory.db_path)) {
         Ok(d) => Arc::new(d),
@@ -384,7 +593,7 @@ async fn run_foreground(cfg_path: String) {
     });
 
     // 4) 运行时装配（内置工具 + MCP）
-    let rt = match Runtime::new((*cfg).clone(), db.clone(), api.clone()).await {
+    let rt = match Runtime::new(hot.clone(), db.clone(), api.clone()).await {
         Ok(r) => r,
         Err(e) => {
             error!("运行时装配失败: {e}");
@@ -396,7 +605,7 @@ async fn run_foreground(cfg_path: String) {
     let sup = Supervisor::new(db.clone(), "supervisor");
     tokio::spawn(minibot::runtime::maintenance_loop(
         db.clone(),
-        cfg.clone(),
+        hot.clone(),
         sup,
     ));
 

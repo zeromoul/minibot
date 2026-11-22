@@ -1,7 +1,7 @@
 //! minibot 配置：config.toml + 环境变量覆盖（MINIBOT_ 前缀）。
 //! 占位符取值见 README 占位符表；缺省值允许空跑（无 QQ 凭证时仅内部测试模式）。
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const INTENT_GROUP_AND_C2C: u32 = 1 << 25; // GROUP_AT_MESSAGE_CREATE / GROUP_MESSAGE_CREATE(需白名单) / C2C_MESSAGE_CREATE ...
@@ -9,7 +9,7 @@ pub const INTENT_INTERACTION: u32 = 1 << 26; // INTERACTION_CREATE（按钮/快�
 pub const INTENT_DIRECT_MESSAGE: u32 = 1 << 12;
 pub const INTENT_PUBLIC_GUILD_MESSAGES: u32 = 1 << 30;
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Config {
     #[serde(default)]
     pub qq: QqCfg,
@@ -25,7 +25,16 @@ pub struct Config {
     pub guard: GuardCfg,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+impl Default for Config {
+    /// 默认值必须与「文件里什么都不写」完全一致：直接反序列化空表，
+    /// 走一遍 serde 的 `#[serde(default = "...")]`。否则 `derive(Default)`
+    /// 会给出 u32=0 / String="" 的裸零值，和真实默认值对不上（脏 diff + 校验误报）。
+    fn default() -> Self {
+        toml::from_str("").expect("Config 的 serde 默认值必须可构造")
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct QqCfg {
     #[serde(default)]
     pub app_id: String,
@@ -75,7 +84,7 @@ impl Default for QqCfg {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LlmCfg {
     /// OpenAI 兼容接口，如 https://api.deepseek.com/v1  [TARGET=LLM_API_BASE]
     #[serde(default)]
@@ -98,7 +107,7 @@ pub struct LlmCfg {
     /// 出站代理（如 http://127.0.0.1:7890）；空 = 直连（不读系统代理）
     #[serde(default)]
     pub proxy: String,
-    #[serde(default)]
+    #[serde(default = "d_max_tokens")]
     pub max_tokens: u32,
     #[serde(default = "d_temp")]
     pub temperature: f32,
@@ -114,13 +123,13 @@ impl Default for LlmCfg {
             embed_api_base: String::new(),
             embed_api_key: String::new(),
             proxy: String::new(),
-            max_tokens: 4096,
+            max_tokens: d_max_tokens(),
             temperature: d_temp(),
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MemCfg {
     /// 短期窗口最多保留消息条数（超出触发摘要压缩）
     #[serde(default = "d_short_max")]
@@ -172,7 +181,7 @@ impl Default for MemCfg {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AgentCfg {
     /// ReAct 最大轮数
     #[serde(default = "d_max_steps")]
@@ -219,7 +228,7 @@ impl Default for AgentCfg {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct McpServerCfg {
     pub name: String,
     /// "stdio" 或 "http"
@@ -232,7 +241,7 @@ pub struct McpServerCfg {
     pub args: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GuardCfg {
     /// 允许 shell 工具执行的目录（受限白名单；绝对路径）
     #[serde(default)]
@@ -273,6 +282,10 @@ fn d_model() -> String {
 fn d_small_model() -> String {
     "deepseek-chat".into()
 }
+fn d_max_tokens() -> u32 {
+    4096
+}
+
 fn d_temp() -> f32 {
     0.6
 }
@@ -344,34 +357,747 @@ fn d_rate() -> u32 {
     20
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 校验问题模型（对齐 nanobot ConfigIssue：逐字段定位，错误与警告分开）
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueLevel {
+    /// 阻断启动
+    Error,
+    /// 提示但继续运行
+    Warn,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfigIssue {
+    /// 字段路径，如 `llm.api_key`
+    pub path: String,
+    pub msg: String,
+    pub level: IssueLevel,
+}
+
+impl ConfigIssue {
+    pub fn error(path: impl Into<String>, msg: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            msg: msg.into(),
+            level: IssueLevel::Error,
+        }
+    }
+
+    pub fn warn(path: impl Into<String>, msg: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            msg: msg.into(),
+            level: IssueLevel::Warn,
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.level == IssueLevel::Error
+    }
+}
+
+impl std::fmt::Display for ConfigIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tag = if self.is_error() { "错误" } else { "警告" };
+        write!(f, "[{tag}] {}: {}", self.path, self.msg)
+    }
+}
+
+/// 加载失败的分类（对齐 nanobot ConfigLoadError.kind）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigKind {
+    /// 读不到文件（权限/磁盘）
+    Io,
+    /// TOML 语法错
+    Parse,
+    /// 字段值不合法
+    Schema,
+    /// `${ENV}` 引用的环境变量未设置
+    Env,
+}
+
+impl std::fmt::Display for ConfigKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ConfigKind::Io => "io",
+            ConfigKind::Parse => "parse",
+            ConfigKind::Schema => "schema",
+            ConfigKind::Env => "env",
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfigLoadError {
+    pub kind: ConfigKind,
+    pub summary: String,
+    pub issues: Vec<ConfigIssue>,
+}
+
+impl ConfigLoadError {
+    fn new(kind: ConfigKind, summary: impl Into<String>) -> Self {
+        Self {
+            kind,
+            summary: summary.into(),
+            issues: Vec::new(),
+        }
+    }
+
+    fn with_issues(mut self, issues: Vec<ConfigIssue>) -> Self {
+        self.issues = issues;
+        self
+    }
+
+    /// 只包含阻断级问题（用于决定是否拒绝启动）
+    pub fn errors(&self) -> Vec<&ConfigIssue> {
+        self.issues.iter().filter(|i| i.is_error()).collect()
+    }
+}
+
+impl std::fmt::Display for ConfigLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.summary)?;
+        for issue in &self.issues {
+            write!(f, "\n  - {issue}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ConfigLoadError {}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 加载 / 校验 / 保存
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// `${VAR}` 占位符：**只在此处于内存中解析一次，绝不回写盘**（nanobot 同款），
+/// 所以「改配置」不会把密钥明文落盘。
+fn expand_env_scalar(raw: &str, path: &str, issues: &mut Vec<ConfigIssue>) -> String {
+    if !raw.contains("${") {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        match after.find('}') {
+            Some(end) => {
+                let name = after[..end].trim();
+                match std::env::var(name) {
+                    Ok(v) => out.push_str(&v),
+                    Err(_) => issues.push(ConfigIssue::error(
+                        path,
+                        format!("引用的环境变量 {name} 未设置"),
+                    )),
+                }
+                rest = &after[end + 1..];
+            }
+            None => {
+                // 没有闭合括号：原样保留并提示
+                issues.push(ConfigIssue::error(path, "`${` 之后缺少 `}`，占位符不完整"));
+                out.push_str(&rest[start..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn expand_env_value(value: &mut toml::Value, path: &str, issues: &mut Vec<ConfigIssue>) {
+    match value {
+        toml::Value::String(s) => {
+            let expanded = expand_env_scalar(s, path, issues);
+            *s = expanded;
+        }
+        toml::Value::Array(items) => {
+            for (idx, item) in items.iter_mut().enumerate() {
+                let child = if path.is_empty() {
+                    format!("[{idx}]")
+                } else {
+                    format!("{path}[{idx}]")
+                };
+                expand_env_value(item, &child, issues);
+            }
+        }
+        toml::Value::Table(table) => {
+            for (key, item) in table.iter_mut() {
+                let child = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                expand_env_value(item, &child, issues);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 环境变量覆盖（显式列出的键；解析失败报字段级错误，而不是静默忽略）
+fn apply_env_overrides(cfg: &mut Config, issues: &mut Vec<ConfigIssue>) {
+    fn set_str(target: &mut String, var: &str) {
+        if let Ok(v) = std::env::var(var)
+            && !v.is_empty()
+        {
+            *target = v;
+        }
+    }
+    fn set_list(target: &mut Vec<String>, var: &str) {
+        if let Ok(v) = std::env::var(var) {
+            *target = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+    fn set_num<T: std::str::FromStr>(
+        target: &mut T,
+        var: &str,
+        path: &str,
+        issues: &mut Vec<ConfigIssue>,
+    ) {
+        if let Ok(v) = std::env::var(var) {
+            match v.trim().parse::<T>() {
+                Ok(n) => *target = n,
+                Err(_) => issues.push(ConfigIssue::error(
+                    path,
+                    format!("环境变量 {var}={v} 不是合法数值"),
+                )),
+            }
+        }
+    }
+    fn set_bool(target: &mut bool, var: &str, path: &str, issues: &mut Vec<ConfigIssue>) {
+        if let Ok(v) = std::env::var(var) {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => *target = true,
+                "0" | "false" | "no" | "off" => *target = false,
+                _ => issues.push(ConfigIssue::error(
+                    path,
+                    format!("环境变量 {var}={v} 不是合法布尔值（true/false）"),
+                )),
+            }
+        }
+    }
+
+    set_str(&mut cfg.qq.app_id, "MINIBOT_QQ_APPID");
+    set_str(&mut cfg.qq.app_secret, "MINIBOT_QQ_APPSECRET");
+    set_bool(
+        &mut cfg.qq.sandbox,
+        "MINIBOT_QQ_SANDBOX",
+        "qq.sandbox",
+        issues,
+    );
+    set_num(
+        &mut cfg.qq.intents,
+        "MINIBOT_QQ_INTENTS",
+        "qq.intents",
+        issues,
+    );
+    set_list(&mut cfg.qq.allow_from, "MINIBOT_QQ_ALLOW_FROM");
+    set_str(&mut cfg.qq.msg_format, "MINIBOT_QQ_MSG_FORMAT");
+    set_str(&mut cfg.qq.media_dir, "MINIBOT_QQ_MEDIA_DIR");
+
+    set_str(&mut cfg.llm.api_base, "MINIBOT_LLM_API_BASE");
+    set_str(&mut cfg.llm.api_key, "MINIBOT_LLM_API_KEY");
+    set_str(&mut cfg.llm.model, "MINIBOT_LLM_MODEL");
+    set_str(&mut cfg.llm.small_model, "MINIBOT_LLM_SMALL_MODEL");
+    set_str(&mut cfg.llm.embed_model, "MINIBOT_LLM_EMBED_MODEL");
+    set_str(&mut cfg.llm.proxy, "MINIBOT_LLM_PROXY");
+
+    set_str(&mut cfg.memory.db_path, "MINIBOT_DB_PATH");
+
+    set_num(
+        &mut cfg.agent.max_subagents,
+        "MINIBOT_MAX_SUBAGENTS",
+        "agent.max_subagents",
+        issues,
+    );
+    set_num(
+        &mut cfg.agent.max_parallel_nodes,
+        "MINIBOT_MAX_PARALLEL_NODES",
+        "agent.max_parallel_nodes",
+        issues,
+    );
+    set_num(
+        &mut cfg.agent.heartbeat_minutes,
+        "MINIBOT_HEARTBEAT_MINUTES",
+        "agent.heartbeat_minutes",
+        issues,
+    );
+
+    set_list(&mut cfg.guard.admin_openids, "MINIBOT_ADMIN_OPENIDS");
+    set_num(
+        &mut cfg.guard.rate_limit_per_min,
+        "MINIBOT_RATE_LIMIT",
+        "guard.rate_limit_per_min",
+        issues,
+    );
+}
+
 impl Config {
-    /// 读取 config.toml，随后环境变量覆盖（MINIBOT_QQ_APPID / MINIBOT_QQ_APPSECRET /
-    /// MINIBOT_LLM_API_BASE / MINIBOT_LLM_API_KEY / MINIBOT_LLM_MODEL）。
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let mut cfg: Config = if path.exists() {
-            let raw = std::fs::read_to_string(path).map_err(|e| format!("读配置失败: {e}"))?;
-            toml::from_str(&raw).map_err(|e| format!("解析 config.toml 失败: {e}"))?
+    /// 逐字段校验，返回全部问题（错误 + 警告），不再「首个错误即返回」。
+    pub fn check(&self) -> Vec<ConfigIssue> {
+        let mut issues = Vec::new();
+
+        // LLM：运行必需
+        if self.llm.api_base.trim().is_empty() {
+            issues.push(ConfigIssue::error(
+                "llm.api_base",
+                "为空；填 OpenAI 兼容地址（如 https://api.deepseek.com/v1），或跑 `minibot onboard`",
+            ));
+        } else if !(self.llm.api_base.starts_with("http://")
+            || self.llm.api_base.starts_with("https://"))
+        {
+            issues.push(ConfigIssue::error(
+                "llm.api_base",
+                "必须以 http:// 或 https:// 开头",
+            ));
+        }
+        if self.llm.api_key.trim().is_empty() {
+            issues.push(ConfigIssue::error(
+                "llm.api_key",
+                "为空；填模型服务密钥（建议用 `${ENV_VAR}` 引用环境变量），或跑 `minibot onboard`",
+            ));
+        }
+        if self.llm.model.trim().is_empty() {
+            issues.push(ConfigIssue::error("llm.model", "为空"));
+        }
+        if !(0.0..=2.0).contains(&self.llm.temperature) {
+            issues.push(ConfigIssue::warn(
+                "llm.temperature",
+                format!("{} 超出常规范围 0..2", self.llm.temperature),
+            ));
+        }
+        if self.llm.max_tokens == 0 {
+            issues.push(ConfigIssue::warn(
+                "llm.max_tokens",
+                "为 0（将使用服务端默认）",
+            ));
+        }
+        if !self.llm.embed_model.trim().is_empty()
+            && self.llm.embed_api_base.trim().is_empty()
+            && self.llm.api_base.trim().is_empty()
+        {
+            issues.push(ConfigIssue::warn(
+                "llm.embed_api_base",
+                "配置了 embed_model 但既无 embed_api_base 也无 api_base，嵌入将退回本地哈希",
+            ));
+        }
+        if !self.llm.proxy.trim().is_empty()
+            && !(self.llm.proxy.starts_with("http://")
+                || self.llm.proxy.starts_with("https://")
+                || self.llm.proxy.starts_with("socks5://"))
+        {
+            issues.push(ConfigIssue::error(
+                "llm.proxy",
+                "必须以 http:// / https:// / socks5:// 开头",
+            ));
+        }
+
+        // QQ：app_id 与 app_secret 必须成对
+        let has_id = !self.qq.app_id.trim().is_empty();
+        let has_secret = !self.qq.app_secret.trim().is_empty();
+        if has_id && !has_secret {
+            issues.push(ConfigIssue::error(
+                "qq.app_secret",
+                "qq.app_id 已配置但 app_secret 为空",
+            ));
+        }
+        if !has_id && has_secret {
+            issues.push(ConfigIssue::error(
+                "qq.app_id",
+                "qq.app_secret 已配置但 app_id 为空",
+            ));
+        }
+        if !has_id {
+            issues.push(ConfigIssue::warn(
+                "qq.app_id",
+                "为空；启动时会自动进入扫码绑定（手机 QQ 扫终端二维码）",
+            ));
+        }
+        if self.qq.intents == 0 {
+            issues.push(ConfigIssue::error("qq.intents", "为 0，收不到任何事件"));
+        }
+        if self.qq.heartbeat_ms < 1000 {
+            issues.push(ConfigIssue::error(
+                "qq.heartbeat_ms",
+                "小于 1000ms，会被网关判定为异常心跳",
+            ));
+        }
+        match self.qq.msg_format.to_ascii_lowercase().as_str() {
+            "" | "plain" | "markdown" => {}
+            other => issues.push(ConfigIssue::error(
+                "qq.msg_format",
+                format!("未知取值 {other}（可选 plain / markdown）"),
+            )),
+        }
+        if !self.qq.allow_from.is_empty() {
+            issues.push(ConfigIssue::warn(
+                "qq.allow_from",
+                format!(
+                    "已设置白名单（{} 个 openid），其他用户将被拒绝",
+                    self.qq.allow_from.len()
+                ),
+            ));
+        }
+
+        // 记忆
+        if self.memory.short_max_msgs < 4 {
+            issues.push(ConfigIssue::error(
+                "memory.short_max_msgs",
+                "小于 4，短期窗口不足以承载一轮对话",
+            ));
+        }
+        if !(self.memory.summarize_at_ratio > 0.0 && self.memory.summarize_at_ratio <= 1.0) {
+            issues.push(ConfigIssue::error(
+                "memory.summarize_at_ratio",
+                "必须在 (0, 1] 区间",
+            ));
+        }
+        if self.memory.forget_half_life_hours <= 0.0 {
+            issues.push(ConfigIssue::error(
+                "memory.forget_half_life_hours",
+                "必须大于 0",
+            ));
+        }
+        if self.memory.long_max_items == 0 {
+            issues.push(ConfigIssue::error(
+                "memory.long_max_items",
+                "为 0，长期记忆无法写入",
+            ));
+        }
+        if self.memory.db_path.trim().is_empty() {
+            issues.push(ConfigIssue::error("memory.db_path", "为空"));
+        }
+
+        // Agent
+        for (path, value) in [
+            ("agent.max_react_steps", self.agent.max_react_steps),
+            ("agent.max_subagents", self.agent.max_subagents),
+            ("agent.max_parallel_nodes", self.agent.max_parallel_nodes),
+            (
+                "agent.max_read_concurrency",
+                self.agent.max_read_concurrency,
+            ),
+        ] {
+            if value == 0 {
+                issues.push(ConfigIssue::error(path, "为 0（至少 1）"));
+            }
+        }
+        if self.agent.max_read_concurrency > 32 || self.agent.max_subagents > 32 {
+            issues.push(ConfigIssue::warn(
+                "agent.max_read_concurrency",
+                "并发上限 > 32，可能触发模型服务限流",
+            ));
+        }
+        if self.agent.tool_timeout_secs == 0 {
+            issues.push(ConfigIssue::error("agent.tool_timeout_secs", "为 0"));
+        }
+        if self.agent.heartbeat_minutes > 0 && self.agent.heartbeat_file.trim().is_empty() {
+            issues.push(ConfigIssue::error(
+                "agent.heartbeat_file",
+                "heartbeat_minutes>0 但任务清单文件为空",
+            ));
+        }
+
+        // MCP
+        let mut names = std::collections::HashSet::new();
+        for (idx, s) in self.mcp.iter().enumerate() {
+            let base = format!("mcp[{idx}]");
+            if s.name.trim().is_empty() {
+                issues.push(ConfigIssue::error(format!("{base}.name"), "为空"));
+            } else if !names.insert(s.name.clone()) {
+                issues.push(ConfigIssue::error(
+                    format!("{base}.name"),
+                    format!("与前面的服务器重名：{}", s.name),
+                ));
+            }
+            match s.transport.as_str() {
+                "stdio" => {
+                    if s.command.as_deref().unwrap_or("").trim().is_empty() {
+                        issues.push(ConfigIssue::error(
+                            format!("{base}.command"),
+                            "stdio 传输必须给 command",
+                        ));
+                    }
+                }
+                "http" => {
+                    let url = s.url.as_deref().unwrap_or("");
+                    if !(url.starts_with("http://") || url.starts_with("https://")) {
+                        issues.push(ConfigIssue::error(
+                            format!("{base}.url"),
+                            "http 传输必须给 http(s) URL",
+                        ));
+                    }
+                }
+                other => issues.push(ConfigIssue::error(
+                    format!("{base}.transport"),
+                    format!("未知传输 {other}（可选 stdio / http）"),
+                )),
+            }
+        }
+
+        // 护栏
+        for (idx, dir) in self.guard.shell_allow_dirs.iter().enumerate() {
+            if !Path::new(dir).is_absolute() {
+                issues.push(ConfigIssue::error(
+                    format!("guard.shell_allow_dirs[{idx}]"),
+                    format!("必须是绝对路径：{dir}"),
+                ));
+            }
+        }
+        if self.guard.rate_limit_per_min == 0 {
+            issues.push(ConfigIssue::error(
+                "guard.rate_limit_per_min",
+                "为 0（至少 1）",
+            ));
+        }
+        if self.guard.admin_openids.is_empty() {
+            issues.push(ConfigIssue::warn(
+                "guard.admin_openids",
+                "为空：shell/spawn_task 等管理员工具对所有人关闭（扫码绑定时会自动写入扫码人）",
+            ));
+        }
+
+        issues
+    }
+
+    /// 带完整诊断的加载：语法错给行列、`${ENV}` 缺失给字段、非法值给全部问题列表。
+    pub fn try_load(path: &Path) -> Result<Self, ConfigLoadError> {
+        let mut value: toml::Value = if path.exists() {
+            let raw = std::fs::read_to_string(path).map_err(|e| {
+                ConfigLoadError::new(ConfigKind::Io, format!("读取 {} 失败：{e}", path.display()))
+            })?;
+            toml::from_str::<toml::Value>(&raw).map_err(|e| {
+                // toml 的 Display 自带行列号与片段
+                ConfigLoadError::new(
+                    ConfigKind::Parse,
+                    format!("解析 {} 失败：{e}", path.display()),
+                )
+            })?
         } else {
-            Config::default()
+            toml::Value::try_from(Config::default()).map_err(|e| {
+                ConfigLoadError::new(ConfigKind::Schema, format!("默认配置序列化失败：{e}"))
+            })?
         };
-        if let Ok(v) = std::env::var("MINIBOT_QQ_APPID") {
-            cfg.qq.app_id = v;
+
+        if !value.is_table() {
+            return Err(ConfigLoadError::new(
+                ConfigKind::Parse,
+                "config.toml 顶层必须是表（[section] 形式）",
+            ));
         }
-        if let Ok(v) = std::env::var("MINIBOT_QQ_APPSECRET") {
-            cfg.qq.app_secret = v;
+
+        // `${VAR}` 只在内存解析，不回写
+        let mut env_issues = Vec::new();
+        expand_env_value(&mut value, "", &mut env_issues);
+        if env_issues.iter().any(|i| i.is_error()) {
+            return Err(
+                ConfigLoadError::new(ConfigKind::Env, "配置引用的环境变量缺失")
+                    .with_issues(env_issues),
+            );
         }
-        if let Ok(v) = std::env::var("MINIBOT_LLM_API_BASE") {
-            cfg.llm.api_base = v;
-        }
-        if let Ok(v) = std::env::var("MINIBOT_LLM_API_KEY") {
-            cfg.llm.api_key = v;
-        }
-        if let Ok(v) = std::env::var("MINIBOT_LLM_MODEL") {
-            cfg.llm.model = v;
-        }
-        if !cfg.qq.app_id.is_empty() && cfg.qq.app_secret.is_empty() {
-            return Err("qq.app_id 已配置但 app_secret 为空".into());
+
+        let mut cfg: Config = value.try_into().map_err(|e: toml::de::Error| {
+            let mut err =
+                ConfigLoadError::new(ConfigKind::Schema, format!("配置字段类型/取值不合法：{e}"));
+            err.issues
+                .push(ConfigIssue::error("(schema)", e.to_string()));
+            err
+        })?;
+
+        let mut issues = env_issues;
+        apply_env_overrides(&mut cfg, &mut issues);
+        issues.extend(cfg.check());
+
+        if issues.iter().any(|i| i.is_error()) {
+            let errors = issues.iter().filter(|i| i.is_error()).count();
+            return Err(ConfigLoadError::new(
+                ConfigKind::Schema,
+                format!("发现 {errors} 个配置错误"),
+            )
+            .with_issues(issues));
         }
         Ok(cfg)
+    }
+
+    /// 兼容旧调用点：失败时返回可读的多行文本。
+    pub fn load(path: &Path) -> Result<Self, String> {
+        Self::try_load(path).map_err(|e| e.to_string())
+    }
+
+    /// 序列化为 toml::Value（`${ENV}` 不会展开，保持占位符原样）。
+    pub fn to_value(&self) -> Result<toml::Value, String> {
+        toml::Value::try_from(self).map_err(|e| format!("序列化配置失败：{e}"))
+    }
+
+    /// 原子落盘（临时文件 + rename）：崩在中途不会留下半截配置。
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let value = self.to_value()?;
+        let text = toml::to_string_pretty(&value).map_err(|e| format!("序列化失败：{e}"))?;
+        write_atomic(path, &text)
+    }
+}
+
+/// 原子写文本（同目录临时文件 + rename）。
+pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("tmp")
+    ));
+    std::fs::write(&tmp, text).map_err(|e| format!("写临时文件失败：{e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("替换 {} 失败：{e}", path.display())
+    })
+}
+
+/// 递归补齐默认值（只在缺失时补，不动已有值；对齐 nanobot merge_missing_defaults）。
+fn merge_missing(
+    existing: &mut toml::Value,
+    defaults: &toml::Value,
+    prefix: &str,
+    added: &mut Vec<String>,
+) {
+    if let (toml::Value::Table(e), toml::Value::Table(d)) = (existing, defaults) {
+        for (key, dv) in d {
+            let child = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            match e.get_mut(key) {
+                Some(ev) => merge_missing(ev, dv, &child, added),
+                None => {
+                    e.insert(key.clone(), dv.clone());
+                    added.push(child);
+                }
+            }
+        }
+    }
+}
+
+/// `--refresh`：保留现有值、补上新增字段并落盘，返回新增字段路径。
+pub fn refresh_file(path: &Path) -> Result<Vec<String>, String> {
+    let mut existing: toml::Value = if path.exists() {
+        let raw = std::fs::read_to_string(path).map_err(|e| format!("读取失败：{e}"))?;
+        toml::from_str(&raw).map_err(|e| format!("解析失败：{e}"))?
+    } else {
+        toml::Value::Table(toml::map::Map::new())
+    };
+    if !existing.is_table() {
+        return Err("config.toml 顶层必须是表".into());
+    }
+    let defaults = toml::Value::try_from(Config::default()).map_err(|e| e.to_string())?;
+    let mut added = Vec::new();
+    merge_missing(&mut existing, &defaults, "", &mut added);
+    let text = toml::to_string_pretty(&existing).map_err(|e| e.to_string())?;
+    write_atomic(path, &text)?;
+    Ok(added)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let dir = crate::testutil::tmp_dir("cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
+
+    #[test]
+    fn env_placeholder_expands_and_reports_missing() {
+        let mut issues = Vec::new();
+        // SAFETY: 单线程测试内设置/移除进程环境变量
+        unsafe { std::env::set_var("MINIBOT_T_KEY", "sk-test-123") };
+        let got = expand_env_scalar("Bearer ${MINIBOT_T_KEY}", "llm.api_key", &mut issues);
+        assert_eq!(got, "Bearer sk-test-123");
+        assert!(issues.is_empty());
+
+        let missing = expand_env_scalar("${MINIBOT_T_NOT_SET}", "llm.api_key", &mut issues);
+        assert_eq!(missing, "");
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].msg.contains("MINIBOT_T_NOT_SET"));
+        unsafe { std::env::remove_var("MINIBOT_T_KEY") };
+    }
+
+    #[test]
+    fn check_reports_all_issues_with_paths() {
+        let mut cfg = Config::default();
+        cfg.llm.api_base.clear();
+        cfg.llm.api_key.clear();
+        cfg.agent.max_react_steps = 0;
+        cfg.memory.summarize_at_ratio = 2.0;
+        let issues = cfg.check();
+        let paths: Vec<&str> = issues.iter().map(|i| i.path.as_str()).collect();
+        assert!(paths.contains(&"llm.api_base"));
+        assert!(paths.contains(&"llm.api_key"));
+        assert!(paths.contains(&"agent.max_react_steps"));
+        assert!(paths.contains(&"memory.summarize_at_ratio"));
+        assert!(issues.iter().any(|i| i.is_error()));
+    }
+
+    #[test]
+    fn try_load_gives_parse_error_with_position() {
+        let path = tmp("bad.toml");
+        let mut f = std::fs::File::create(&path).unwrap();
+        writeln!(f, "[llm\napi_key = 'x'").unwrap();
+        drop(f);
+        let err = Config::try_load(&path).unwrap_err();
+        assert_eq!(err.kind, ConfigKind::Parse);
+        assert!(!err.issues.is_empty() || err.summary.contains("解析"));
+    }
+
+    #[test]
+    fn try_load_expands_env_from_file() {
+        unsafe { std::env::set_var("MINIBOT_T_FILE_KEY", "sk-from-env") };
+        let path = tmp("env.toml");
+        std::fs::write(
+            &path,
+            "[llm]\napi_base = \"https://api.deepseek.com/v1\"\napi_key = \"${MINIBOT_T_FILE_KEY}\"\n",
+        )
+        .unwrap();
+        let cfg = Config::try_load(&path).unwrap();
+        assert_eq!(cfg.llm.api_key, "sk-from-env");
+        unsafe { std::env::remove_var("MINIBOT_T_FILE_KEY") };
+    }
+
+    #[test]
+    fn refresh_adds_missing_defaults_and_keeps_values() {
+        let path = tmp("refresh.toml");
+        std::fs::write(&path, "[llm]\napi_key = \"sk-keep\"\n").unwrap();
+        let added = refresh_file(&path).unwrap();
+        assert!(added.iter().any(|p| p.starts_with("llm.")));
+        let reloaded = Config::try_load(&path);
+        // 说明：refresh 后缺 LLM base 仍会报错，但原值必须被保留
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("sk-keep"));
+        assert!(added.iter().any(|p| p == "llm.api_base"));
+        let _ = reloaded;
+    }
+
+    #[test]
+    fn save_roundtrips_and_is_parseable() {
+        let path = tmp("save.toml");
+        let mut cfg = Config::default();
+        cfg.llm.api_base = "https://api.deepseek.com/v1".into();
+        cfg.llm.api_key = "sk-round".into();
+        cfg.save(&path).unwrap();
+        let back = Config::try_load(&path).unwrap();
+        assert_eq!(back.llm.api_key, "sk-round");
+        assert_eq!(back.agent.max_subagents, cfg.agent.max_subagents);
     }
 }

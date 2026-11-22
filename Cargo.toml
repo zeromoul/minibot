@@ -23,6 +23,7 @@ aes-gcm = "0.10"
 base64 = "0.22"
 rand = "0.8"
 qrcode = { version = "0.14", default-features = false }
+rpassword = "7.5.5"
 
 [profile.release]
 opt-level = 2

@@ -1,7 +1,15 @@
-# minibot 配置示例。复制为 config.toml 后填值；同名环境变量可覆盖（QQ_APP_ID / QQ_APP_SECRET 等）。
+# minibot 配置示例。
+#
+# 三种配置来源，优先级从低到高（后者覆盖前者）：
+#   1. 本文件（缺字段 = 用内置默认值，无需写全）
+#   2. ${ENV_VAR} 占位符：仅启动/重载时在内存展开，**绝不回写文件**
+#   3. MINIBOT_* 环境变量（见文件末尾清单）
+#
+# 最快的起步方式不是手写这个文件，而是 `minibot onboard`（扫码 + 选模型，零手填）。
+# 想看「当前真正生效的值」用 `minibot config show`；体检用 `minibot config check`。
 
 [qq]
-# q.qq.com 机器人控制台「开发 → 扫码登录机器人账号」扫码接入后获得
+# q.qq.com 机器人控制台扫码接入后自动写入（也可 `minibot onboard` 扫码）
 app_id = ""            # [TARGET=QQ_APP_ID]
 app_secret = ""        # [TARGET=QQ_APP_SECRET]
 # true = 沙箱 sandbox.api.sgroup.qq.com（先在测试群验证）；false = 生产 api.sgroup.qq.com
@@ -22,6 +30,8 @@ media_dir = "sandbox/attachments"
 [llm]
 # OpenAI 兼容接口（DeepSeek / 通义 / 本地 Ollama 均可）
 api_base = "https://api.deepseek.com/v1"   # [TARGET=LLM_API_BASE]
+# 密钥推荐用占位符，避免明文入库：
+#   api_key = "${DEEPSEEK_API_KEY}"
 api_key = ""                                # [TARGET=LLM_API_KEY]
 model = "deepseek-chat"                     # Base 档
 small_model = "deepseek-chat"               # Small 档（闲聊/摘要，可换更便宜模型）
@@ -54,8 +64,8 @@ max_parallel_nodes = 4
 max_read_concurrency = 4
 kill_grace_secs = 5
 evolve_every_tasks = 10        # 每 N 次任务触发一次经验蒸馏
-heartbeat_minutes = 30         # heartbeat 巡检间隔（分钟，0=禁用）：读 HEARTBEAT.md 的 Active Tasks，结果经"值得通知"评估后才推送最近活跃会话
-heartbeat_file = "HEARTBEAT.md" # heartbeat 任务清单文件（需含 "## Active Tasks" 段）
+heartbeat_minutes = 30         # heartbeat 巡检间隔（分钟，0=禁用）
+heartbeat_file = "HEARTBEAT.md"
 
 # MCP 服务器接入（可选，多个 [[mcp]] 块）
 # [[mcp]]
@@ -70,6 +80,22 @@ heartbeat_file = "HEARTBEAT.md" # heartbeat 任务清单文件（需含 "## Acti
 # url = "http://127.0.0.1:8811/mcp"
 
 [guard]
-shell_allow_dirs = ["C:/Users/25375/Desktop/minibot/sandbox"]  # shell 工具工作目录白名单
-admin_openids = []                                             # 可用 shell 的 QQ openid 白名单（扫码绑定回填 user_openid；空 = 无人可用 shell）
+shell_allow_dirs = ["C:/Users/25375/Desktop/minibot/sandbox"]  # shell 工作目录白名单（必须是绝对路径）
+admin_openids = []                                             # 可用 shell / spawn_task 的 QQ openid（扫码绑定自动回填）
 rate_limit_per_min = 20                                        # 每用户每分钟回复上限
+sensitive_tools = []                                           # 额外要求二次确认的工具名
+
+# ── 环境变量覆盖清单（前缀 MINIBOT_）───────────────────────────────
+#   MINIBOT_QQ_APPID / MINIBOT_QQ_APPSECRET / MINIBOT_QQ_SANDBOX / MINIBOT_QQ_INTENTS
+#   MINIBOT_QQ_ALLOW_FROM（逗号分隔）/ MINIBOT_QQ_MSG_FORMAT / MINIBOT_QQ_MEDIA_DIR
+#   MINIBOT_LLM_API_BASE / MINIBOT_LLM_API_KEY / MINIBOT_LLM_MODEL / MINIBOT_LLM_SMALL_MODEL
+#   MINIBOT_LLM_EMBED_MODEL / MINIBOT_LLM_PROXY
+#   MINIBOT_DB_PATH
+#   MINIBOT_MAX_SUBAGENTS / MINIBOT_MAX_PARALLEL_NODES / MINIBOT_HEARTBEAT_MINUTES
+#   MINIBOT_ADMIN_OPENIDS（逗号分隔）/ MINIBOT_RATE_LIMIT
+#
+# ── 生效时机（热重载，文件改动 2s 内生效）──────────────────────────
+#   立即生效：qq.allow_from/ack_message/msg_format/media_dir、guard.admin_openids/
+#             rate_limit_per_min、agent.max_parallel_nodes/heartbeat_minutes、memory.*（除 db_path）
+#   需重启：  qq.app_id/app_secret/sandbox/intents/heartbeat_ms、llm.*（全部）、mcp、
+#             agent.max_subagents/max_read_concurrency、memory.db_path、guard.shell_allow_dirs
