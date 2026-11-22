@@ -1,5 +1,5 @@
 /target
-/target
+/run
 /logs
 /sandbox
 /tmp_ref
@@ -12,3 +12,7 @@ config..toml
 *.db-wal
 
 /docs/nanobot/
+
+# 构建产物（二进制不入库）
+dist/minibot-linux-*
+dist/minibot-win*

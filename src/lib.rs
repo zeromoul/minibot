@@ -14,6 +14,7 @@ pub mod logging;
 pub mod planner;
 pub mod qq;
 pub mod runtime;
+pub mod service;
 pub mod skills;
 pub mod store;
 #[cfg(test)]

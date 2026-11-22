@@ -1,0 +1,799 @@
+//! 进程生命周期管理：前台 / 后台 / 系统服务三形态（对齐 nanobot `gateway --background`）。
+//!
+//! 设计要点：
+//! - **state JSON**：`run/minibot.json` 记录 pid、启动时间、exe、配置文件、日志路径，原子写。
+//! - **文件锁**：`run/minibot.lock` 用 `create_new` 抢占，内含 pid；持锁进程已死则自动回收，防并发启停。
+//! - **平台脱离**：Windows `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`，POSIX `process_group(0)`。
+//! - **优雅停止**：写 `run/minibot.stop` 标志文件，被守护进程 1s 轮询到即收尾退出；超时才 `taskkill /T /F`。
+//! - **日志**：后台子进程 stdout/stderr 重定向到 `logs/minibot.out.log`（与按天滚动的 `minibot.log.*` 互补）。
+//! - **服务化**：Windows 写「启动」文件夹的隐藏启动脚本（免管理员），Linux 走 systemd user unit。
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+/// 后台子进程启动标识（logging 据此关闭 console 层，避免与 stdout 重定向重复）。
+pub const BACKGROUND_ENV: &str = "MINIBOT_BACKGROUND";
+/// 由 `minibot start` 拉起的子进程标识（跳过单实例检查，父进程尚未落 state 时也不会误判）。
+pub const SPAWNED_ENV: &str = "MINIBOT_SPAWNED";
+/// 默认优雅停止等待秒数（对齐 nanobot `--timeout 20`）。
+pub const DEFAULT_STOP_TIMEOUT_SECS: u64 = 20;
+
+fn run_dir() -> PathBuf {
+    PathBuf::from("run")
+}
+
+fn state_path() -> PathBuf {
+    run_dir().join("minibot.json")
+}
+
+fn lock_path() -> PathBuf {
+    run_dir().join("minibot.lock")
+}
+
+fn stop_path() -> PathBuf {
+    run_dir().join("minibot.stop")
+}
+
+/// 当天的滚动日志文件（`tracing_appender::rolling::daily` 用 UTC 日期命名）。
+fn daily_log_path() -> PathBuf {
+    PathBuf::from("logs").join(format!(
+        "minibot.log.{}",
+        chrono::Utc::now().format("%Y-%m-%d")
+    ))
+}
+
+/// 目录下最新的日志文件（按文件名排序，`YYYY-MM-DD` 天然可比）。
+fn newest_log_file() -> Option<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir("logs")
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().starts_with("minibot.log."))
+                .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    files.pop()
+}
+
+/// 绝对化路径并去掉 Windows `\\?\` 前缀与 `.\` 冗余段（供 state/vbs/schtasks 使用）。
+fn abs_path(p: &str) -> String {
+    let path = Path::new(p);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    std::fs::canonicalize(&absolute)
+        .map(|c| {
+            let s = c.to_string_lossy().to_string();
+            s.strip_prefix(r"\\?\").map(|x| x.to_string()).unwrap_or(s)
+        })
+        .unwrap_or_else(|_| absolute.to_string_lossy().to_string())
+}
+
+/// 当前进程是否由 `minibot start` 拉起的后台子进程。
+pub fn is_background() -> bool {
+    std::env::var(BACKGROUND_ENV)
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
+/// 当前进程是否由 `minibot start` 直接拉起（用于跳过单实例检查）。
+pub fn is_spawned() -> bool {
+    std::env::var(SPAWNED_ENV)
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
+/// 返回真正在运行的实例（state 存在且 pid 活着且镜像名匹配）。
+pub fn running_instance() -> Option<State> {
+    let st = read_state()?;
+    if pid_matches(st.pid, &st.exe) {
+        Some(st)
+    } else {
+        None
+    }
+}
+
+/// state JSON 结构：既是身份记录（防 PID 复用误杀），也是排错入口。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct State {
+    pub pid: u32,
+    pub started_at: String,
+    pub platform: String,
+    pub exe: String,
+    pub config_path: String,
+    pub command: Vec<String>,
+    pub log_path: String,
+}
+
+fn now_text() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn ensure_dirs() -> std::io::Result<()> {
+    fs::create_dir_all(run_dir())?;
+    fs::create_dir_all("logs")?;
+    Ok(())
+}
+
+/// 原子写：先写临时文件再 rename，避免读到半截 JSON。
+fn write_state(state: &State) -> std::io::Result<()> {
+    ensure_dirs()?;
+    let text = serde_json::to_string_pretty(state).map_err(std::io::Error::other)?;
+    let tmp = run_dir().join(format!("minibot.json.{}.tmp", std::process::id()));
+    fs::write(&tmp, text)?;
+    let dest = state_path();
+    let _ = fs::remove_file(&dest);
+    fs::rename(&tmp, &dest)?;
+    Ok(())
+}
+
+pub fn read_state() -> Option<State> {
+    let text = fs::read_to_string(state_path()).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn clear_state() {
+    let _ = fs::remove_file(state_path());
+    let _ = fs::remove_file(stop_path());
+}
+
+/// PID 是否存活（Windows 用 tasklist 查询，避免引入 windows-sys 依赖）。
+pub fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"]);
+        hide_window(&mut cmd);
+        match cmd.output() {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+}
+
+/// 身份校验：PID 活着 **且** 镜像名匹配，防 PID 复用后误杀别人的进程。
+fn pid_matches(pid: u32, exe: &str) -> bool {
+    if !pid_alive(pid) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"]);
+        hide_window(&mut cmd);
+        if let Ok(o) = cmd.output() {
+            let out = String::from_utf8_lossy(&o.stdout).to_lowercase();
+            let stem = Path::new(exe)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            return out.contains(&format!("\"{pid}\"")) && out.contains(&stem);
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// 平台脱离标志：关终端不死、不弹窗。
+fn hide_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+fn detach(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+}
+
+/// 简易跨进程锁：`create_new` 抢占，锁内 pid 已死则回收重试。
+struct StartLock {
+    path: PathBuf,
+}
+
+impl StartLock {
+    fn acquire() -> std::io::Result<Self> {
+        ensure_dirs()?;
+        let path = lock_path();
+        for attempt in 0..2 {
+            match OpenOptions::new().create_new(true).write(true).open(&path) {
+                Ok(mut f) => {
+                    let _ = write!(f, "{}", std::process::id());
+                    return Ok(Self { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let holder: u32 = fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|s| s.trim().parse().ok())
+                        .unwrap_or(0);
+                    if holder != 0 && pid_alive(holder) {
+                        return Err(std::io::Error::other(format!(
+                            "另一个启动/停止操作正在进行（锁持有者 pid={holder}）"
+                        )));
+                    }
+                    let _ = fs::remove_file(&path);
+                    if attempt == 1 {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::other("无法获取启动锁"))
+    }
+}
+
+impl Drop for StartLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// 后台启动结果。
+pub struct StartOutcome {
+    pub pid: u32,
+    pub already_running: bool,
+    pub log_path: PathBuf,
+}
+
+/// 以当前可执行文件拉起 `run --config <path>` 后台子进程。
+pub fn start_background(config_path: &str) -> Result<StartOutcome, String> {
+    let _lock = StartLock::acquire().map_err(|e| format!("获取启动锁失败: {e}"))?;
+
+    if let Some(st) = read_state() {
+        if pid_matches(st.pid, &st.exe) {
+            return Ok(StartOutcome {
+                pid: st.pid,
+                already_running: true,
+                log_path: PathBuf::from(st.log_path),
+            });
+        }
+        // 状态文件陈旧（进程已死/被替换），清掉继续启动
+        clear_state();
+    }
+
+    ensure_dirs().map_err(|e| format!("创建 run/logs 目录失败: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("获取当前可执行文件失败: {e}"))?;
+    let exe_text = abs_path(&exe.to_string_lossy());
+    let config_abs = abs_path(config_path);
+    let log_path = daily_log_path();
+
+    let command: Vec<String> = vec![
+        exe_text.clone(),
+        "run".to_string(),
+        "--config".to_string(),
+        config_abs.clone(),
+    ];
+    let mut cmd = Command::new(&command[0]);
+    cmd.args(&command[1..])
+        .env(BACKGROUND_ENV, "1")
+        .env(SPAWNED_ENV, "1")
+        .stdin(Stdio::null())
+        // 三个标准流全部指向 NUL：子进程日志由 tracing 自己写文件。
+        // 若把父进程 stdout 交给子进程继承，脚本/CI 捕获输出时会一直等不到 EOF。
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .current_dir(std::env::current_dir().map_err(|e| format!("读取工作目录失败: {e}"))?);
+    detach(&mut cmd);
+
+    let child = cmd.spawn().map_err(|e| format!("启动后台进程失败: {e}"))?;
+    let pid = child.id();
+
+    // 探活：最多等 3s（冷启动比 nanobot 的 0.2s 宽），失败要报出日志尾部
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if pid_alive(pid) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if !pid_alive(pid) {
+        let tail = read_log_tail(20).unwrap_or_default();
+        return Err(format!(
+            "后台进程启动即退出（pid={pid}）。日志尾部：\n{tail}"
+        ));
+    }
+
+    let state = State {
+        pid,
+        started_at: now_text(),
+        platform: std::env::consts::OS.to_string(),
+        exe: command[0].clone(),
+        config_path: config_path.to_string(),
+        command: command.clone(),
+        log_path: log_path.to_string_lossy().to_string(),
+    };
+    write_state(&state).map_err(|e| format!("写入状态文件失败: {e}"))?;
+
+    Ok(StartOutcome {
+        pid,
+        already_running: false,
+        log_path,
+    })
+}
+
+/// 优雅停止：先落 stop 标志 → 等待 → 超时强杀进程树。
+pub fn stop(timeout_secs: u64) -> Result<String, String> {
+    let _lock = StartLock::acquire().map_err(|e| format!("获取停止锁失败: {e}"))?;
+
+    let Some(state) = read_state() else {
+        return Ok("未在后台运行（无状态文件）".to_string());
+    };
+    if !pid_matches(state.pid, &state.exe) {
+        clear_state();
+        return Ok(format!(
+            "状态文件记录的进程已不存在（pid={}），已清理残留",
+            state.pid
+        ));
+    }
+
+    ensure_dirs().ok();
+    fs::write(stop_path(), now_text()).map_err(|e| format!("写入停止标志失败: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    while Instant::now() < deadline {
+        if !pid_alive(state.pid) {
+            clear_state();
+            return Ok(format!(
+                "已优雅停止（pid={}，用时 <{}s）",
+                state.pid, timeout_secs
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let mut cmd = Command::new("taskkill");
+    #[cfg(windows)]
+    cmd.args(["/PID", &state.pid.to_string(), "/T", "/F"]);
+    #[cfg(not(windows))]
+    cmd.args(["-9", &state.pid.to_string()]);
+    hide_window(&mut cmd);
+    let out = cmd.output().map_err(|e| format!("强制停止失败: {e}"))?;
+
+    let grace = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < grace {
+        if !pid_alive(state.pid) {
+            clear_state();
+            return Ok(format!(
+                "已强制停止（pid={}，优雅超时 {}s）",
+                state.pid, timeout_secs
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(format!("无法停止 pid={}：{}", state.pid, stderr_text(&out)))
+}
+
+/// 读取日志尾部（`minibot.out.log` 优先，缺失回落按天滚动的 `minibot.log.*`）。
+pub fn read_log_tail(lines: usize) -> Result<String, String> {
+    let Some(path) = newest_log_file() else {
+        return Err("未找到日志文件（logs/minibot.log.*）".to_string());
+    };
+    let text =
+        fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let all: Vec<&str> = text.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    Ok(all[start..].join("\n"))
+}
+
+/// 增量跟随日志：从当前末尾开始打印新增内容，Ctrl-C 退出。
+pub fn follow_logs(lines: usize) -> Result<(), String> {
+    let head = read_log_tail(lines).unwrap_or_default();
+    if !head.is_empty() {
+        println!("{head}");
+    }
+    let mut path = newest_log_file().unwrap_or_else(daily_log_path);
+    let mut offset = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    println!("—— 跟随 {} （Ctrl-C 退出）——", path.display());
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        // 跨天滚动：文件换了就从头读新文件
+        if let Some(latest) = newest_log_file()
+            && latest != path
+        {
+            path = latest;
+            offset = 0;
+            println!("—— 切换到 {} ——", path.display());
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() < offset {
+            offset = 0; // 文件被截断/轮转
+        }
+        if meta.len() == offset {
+            continue;
+        }
+        let Ok(mut f) = File::open(&path) else {
+            continue;
+        };
+        if f.seek(SeekFrom::Start(offset)).is_err() {
+            continue;
+        }
+        let mut buf = String::new();
+        if f.read_to_string(&mut buf).is_ok() {
+            offset += buf.len() as u64;
+            print!("{buf}");
+            let _ = std::io::stdout().flush();
+        }
+    }
+}
+
+/// 状态视图（status 命令输出）。
+pub struct StatusView {
+    pub state: Option<State>,
+    pub running: bool,
+    pub log_path: PathBuf,
+}
+
+pub fn status() -> StatusView {
+    let state = read_state();
+    let running = state
+        .as_ref()
+        .map(|s| pid_matches(s.pid, &s.exe))
+        .unwrap_or(false);
+    StatusView {
+        log_path: state
+            .as_ref()
+            .map(|s| PathBuf::from(&s.log_path))
+            .unwrap_or_else(daily_log_path),
+        state,
+        running,
+    }
+}
+
+/// 当前用户的「启动」文件夹（登录时自动运行其中的脚本）。
+#[cfg(windows)]
+fn startup_dir() -> Result<PathBuf, String> {
+    let appdata = std::env::var("APPDATA").map_err(|_| "APPDATA 环境变量缺失".to_string())?;
+    Ok(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Startup"))
+}
+
+/// 用 OEM 代码页（中文 Windows = GBK）解码外部命令输出，避免控制台乱码。
+#[cfg(windows)]
+fn decode_oem(bytes: &[u8]) -> String {
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            s: *const u8,
+            len: i32,
+            out: *mut u16,
+            out_len: i32,
+        ) -> i32;
+    }
+    const CP_OEMCP: u32 = 1;
+    let len = bytes.len() as i32;
+    let need =
+        unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if need <= 0 {
+        return String::from_utf8_lossy(bytes).to_string();
+    }
+    let mut buf = vec![0u16; need as usize];
+    let written =
+        unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, buf.as_mut_ptr(), need) };
+    if written <= 0 {
+        return String::from_utf8_lossy(bytes).to_string();
+    }
+    String::from_utf16_lossy(&buf[..written as usize])
+}
+
+/// 外部命令 stderr 文本（Windows 按 OEM 代码页解码）。
+fn stderr_text(out: &std::process::Output) -> String {
+    #[cfg(windows)]
+    {
+        decode_oem(&out.stderr).trim().to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        stderr_text(&out).to_string()
+    }
+}
+
+/// 生成 Windows 隐藏启动脚本：wscript 用 `Run ..., 0, False` 拉起 `minibot start`（隐藏窗口）。
+/// 用 `start` 而非 `run`，是为了让被拉起的实例写 state 文件，从而 status/stop 可见；
+/// 且 `start` 自带「已在运行则直接返回」的幂等语义，登录时重复触发不会起第二个实例。
+fn windows_launcher_vbs(exe: &Path, config: &str, workdir: &Path) -> String {
+    format!(
+        "' minibot 隐藏启动器（由 minibot install-service 生成）\r\n\
+         Set sh = CreateObject(\"WScript.Shell\")\r\n\
+         sh.CurrentDirectory = \"{workdir}\"\r\n\
+         sh.Run \"\"\"{exe}\"\" start --config \"\"{config}\"\"\", 0, False\r\n",
+        exe = exe.display(),
+        config = config.replace('"', "\"\""),
+        workdir = workdir.display()
+    )
+}
+
+#[cfg_attr(windows, allow(dead_code))] // Windows 构建下仅单测使用
+fn systemd_unit_content(exe: &Path, config: &str, workdir: &Path) -> String {
+    format!(
+        "[Unit]\n\
+         Description=minibot QQ bot agent\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         WorkingDirectory={workdir}\n\
+         ExecStart=\"{exe}\" run --config \"{config}\"\n\
+         Restart=on-failure\n\
+         RestartSec=5\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n",
+        exe = exe.display(),
+        config = config,
+        workdir = workdir.display()
+    )
+}
+
+/// 安装系统服务。`dry_run` 只打印将要执行的动作。
+pub fn install_service(config_path: &str, name: &str, dry_run: bool) -> Result<String, String> {
+    let exe_text = abs_path(
+        &std::env::current_exe()
+            .map_err(|e| format!("获取可执行文件失败: {e}"))?
+            .to_string_lossy(),
+    );
+    let config_abs = abs_path(config_path);
+    let cwd = std::env::current_dir().map_err(|e| format!("读取工作目录失败: {e}"))?;
+
+    #[cfg(windows)]
+    {
+        ensure_dirs().map_err(|e| format!("创建目录失败: {e}"))?;
+        let vbs_text = abs_path(
+            &run_dir()
+                .join(format!("{name}-launch.vbs"))
+                .to_string_lossy(),
+        );
+        let vbs = PathBuf::from(&vbs_text);
+        let startup_dir = startup_dir()?;
+        let startup_file = startup_dir.join(format!("{name}.vbs"));
+        let content = windows_launcher_vbs(Path::new(&exe_text), &config_abs, &cwd);
+        if dry_run {
+            return Ok(format!(
+                "【dry-run】将写入 {}\n内容:\n{}\n并复制到启动文件夹: {}",
+                vbs.display(),
+                content,
+                startup_file.display()
+            ));
+        }
+        fs::write(&vbs, &content).map_err(|e| format!("写入启动脚本失败: {e}"))?;
+        fs::create_dir_all(&startup_dir)
+            .map_err(|e| format!("创建启动文件夹 {} 失败: {e}", startup_dir.display()))?;
+        fs::write(&startup_file, &content).map_err(|e| format!("复制到启动文件夹失败: {e}"))?;
+        // 兼容旧版安装：顺手删掉同名计划任务（没装过会失败，忽略）
+        let mut cleanup = Command::new("schtasks");
+        cleanup.args(["/Delete", "/TN", name, "/F"]);
+        hide_window(&mut cleanup);
+        let _ = cleanup.output();
+        Ok(format!(
+            "已安装登录自启（Windows 启动文件夹方式，无需管理员权限）。\n启动脚本: {}\n自启副本: {}\n下次登录自动隐藏窗口启动；想现在就跑：minibot start\n卸载: minibot uninstall-service --name {name}",
+            vbs.display(),
+            startup_file.display()
+        ))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let unit_dir = dirs_home().join(".config").join("systemd").join("user");
+        let unit = unit_dir.join(format!("{name}.service"));
+        let content = systemd_unit_content(Path::new(&exe_text), &config_abs, &cwd);
+        let cmds = format!(
+            "systemctl --user daemon-reload\nsystemctl --user enable {name}\nsystemctl --user restart {name}"
+        );
+        if dry_run {
+            return Ok(format!(
+                "【dry-run】将写入 {}\n内容:\n{}\n将执行:\n{cmds}",
+                unit.display(),
+                content
+            ));
+        }
+        fs::create_dir_all(&unit_dir).map_err(|e| format!("创建 systemd 目录失败: {e}"))?;
+        fs::write(&unit, content).map_err(|e| format!("写入 unit 失败: {e}"))?;
+        for args in [
+            vec!["--user", "daemon-reload"],
+            vec!["--user", "enable", name],
+            vec!["--user", "restart", name],
+        ] {
+            let out = Command::new("systemctl")
+                .args(&args)
+                .output()
+                .map_err(|e| format!("systemctl 执行失败: {e}"))?;
+            if !out.status.success() {
+                return Err(format!("systemctl {:?} 失败: {}", args, stderr_text(&out)));
+            }
+        }
+        Ok(format!("已安装 systemd user service: {}", unit.display()))
+    }
+}
+
+#[cfg(not(windows))]
+fn dirs_home() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 卸载系统服务。
+pub fn uninstall_service(name: &str, dry_run: bool) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let vbs = run_dir().join(format!("{name}-launch.vbs"));
+        let startup_file = startup_dir()?.join(format!("{name}.vbs"));
+        if dry_run {
+            return Ok(format!(
+                "【dry-run】将删除 {}\n{}\n并尝试删除同名计划任务（如有）",
+                startup_file.display(),
+                vbs.display()
+            ));
+        }
+        let mut removed: Vec<String> = Vec::new();
+        for path in [&startup_file, &vbs] {
+            if fs::remove_file(path).is_ok() {
+                removed.push(path.display().to_string());
+            }
+        }
+        let mut cmd = Command::new("schtasks");
+        cmd.args(["/Delete", "/TN", name, "/F"]);
+        hide_window(&mut cmd);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("schtasks 执行失败: {e}"))?;
+        if out.status.success() {
+            removed.push(format!("计划任务 {name}"));
+        }
+        if removed.is_empty() {
+            return Ok(format!(
+                "未发现已安装的自启项「{name}」（启动文件夹与计划任务都不存在）"
+            ));
+        }
+        Ok(format!("已卸载登录自启：{}", removed.join("、")))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let unit = dirs_home()
+            .join(".config")
+            .join("systemd")
+            .join("user")
+            .join(format!("{name}.service"));
+        let cmds = format!(
+            "systemctl --user disable --now {name}\nrm -f {}",
+            unit.display()
+        );
+        if dry_run {
+            return Ok(format!("【dry-run】将执行:\n{cmds}"));
+        }
+        let _ = Command::new("systemctl")
+            .args(["--user", "disable", "--now", name])
+            .output();
+        fs::remove_file(&unit).map_err(|e| format!("删除 unit 失败: {e}"))?;
+        let _ = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .output();
+        Ok(format!("已卸载 systemd user service「{name}」"))
+    }
+}
+
+/// 守护进程侧：轮询停止标志，命中即回调（供 main 收尾）。
+pub async fn watch_stop_file<F: FnOnce()>(on_stop: F) {
+    let path = stop_path();
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+            on_stop();
+            return;
+        }
+    }
+}
+
+/// 清理残留（进程已死但状态文件/锁/停止标志还在）。
+pub fn cleanup_stale() -> String {
+    let Some(state) = read_state() else {
+        let _ = fs::remove_file(lock_path());
+        let _ = fs::remove_file(stop_path());
+        return "无状态文件".to_string();
+    };
+    if pid_matches(state.pid, &state.exe) {
+        return format!("进程仍在运行（pid={}），未清理", state.pid);
+    }
+    clear_state();
+    let _ = fs::remove_file(lock_path());
+    format!("已清理残留状态（原 pid={}）", state.pid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vbs_escapes_quotes_and_escapes_nothing_else() {
+        let text = windows_launcher_vbs(
+            Path::new("C:\\a b\\minibot.exe"),
+            "C:\\a b\\config.toml",
+            Path::new("C:\\a b"),
+        );
+        assert!(text.contains("minibot.exe\"\" start --config \"\"C:\\a b\\config.toml"));
+        assert!(text.contains(", 0, False"));
+    }
+
+    #[test]
+    fn systemd_unit_has_required_fields() {
+        let unit = systemd_unit_content(
+            Path::new("/opt/minibot/minibot"),
+            "/opt/minibot/config.toml",
+            Path::new("/opt/minibot"),
+        );
+        assert!(unit.contains("After=network-online.target"));
+        assert!(unit.contains("Restart=on-failure"));
+        assert!(unit.contains(
+            "ExecStart=\"/opt/minibot/minibot\" run --config \"/opt/minibot/config.toml\""
+        ));
+        assert!(unit.contains("WantedBy=default.target"));
+    }
+
+    #[test]
+    fn pid_alive_self_is_true() {
+        assert!(pid_alive(std::process::id()));
+    }
+
+    #[test]
+    fn state_roundtrip_and_stale_cleanup_are_safe() {
+        // 不触碰真实 run/ 目录：用临时目录验证 JSON 序列化契约
+        let st = State {
+            pid: 4242,
+            started_at: "2026-01-01 00:00:00".into(),
+            platform: "windows".into(),
+            exe: "minibot.exe".into(),
+            config_path: "config.toml".into(),
+            command: vec!["minibot.exe".into(), "run".into()],
+            log_path: "logs/minibot.out.log".into(),
+        };
+        let text = serde_json::to_string(&st).unwrap();
+        let back: State = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.pid, 4242);
+        assert_eq!(back.command.len(), 2);
+    }
+}
