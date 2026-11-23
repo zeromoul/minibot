@@ -62,8 +62,9 @@ impl FsRoots {
         &self.roots[0]
     }
 
-    /// 校验并解析用户给的路径到允许目录内；不存在时对最深存在祖先做前缀校验。
-    pub fn resolve(&self, raw: &str) -> AppResult<PathBuf> {
+    /// 解析公共段：相对路径拼 root → 对最深存在祖先 canonicalize。
+    /// 返回 (canonical 基座, 尚不存在的尾部组件)。
+    fn resolve_base(&self, raw: &str) -> AppResult<(PathBuf, Vec<std::ffi::OsString>)> {
         let raw = raw.trim();
         if raw.is_empty() {
             return Err(AppError::ParamError("path 不能为空".into()));
@@ -74,7 +75,6 @@ impl FsRoots {
         } else {
             self.primary().join(p)
         };
-        // 对最深存在的祖先 canonicalize（文件可能尚不存在）
         let mut probe = joined.clone();
         let mut need_create = Vec::new();
         while !probe.exists() {
@@ -89,6 +89,21 @@ impl FsRoots {
         let canonical = probe
             .canonicalize()
             .map_err(|e| AppError::ParamError(format!("路径不可解析 {joined:?}: {e}")))?;
+        Ok((canonical, need_create))
+    }
+
+    fn rejoin(canonical: PathBuf, need_create: Vec<std::ffi::OsString>) -> PathBuf {
+        let mut out = canonical;
+        for part in need_create.into_iter().rev() {
+            out.push(part);
+        }
+        out
+    }
+
+    /// 校验并解析用户给的路径到允许目录内；不存在时对最深存在祖先做前缀校验。
+    /// 越界返回 `GuardDeny`（文案含「路径越界」，调用方可识别并走 file_access 放行通道）。
+    pub fn resolve(&self, raw: &str) -> AppResult<PathBuf> {
+        let (canonical, need_create) = self.resolve_base(raw)?;
         let in_root = self.roots.iter().any(|r| {
             r.canonicalize()
                 .map(|cr| canonical.starts_with(&cr))
@@ -98,15 +113,19 @@ impl FsRoots {
         // （说明目标是某个尚不存在的子路径），就不能靠祖先文件的授权放行。
         let exact = need_create.is_empty() && self.exact_file_allowed(&canonical);
         if !in_root && !exact {
-            return Err(AppError::boundary(format!(
-                "路径越界（不在允许目录/文件清单内）: {raw}"
+            return Err(AppError::GuardDeny(format!(
+                "路径越界（不在允许目录/文件清单内）: {}",
+                raw.trim()
             )));
         }
-        let mut out = canonical;
-        for part in need_create.into_iter().rev() {
-            out.push(part);
-        }
-        Ok(out)
+        Ok(Self::rejoin(canonical, need_create))
+    }
+
+    /// 越界放行通道：`file_access` 授权命中后由工具层调用——解析语义与
+    /// `resolve` 一致（相对路径拼 root、canonicalize、拼回待建尾部），但不做边界校验。
+    pub fn resolve_unrestricted(&self, raw: &str) -> AppResult<PathBuf> {
+        let (canonical, need_create) = self.resolve_base(raw)?;
+        Ok(Self::rejoin(canonical, need_create))
     }
 }
 
@@ -175,13 +194,52 @@ pub fn apply_edit(
 
 // ── 工具实现（纯 async 函数，由 builtin.rs 用 tool! 宏包装注册）─────────────
 
+use crate::store::db::Db;
+use std::sync::Arc;
+
+/// 「file_access」授权命中 → list_dir/read_file/write_file/edit_file 可越过
+/// allow_dirs 访问任意路径。授权入口：用户回复 `grant file_access`；
+/// 撤销：`revoke file_access` / `revoke all`。conv/user 由 runtime 注入 args。
+fn escalation_allowed(db: Option<&Arc<Db>>, args: &Value) -> bool {
+    let Some(db) = db else { return false };
+    let conv = args.get("conv_id").and_then(Value::as_str).unwrap_or("");
+    let user = args.get("user_id").and_then(Value::as_str).unwrap_or("");
+    if conv.is_empty() || user.is_empty() {
+        return false;
+    }
+    crate::confirm::ConfirmGrants::new(db.clone()).is_granted(conv, user, "file_access")
+}
+
+const ESCALATION_HINT: &str = "\n越界放行方式：让用户回复 `grant file_access`（永久授权，list_dir/read_file/write_file/edit_file 此后可访问任意路径），或把目录加入 [guard] shell_allow_dirs。";
+
+/// 工具层的路径解析：边界内直接放行；越界时若 `file_access` 已授权则放行，
+/// 否则拒绝并附放行指引。
+fn escalate_or_err(
+    roots: &FsRoots,
+    db: Option<&Arc<Db>>,
+    args: &Value,
+    raw: &str,
+) -> AppResult<PathBuf> {
+    match roots.resolve(raw) {
+        Ok(p) => Ok(p),
+        Err(AppError::GuardDeny(m)) if m.contains("路径越界") => {
+            if escalation_allowed(db, args) {
+                roots.resolve_unrestricted(raw)
+            } else {
+                Err(AppError::GuardDeny(format!("{m}{ESCALATION_HINT}")))
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// 读文件片段：{path, offset?(1-based 行), limit?(默认200,上限1000)}
-pub async fn read_file(roots: &FsRoots, args: Value) -> AppResult<Value> {
+pub async fn read_file(roots: &FsRoots, db: Option<&Arc<Db>>, args: Value) -> AppResult<Value> {
     let path = args
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| AppError::ParamError("缺少 path".into()))?;
-    let p = roots.resolve(path)?;
+    let p = escalate_or_err(roots, db, &args, path)?;
     let content = std::fs::read_to_string(&p)
         .map_err(|e| AppError::ParamError(format!("读取失败 {p:?}: {e}")))?;
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1);
@@ -198,7 +256,7 @@ pub async fn read_file(roots: &FsRoots, args: Value) -> AppResult<Value> {
 }
 
 /// 写文件：{path, content, overwrite?(默认false)}；已存在且未 overwrite 拒绝。
-pub async fn write_file(roots: &FsRoots, args: Value) -> AppResult<Value> {
+pub async fn write_file(roots: &FsRoots, db: Option<&Arc<Db>>, args: Value) -> AppResult<Value> {
     let path = args
         .get("path")
         .and_then(Value::as_str)
@@ -211,7 +269,7 @@ pub async fn write_file(roots: &FsRoots, args: Value) -> AppResult<Value> {
         .get("overwrite")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let p = roots.resolve(path)?;
+    let p = escalate_or_err(roots, db, &args, path)?;
     if p.exists() && !overwrite {
         return Err(AppError::ParamError(format!(
             "文件已存在 {}: 传 overwrite=true 才能覆盖",
@@ -234,7 +292,7 @@ pub async fn write_file(roots: &FsRoots, args: Value) -> AppResult<Value> {
 }
 
 /// 编辑文件：{path, old_string, new_string, replace_all?(默认false)}；先写 .bak。
-pub async fn edit_file(roots: &FsRoots, args: Value) -> AppResult<Value> {
+pub async fn edit_file(roots: &FsRoots, db: Option<&Arc<Db>>, args: Value) -> AppResult<Value> {
     let path = args
         .get("path")
         .and_then(Value::as_str)
@@ -248,7 +306,7 @@ pub async fn edit_file(roots: &FsRoots, args: Value) -> AppResult<Value> {
         .get("replace_all")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let p = roots.resolve(path)?;
+    let p = escalate_or_err(roots, db, &args, path)?;
     let text = std::fs::read_to_string(&p)
         .map_err(|e| AppError::ParamError(format!("读取失败 {p:?}: {e}")))?;
     let (updated, count) =
@@ -272,9 +330,9 @@ pub async fn edit_file(roots: &FsRoots, args: Value) -> AppResult<Value> {
 }
 
 /// 列目录：{path?(默认根目录)}；目录优先排序，上限 500 项。
-pub async fn list_dir(roots: &FsRoots, args: Value) -> AppResult<Value> {
+pub async fn list_dir(roots: &FsRoots, db: Option<&Arc<Db>>, args: Value) -> AppResult<Value> {
     let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
-    let p = roots.resolve(raw)?;
+    let p = escalate_or_err(roots, db, &args, raw)?;
     let entries = std::fs::read_dir(&p)
         .map_err(|e| AppError::ParamError(format!("列目录失败 {p:?}: {e}")))?;
     let mut items: Vec<Value> = Vec::new();
@@ -314,6 +372,45 @@ pub async fn list_dir(roots: &FsRoots, args: Value) -> AppResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// file_access 授权：四个文件工具可越过 allow_dirs；未授权仍拒绝。
+    #[tokio::test]
+    async fn file_access_grant_lets_file_tools_reach_any_path() {
+        let dir = crate::testutil::tmp_dir("fsesc");
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("root");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let roots = FsRoots::from_dirs(vec![root]);
+        let db = Arc::new(crate::store::db::open(&dir.join("t.db")).unwrap());
+        let grants = crate::confirm::ConfirmGrants::new(db.clone());
+        std::fs::write(outside.join("a.txt"), "hello").unwrap();
+        let args = json!({
+            "path": outside.join("a.txt").display().to_string(),
+            "conv_id": "c2c:t",
+            "user_id": "u",
+        });
+        // 未授权：越界拒绝，且文案带放行指引
+        let err = read_file(&roots, Some(&db), args.clone())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("路径越界"), "{err}");
+        assert!(err.to_string().contains("grant file_access"), "{err}");
+        // 授权后：放行
+        grants.grant("c2c:t", "u", "file_access");
+        let v = read_file(&roots, Some(&db), args).await.unwrap();
+        assert!(v.to_string().contains("1: hello"), "{v}");
+        // 撤销后：再次拒绝
+        grants.revoke("c2c:t", "u", "file_access");
+        let args2 = json!({
+            "path": outside.display().to_string(),
+            "conv_id": "c2c:t",
+            "user_id": "u",
+        });
+        assert!(list_dir(&roots, Some(&db), args2).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn read_render_and_bounds() {
@@ -392,7 +489,7 @@ mod tests {
         let child = secret.join("child.txt");
         let err = roots.resolve(child.to_str().unwrap()).unwrap_err();
         assert!(
-            matches!(err, AppError::GuardDeny(ref m) if m.contains("硬边界")),
+            matches!(err, AppError::GuardDeny(ref m) if m.contains("路径越界")),
             "{err}"
         );
 

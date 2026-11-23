@@ -347,8 +347,8 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
                 "limit":{"type":"number","description":"返回行数，默认 200，上限 1000"}
             }
         }),
-        deps = [roots = fs_roots.clone()],
-        |args| { files::read_file(&roots, args).await }
+        deps = [roots = fs_roots.clone(), db = db.clone()],
+        |args| { files::read_file(&roots, Some(&db), args).await }
     );
 
     tool!(
@@ -361,8 +361,8 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
             "type":"object",
             "properties":{"path":{"type":"string","description":"默认允许目录根"}}
         }),
-        deps = [roots = fs_roots.clone()],
-        |args| { files::list_dir(&roots, args).await }
+        deps = [roots = fs_roots.clone(), db = db.clone()],
+        |args| { files::list_dir(&roots, Some(&db), args).await }
     );
 
     // ── 技能：按名取全文 / 落盘新技能（目录制 `<root>/<name>/SKILL.md`）──
@@ -478,8 +478,8 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
                 "overwrite":{"type":"boolean","description":"覆盖已存在文件，默认 false"}
             }
         }),
-        deps = [roots = fs_roots.clone()],
-        |args| { files::write_file(&roots, args).await }
+        deps = [roots = fs_roots.clone(), db = db.clone()],
+        |args| { files::write_file(&roots, Some(&db), args).await }
     );
 
     tool!(
@@ -498,8 +498,8 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
                 "replace_all":{"type":"boolean","description":"全部替换，默认 false"}
             }
         }),
-        deps = [roots = fs_roots],
-        |args| { files::edit_file(&roots, args).await }
+        deps = [roots = fs_roots, db = db.clone()],
+        |args| { files::edit_file(&roots, Some(&db), args).await }
     );
 
     // ── restart_self：自己重启自己（admin-only，走 confirm）──
