@@ -166,6 +166,8 @@ impl ToolExecutor for RuntimeExecutor {
                 None
             };
             let hook_ref = hook.as_deref();
+            // 越界确认需要原始 args（dispatch 会 move 走），先留一份
+            let args_for_boundary = args.clone();
             let v = match self
                 .reg
                 .dispatch(
@@ -184,6 +186,30 @@ impl ToolExecutor for RuntimeExecutor {
                 Ok(v) => v,
                 Err(AppError::GuardDeny(e)) if e.starts_with("用户未确认") => {
                     return Err(AppError::GuardDeny(format!("AWAIT_CONFIRM:{tool}")));
+                }
+                Err(AppError::GuardDeny(e)) if e.contains("路径越界") => {
+                    // 路径越界自动弹卡：pending 里记原工具与参数，虚拟工具名 file_access。
+                    let mut boundary_args = args_for_boundary;
+                    if let Value::Object(m) = &mut boundary_args {
+                        m.insert("__boundary_tool".into(), Value::String(tool.clone()));
+                    }
+                    let token = self.pending.register(
+                        &ctx.conversation_id,
+                        &ctx.user_openid,
+                        "file_access",
+                        boundary_args,
+                        &trace_id,
+                        &ctx.msg_id,
+                        Db::now_ms(),
+                    );
+                    (self.confirm_sender)(
+                        ctx.conversation_id.clone(),
+                        ctx.msg_id.clone(),
+                        "file_access".into(),
+                        token,
+                    )
+                    .await;
+                    return Err(AppError::GuardDeny("AWAIT_CONFIRM:file_access".into()));
                 }
                 Err(e) => return Err(e),
             };
@@ -318,6 +344,9 @@ impl Runtime {
                     let text = match &server_prefix {
                         Some(p) => format!(
                             "⚠️ 工具 {tool} 需要确认（属于 {p}* 服务器）：\n回复「confirm {token}」执行一次｜「grant {p}」一次允许这台服务器的全部工具｜「cancel」取消（1 小时内有效）"
+                        ),
+                        None if tool == "file_access" => format!(
+                            "⚠️ 工具访问 sandbox 外路径被拦截：\n回复「confirm {token}」放行（1 小时内同类访问不再询问）｜「grant file_access」永久放行｜「cancel」取消"
                         ),
                         None => format!(
                             "⚠️ 工具 {tool} 需要你确认后才会执行：\n回复「confirm {token}」执行，回复「grant {tool}」永久允许，回复「cancel」取消（1 小时内有效）"
@@ -709,7 +738,11 @@ impl Runtime {
                     .filter(|(t, _)| t == &tool)
                     .and_then(|(_, tok)| self.pending.approve(&conv_id, &user_openid, &tok, now));
                 match approved {
-                    Some(p) => {
+                    Some(mut p) => {
+                        // 点「永久允许 file_access」时还原原工具并立即执行
+                        if materialize_boundary(&mut p) {
+                            self.grants.grant(&conv_id, &user_openid, "file_access");
+                        }
                         let allow = allow_for(&self.cfg(), &self.reg, &user_openid);
                         let trace = format!("{conv_id}-{msg_id}");
                         let res = self
@@ -760,7 +793,16 @@ impl Runtime {
                 self.pending.approve(&conv_id, &user_openid, &token, now)
             };
             match approved {
-                Some(p) => {
+                Some(mut p) => {
+                    // 越界确认：还原原工具，并给会话级 file_access 授权（1 小时）
+                    if materialize_boundary(&mut p) {
+                        self.grants.grant_with_ttl(
+                            &conv_id,
+                            &user_openid,
+                            "file_access",
+                            SESSION_GRANT_TTL_MS,
+                        );
+                    }
                     // 放行路径与 execute 同一角色 allowlist（shell 仍需 admin）
                     let allow = allow_for(&self.cfg(), &self.reg, &user_openid);
                     let trace = format!("{conv_id}-{msg_id}");
@@ -1430,6 +1472,61 @@ impl Runtime {
 
 /// 回复协议说明（注入 system prompt；JSON 示例不能直接写在 format! 模板里，故用常量）。
 const REPLY_PROTOCOL: &str = "最终回复直接输出纯文本正文（不要 JSON、不要任何包裹标记或前后缀说明）。需要把文件/图片发给用户时，先调用 send_file 工具发送附件，再输出正文；没有附件就不调用任何工具。";
+
+/// 越界确认的 pending 用虚拟工具名 file_access，args 里记原工具名。
+/// 确认/授权命中后调用本函数还原成真实工具调用，返回是否发生了还原。
+fn materialize_boundary(pending: &mut crate::confirm::Pending) -> bool {
+    if pending.tool != "file_access" {
+        return false;
+    }
+    let orig = pending
+        .args
+        .get("__boundary_tool")
+        .and_then(Value::as_str)
+        .unwrap_or("read_file")
+        .to_string();
+    if let Value::Object(m) = &mut pending.args {
+        m.remove("__boundary_tool");
+    }
+    pending.tool = orig;
+    true
+}
+
+#[cfg(test)]
+mod boundary_confirm_tests {
+    use super::*;
+
+    fn pending(tool: &str, args: Value) -> crate::confirm::Pending {
+        crate::confirm::Pending {
+            tool: tool.into(),
+            args,
+            trace_id: "t".into(),
+            msg_id: "m".into(),
+            token: "123456".into(),
+            created_ms: 0,
+        }
+    }
+
+    #[test]
+    fn boundary_pending_is_materialized_to_original_tool() {
+        let mut p = pending(
+            "file_access",
+            serde_json::json!({"path": "/etc/hostname", "__boundary_tool": "read_file"}),
+        );
+        assert!(materialize_boundary(&mut p));
+        assert_eq!(p.tool, "read_file");
+        assert!(p.args.get("__boundary_tool").is_none());
+        assert_eq!(p.args["path"], serde_json::json!("/etc/hostname"));
+    }
+
+    #[test]
+    fn normal_pending_is_left_untouched() {
+        let mut p = pending("shell", serde_json::json!({"command": "id"}));
+        assert!(!materialize_boundary(&mut p));
+        assert_eq!(p.tool, "shell");
+        assert_eq!(p.args["command"], serde_json::json!("id"));
+    }
+}
 
 /// 是否需要弹确认卡片：Read/None 永不；Write/Irreversible 命中显式授权即放行。
 /// 抽成纯函数便于回归——破坏性工具（Irreversible）在显式授权后也必须不再弹卡。

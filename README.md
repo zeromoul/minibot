@@ -100,7 +100,7 @@ minibot config reload     # 让运行中的进程立刻重读（平时 2s 内自
 | 权限随消息快照 | 入站消息入队时把当时有效的永久授权钉在 `msg_id`（`turn_grants` 表），之后 `revoke` / 新 `grant` 不追溯本轮 | `src/confirm.rs` `snapshot_turn` / `is_granted_at` |
 | 硬边界不重试 | 越界错误带「换路径、换工具或改参数重试都不会成功」，避免模型绕行 | `src/error.rs` `BOUNDARY_NOTE` |
 | 可撤销 | `revoke <tool>` / `revoke all` / `撤销` 撤销永久授权，回复给出条数 | `src/runtime.rs` 4.5 步 |
-| 文件工具越界可授权 | `read_file` / `write_file` / `edit_file` / `list_dir` 越界时拒绝并提示 `grant file_access`；管理员回复 `grant file_access` 后该会话可越过 `shell_allow_dirs`（shell 不受影响，仍限 `shell_allow_dirs`） | `src/tools/files.rs` `escalate_or_err` |
+| 文件工具越界自动弹卡 | `read_file` / `write_file` / `edit_file` / `list_dir` 越界时**自动弹确认卡**（回复 `confirm <码>` 放行本会话 1 小时 / `grant file_access` 永久放行 / `cancel` 取消），确认后自动重跑原工具；`grant file_access` 后该用户可越过 `shell_allow_dirs`（shell 不受影响，仍限 `shell_allow_dirs`） | `src/tools/files.rs` `escalate_or_err` + `src/runtime.rs` `materialize_boundary` |
 | MCP 按注解分级 | `readOnlyHint` 免确认；`destructiveHint` 首次确认，显式永久/前缀/`grant all` 授权后放行；`trust=read-only\|ask\|full`、`allow_tools`/`deny_tools` 在配置里一次定策略 | `src/tools/registry.rs` `plan_side_effect` + `src/runtime.rs` `needs_confirm_for` |
 | 服务器级授权 | `grant mcp_<服务器>`（或卡片「➕ 允许整台服务器」）一次覆盖该服务器全部工具；`grant session <x>` 1 小时自动失效；`grant all` 一次放行全部需确认工具；`grants` 看清单 | `src/confirm.rs` `is_granted` / `grant_with_ttl` / `list_grants` |
 
