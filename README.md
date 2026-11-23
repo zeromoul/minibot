@@ -103,7 +103,7 @@ minibot config reload     # 让运行中的进程立刻重读（平时 2s 内自
 | 文件工具越界自动弹卡 | `read_file` / `write_file` / `edit_file` / `list_dir` 越界时**自动弹确认卡**（回复 `confirm <码>` 放行本会话 1 小时 / `grant file_access` 永久放行 / `cancel` 取消），确认后自动重跑原工具；`grant file_access` 后该用户可越过 `shell_allow_dirs`（shell 不受影响，仍限 `shell_allow_dirs`） | `src/tools/files.rs` `escalate_or_err` + `src/runtime.rs` `materialize_boundary` |
 | MCP 按注解分级 | `readOnlyHint` 免确认；`destructiveHint` 首次确认，显式永久/前缀/`grant all` 授权后放行；`trust=read-only\|ask\|full`、`allow_tools`/`deny_tools` 在配置里一次定策略 | `src/tools/registry.rs` `plan_side_effect` + `src/runtime.rs` `needs_confirm_for` |
 | 服务器级授权 | `grant mcp_<服务器>`（或卡片「➕ 允许整台服务器」）一次覆盖该服务器全部工具；`grant session <x>` 1 小时自动失效；`grant all` 一次放行全部需确认工具；`grants` 看清单 | `src/confirm.rs` `is_granted` / `grant_with_ttl` / `list_grants` |
-| 免审批工具 | 定时任务（`cron_create` / `cron_list` / `cron_pause` / `cron_resume` / `cron_delete` / `cron_run`）、多 Agent 协同（`spawn_task` / `send_to_agent` / `interrupt_agent` / `read_agent_inbox`）、`remember` / `recall` 执行前不弹确认卡；多 Agent 工具仍受 admin 白名单约束，`shell` / 文件写 / MCP 破坏性工具仍需审批 | `src/runtime.rs` `APPROVAL_FREE_TOOLS` |
+| 免审批工具 | 定时任务（`cron_create` / `cron_list` / `cron_pause` / `cron_resume` / `cron_delete` / `cron_run`）、多 Agent 协同（`spawn_task` / `send_to_agent` / `interrupt_agent` / `read_agent_inbox`）、`remember` / `recall` / `send_file`（给用户发附件/图片/语音）执行前不弹确认卡；多 Agent 工具仍受 admin 白名单约束，`shell` / 文件写 / MCP 破坏性工具仍需审批 | `src/runtime.rs` `APPROVAL_FREE_TOOLS` |
 
 轮次快照随消息保留期清理（`msg_retention_days + 1` 天）。
 
