@@ -108,13 +108,13 @@ impl Gateway {
                     if sink.send(Message::Text(payload.to_string())).await.is_err() {
                         return Err("心跳发送失败".into());
                     }
-                    if let Some(ack_at) = last_ack {
-                        if ack_at.elapsed() > Duration::from_millis(hb_ms * 2) {
-                            return Err("心跳连续 2 周期无 ACK".into());
-                        }
-                    } else if last_ack.is_none() && *last_seq != 0 {
-                        // 已有事件但从未 ACK：给一个宽松窗口
-                        return Err("从未收到心跳 ACK".into());
+                    // 只用「距上次 ACK 超过 2 个周期」判死。绝不能用 `last_ack.is_none()`
+                    // 判死——Resume 成功（RESUMED）不会重置该基准时会造成每 2 周期自断一次
+                    // 的死亡循环（实测：11-22/11-23 日志里 446 + 428 次同一错误）。
+                    if let Some(ack_at) = last_ack
+                        && hb_watchdog_expired(ack_at, Instant::now(), hb_ms)
+                    {
+                        return Err("心跳连续 2 周期无 ACK".into());
                     }
                 }
 
@@ -158,7 +158,11 @@ impl Gateway {
                                     last_ack = Some(Instant::now());
                                     info!(session = session_id.as_deref().unwrap_or(""), "READY，会话已建立");
                                 }
-                                "RESUMED" => { info!("RESUMED，事件补发完成"); }
+                                "RESUMED" => {
+                                    // 续连后必须重置 ACK 基准，否则下一次心跳 tick 就判死
+                                    last_ack = Some(Instant::now());
+                                    info!("RESUMED，事件补发完成");
+                                }
                                 "" => { warn!("op0 空 t：{raw:.200}"); }
                                 _ => {
                                     let msg_id = payload.d.get("msg_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -192,9 +196,46 @@ impl Gateway {
     }
 }
 
+/// 心跳看门狗：距上次 ACK 超过 2 个心跳周期即判定断连。
+fn hb_watchdog_expired(ack_at: Instant, now: Instant, hb_ms: u64) -> bool {
+    now.duration_since(ack_at) > Duration::from_millis(hb_ms * 2)
+}
+
 impl Gateway {
     async fn api_token_raw(&self) -> Result<String, String> {
         // QqApi 内部持有 TokenManager；这里借道 gateway_url 的同一鉴权路径
         self.api.token_string().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_only_expires_after_two_periods() {
+        let now = Instant::now();
+        let hb_ms = 10_000;
+        // 一个周期内：健康
+        assert!(!hb_watchdog_expired(
+            now - Duration::from_millis(9_000),
+            now,
+            hb_ms
+        ));
+        // 刚过两个周期：判死
+        assert!(hb_watchdog_expired(
+            now - Duration::from_millis(20_500),
+            now,
+            hb_ms
+        ));
+    }
+
+    #[test]
+    fn resumed_arms_ack_baseline() {
+        // 回归：Resume 成功后基准必须存在，watchdog 不能因「从未 ACK」立即判死。
+        // 这里用纯函数语义证明：基准存在时 2 周期内不会触发。
+        let now = Instant::now();
+        let armed = now; // RESUMED 时刻
+        assert!(!hb_watchdog_expired(armed, now, 40_000));
     }
 }

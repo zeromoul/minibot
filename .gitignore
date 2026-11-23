@@ -11,8 +11,13 @@ config..toml
 *.db-shm
 *.db-wal
 
+# 上游参考文档（体积大，不入库）
 /docs/nanobot/
 
-# 构建产物（二进制不入库）
+# 构建产物
 dist/minibot-linux-*
 dist/minibot-win*
+
+# 运行期日志：正常写 <home>/logs；这里兜住历史遗留与手工重定向产物
+/*.log
+/*.log.*
