@@ -304,12 +304,25 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
     );
 
     // ── 文件四件套（实现见 files.rs 纯函数，此处一行注册）──
+    // 技能目录（workspace + builtin）自动并入可读根：否则模型按提示 read_file
+    // 读 SKILL.md 会被沙箱拒绝——这是「技能只有一行摘要」断链的根因。
+    let mut fs_dirs: Vec<PathBuf> = cfg
+        .guard
+        .shell_allow_dirs
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    for extra in [&cfg.skills.dir, &cfg.skills.builtin_dir] {
+        if extra.trim().is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(extra);
+        if !fs_dirs.contains(&p) {
+            fs_dirs.push(p);
+        }
+    }
     let fs_roots = FsRoots::from_policy(
-        cfg.guard
-            .shell_allow_dirs
-            .iter()
-            .map(PathBuf::from)
-            .collect(),
+        fs_dirs,
         cfg.guard
             .shell_allow_files
             .iter()
@@ -348,6 +361,104 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
         }),
         deps = [roots = fs_roots.clone()],
         |args| { files::list_dir(&roots, args).await }
+    );
+
+    // ── 技能：按名取全文 / 落盘新技能（目录制 `<root>/<name>/SKILL.md`）──
+    tool!(
+        reg,
+        "skill",
+        "按名字读取技能全文（不带 name 则返回清单：名字/来源/一句话描述/目录）",
+        SideEffect::Read,
+        Some(10),
+        json!({
+            "type":"object",
+            "properties":{
+                "name":{"type":"string","description":"技能名（不区分大小写）；留空列清单"}
+            }
+        }),
+        deps = [
+            sk_dir = cfg.skills.dir.clone(),
+            sk_builtin = cfg.skills.builtin_dir.clone(),
+            sk_disabled = cfg.agent.disabled_skills.clone(),
+            sk_check = cfg.skills.check_requirements
+        ],
+        |args| {
+            let set = crate::skills::SkillSet::load(&crate::skills::SkillsCfg {
+                workspace: sk_dir.clone(),
+                builtin: sk_builtin.clone(),
+                disabled: sk_disabled.clone(),
+                check_requirements: sk_check,
+            });
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                return Ok(json!({
+                    "count": set.len(),
+                    "skills": set.render_list(),
+                }));
+            }
+            match set.get(&name) {
+                Some(skill) => Ok(json!({
+                    "name": skill.name,
+                    "source": skill.source.label(),
+                    "always": skill.always,
+                    "dir": skill.dir,
+                    "text": crate::skills::SkillSet::render_full(skill),
+                })),
+                None => Err(AppError::ParamError(format!(
+                    "未找到技能 {name}；现有：{}",
+                    if set.is_empty() {
+                        "（空，先建 <skills>/<name>/SKILL.md）".to_string()
+                    } else {
+                        set.names().join(", ")
+                    }
+                ))),
+            }
+        }
+    );
+
+    tool!(
+        reg,
+        "skill_save",
+        "新建/覆盖一个技能（写入 <skills>/<name>/SKILL.md，下一轮即生效）",
+        SideEffect::Write,
+        Some(10),
+        json!({
+            "type":"object",
+            "required":["name","body"],
+            "properties":{
+                "name":{"type":"string","description":"技能名（字母数字_-.，≤64）"},
+                "description":{"type":"string","description":"一句话说明何时使用"},
+                "body":{"type":"string","description":"技能正文（Markdown，可含步骤/命令/示例）"},
+                "always":{"type":"boolean","description":"是否每轮常驻注入，默认 false"}
+            }
+        }),
+        deps = [sk_dir = cfg.skills.dir.clone()],
+        |args| {
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            let desc = args
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let always = args
+                .get("always")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let path = crate::skills::save_skill(&sk_dir, name, desc, body, always)
+                .map_err(AppError::ParamError)?;
+            tracing::info!(skill = name, always, path = %path.display(), "技能已写入");
+            Ok(json!({"ok": true, "path": path.display().to_string(), "always": always}))
+        }
     );
 
     tool!(

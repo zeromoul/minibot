@@ -29,7 +29,6 @@ use crate::llm::client::{LlmClient, RouteKind};
 use crate::planner::{LlmBridge, Planner, TerminationReason, ToolCtx, ToolExecutor};
 use crate::qq::api::{MediaSrc, QqApi, SendMsg};
 use crate::qq::gateway::QqEvent;
-use crate::skills;
 use crate::store::db::Db;
 use crate::tools;
 use crate::tools::registry::{Registry, SideEffect};
@@ -86,6 +85,8 @@ const ADMIN_ONLY_TOOLS: &[&str] = &[
     "interrupt_agent",
     "restart_self",
     "recall_message",
+    // 技能落盘会改变下一轮的系统提示词，属能力提升，只给管理员。
+    "skill_save",
 ];
 
 /// 角色 → allowlist：admin（guard.admin_openids 白名单）拿全集（空 override 语义）；
@@ -254,7 +255,7 @@ pub struct Runtime {
     pub reg: Arc<Registry>,
     pub llm: Arc<LlmClient>,
     embedder: Arc<Embedder>,
-    skills: skills::SharedSkills,
+    skills: crate::skills::SkillsCfg,
     /// Write/Irreversible 工具的待确认队列（conv+user 维度，TTL 1h，群被动窗口 60min）。
     pending: Arc<PendingConfirms>,
     /// 永久授权表（「永久允许」按钮写入；命中即跳过确认钩子）。
@@ -269,6 +270,11 @@ impl Runtime {
     /// 取当前配置快照（热重载在此生效：每条消息/每个节拍都重新取）
     fn cfg(&self) -> Arc<Config> {
         self.cfg.get()
+    }
+
+    /// 每轮重新扫描技能目录（目录制）：改文件/加目录下一轮即生效，无需重启。
+    fn skill_set(&self) -> crate::skills::SkillSet {
+        crate::skills::SkillSet::load(&self.skills)
     }
 
     /// 装配：LLM 客户端、防护、内置五件套、MCP 池接入。
@@ -382,7 +388,12 @@ impl Runtime {
             reg: Arc::new(reg),
             llm,
             embedder,
-            skills: Arc::new(skills::SkillSet::load_dir(&skills::skills_dir())),
+            skills: crate::skills::SkillsCfg {
+                workspace: cfg.skills.dir.clone(),
+                builtin: cfg.skills.builtin_dir.clone(),
+                disabled: cfg.agent.disabled_skills.clone(),
+                check_requirements: cfg.skills.check_requirements,
+            },
             pending,
             grants,
             confirm_sender,
@@ -932,7 +943,8 @@ impl Runtime {
         // system prompt：稳定指令（身份/规则/回复协议/工具观/技能清单），不含用户问题——
         // 问题走独立 user 消息，便于缓存与多轮复用。
         // 技能走 nanobot 同款渐进式加载：always 全文常驻 + 其余列摘要由模型自主 read_file。
-        let skill_sections = self.skills.system_sections();
+        let skill_set = self.skill_set();
+        let skill_sections = skill_set.system_sections();
         // 硬规则（身份/回复协议/工具观/技能清单）在 base，人格只能追加。
         let base = format!(
             "你是 minibot，一个跑在 QQ 上的助手。回答简洁、口语化、直接给结论；\
@@ -953,7 +965,16 @@ impl Runtime {
             worker = persona_kind == crate::persona::PersonaKind::Worker,
             "人格已装配"
         );
-        let sys_prompt = crate::persona::render_system(&base, &persona, persona_kind);
+        let mut sys_prompt = crate::persona::render_system(&base, &persona, persona_kind);
+        // 显式调用：用户写 `$skill-name` → 当轮把该技能全文注入（always 技能已常驻，跳过重复）
+        {
+            let names = crate::skills::explicit_names(content, &skill_set);
+            if let Some(block) = crate::skills::explicit_block(&skill_set, &names, true) {
+                tracing::debug!(skills = ?names, "显式调用的技能已注入本轮");
+                sys_prompt.push_str("\n\n");
+                sys_prompt.push_str(&block);
+            }
+        }
         // 用户消息：问题 + 注入的上下文（多模态时图片挂在同一条 user 消息上）
         let user_text = format!(
             "<memory>\n{mem_text}\n</memory>\n\n\
@@ -1162,7 +1183,7 @@ impl Runtime {
         planner.set_max_parallel(self.cfg().agent.max_parallel_nodes);
         // 技能段（nanobot 渐进式加载，无关键词匹配）：随任务目标注入，
         // 规划器与节点内的 LLM 均可按摘要 read_file 读取技能全文。
-        let skill_ctx = self.skills.system_sections();
+        let skill_ctx = self.skill_set().system_sections();
         let mut goal_owned = if skill_ctx.is_empty() {
             goal.to_string()
         } else {
@@ -2123,6 +2144,13 @@ async fn dream_digest(
         None => Vec::new(),
     };
 
+    // 2.4) 技能演化材料：skill 条目追加进 <skills>/learned/SKILL.md
+    let skill_items: Vec<String> = distilled
+        .iter()
+        .filter(|(k, _, _)| k == "skill")
+        .map(|(_, c, _)| c.clone())
+        .collect();
+
     // 2.5) 人格演化材料：soul/pref 条目同时写进 SOUL.md / USER.md（P2）
     let persona_items: Vec<(String, String)> = distilled
         .iter()
@@ -2180,6 +2208,15 @@ async fn dream_digest(
                 committed = report.committed,
                 "人格已演化"
             );
+        }
+    }
+
+    // 4.5) 技能演化：Dream 的 skill 条目写进 learned 技能（下一轮扫描即生效）
+    if !skill_items.is_empty() {
+        match crate::skills::append_learned(&cfg.skills.dir, &skill_items, 5) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(added = n, "技能已演化（learned）"),
+            Err(e) => tracing::warn!(err = %e, "技能演化写入失败"),
         }
     }
 

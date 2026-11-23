@@ -25,6 +25,8 @@ pub struct Config {
     pub guard: GuardCfg,
     #[serde(default)]
     pub log: LogCfg,
+    #[serde(default)]
+    pub skills: SkillsCfg,
 }
 
 impl Default for Config {
@@ -225,6 +227,9 @@ pub struct AgentCfg {
     /// heartbeat 任务清单文件路径（含 "## Active Tasks" 段）
     #[serde(default = "d_hb_file")]
     pub heartbeat_file: String,
+    /// 禁用的技能名（按目录名匹配；技能只认目录制 `<root>/<name>/SKILL.md`）
+    #[serde(default)]
+    pub disabled_skills: Vec<String>,
 }
 impl Default for AgentCfg {
     fn default() -> Self {
@@ -239,8 +244,45 @@ impl Default for AgentCfg {
             evolve_every_tasks: d_evolve_every(),
             heartbeat_minutes: d_hb_minutes(),
             heartbeat_file: d_hb_file(),
+            disabled_skills: Vec::new(),
         }
     }
+}
+
+/// 技能配置（`[skills]`）。
+///
+/// 技能**只认目录制**：`<root>/<name>/SKILL.md`。两层来源，同名以 workspace 优先：
+/// workspace = `dir`，builtin = `builtin_dir`（空串=关闭）。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SkillsCfg {
+    /// workspace 技能根目录（默认 `<home>/skills`；`MINIBOT_SKILLS_DIR` 覆盖）
+    #[serde(default = "d_skills_dir")]
+    pub dir: String,
+    /// builtin 技能根目录（默认 `<home>/skills-builtin`；`MINIBOT_SKILLS_BUILTIN` 覆盖；空串关闭）
+    #[serde(default = "d_skills_builtin")]
+    pub builtin_dir: String,
+    /// 按 frontmatter `requires.bins/env` 过滤缺依赖的技能
+    #[serde(default = "d_skills_check")]
+    pub check_requirements: bool,
+}
+
+impl Default for SkillsCfg {
+    /// 与「文件里什么都不写」一致：走一遍 serde 默认值。
+    fn default() -> Self {
+        toml::from_str("").expect("SkillsCfg 的 serde 默认值必须可构造")
+    }
+}
+
+fn d_skills_dir() -> String {
+    crate::service::home_path("skills")
+}
+
+fn d_skills_builtin() -> String {
+    crate::service::home_path("skills-builtin")
+}
+
+fn d_skills_check() -> bool {
+    true
 }
 
 /// 日志分流配置（`[log]`）。
@@ -789,12 +831,64 @@ fn apply_env_overrides(cfg: &mut Config, issues: &mut Vec<ConfigIssue>) {
         "guard.rate_limit_per_min",
         issues,
     );
+    set_str(&mut cfg.skills.dir, "MINIBOT_SKILLS_DIR");
+    set_str(&mut cfg.skills.builtin_dir, "MINIBOT_SKILLS_BUILTIN");
+    set_bool(
+        &mut cfg.skills.check_requirements,
+        "MINIBOT_SKILLS_CHECK",
+        "skills.check_requirements",
+        issues,
+    );
+    set_list(&mut cfg.agent.disabled_skills, "MINIBOT_DISABLED_SKILLS");
 }
 
 impl Config {
     /// 逐字段校验，返回全部问题（错误 + 警告），不再「首个错误即返回」。
     pub fn check(&self) -> Vec<ConfigIssue> {
         let mut issues = Vec::new();
+
+        // 技能：目录制 <root>/<name>/SKILL.md；workspace 必填、builtin 可关
+        if self.skills.dir.trim().is_empty() {
+            issues.push(ConfigIssue::error(
+                "skills.dir",
+                "技能目录不能为空（写 `<home>/skills` 或绝对路径）",
+            ));
+        } else if !std::path::Path::new(&self.skills.dir).is_absolute() {
+            issues.push(ConfigIssue::warn(
+                "skills.dir",
+                format!("建议写绝对路径：{}", self.skills.dir),
+            ));
+        }
+        if !self.skills.builtin_dir.trim().is_empty() {
+            if !std::path::Path::new(&self.skills.builtin_dir).is_absolute() {
+                issues.push(ConfigIssue::warn(
+                    "skills.builtin_dir",
+                    format!("建议写绝对路径：{}", self.skills.builtin_dir),
+                ));
+            }
+            if self.skills.builtin_dir == self.skills.dir {
+                issues.push(ConfigIssue::warn(
+                    "skills.builtin_dir",
+                    "与 skills.dir 相同：两层来源会退化成一层",
+                ));
+            }
+        }
+        {
+            let mut seen = std::collections::HashSet::new();
+            for name in &self.agent.disabled_skills {
+                if name.trim().is_empty() {
+                    issues.push(ConfigIssue::warn(
+                        "agent.disabled_skills",
+                        "存在空字符串项，已忽略",
+                    ));
+                } else if !seen.insert(name.clone()) {
+                    issues.push(ConfigIssue::warn(
+                        "agent.disabled_skills",
+                        format!("重复项：{name}"),
+                    ));
+                }
+            }
+        }
 
         // 日志分流：级别写法、保留天数、流名白名单
         if !crate::logging::is_valid_level(&self.log.level) {

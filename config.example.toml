@@ -79,6 +79,8 @@ persona_drop_days = 180
 [agent]
 # ReAct 规划器最大步数
 max_react_steps = 12
+# 禁用的技能名（目录名，大小写不敏感）；也可用 MINIBOT_DISABLED_SKILLS 逗号列表覆盖
+disabled_skills = []
 # 单次工具调用超时（秒）
 tool_timeout_secs = 30
 # 并行子 Agent 数量（worker-1..N 常驻消费任务队列）
@@ -97,6 +99,15 @@ evolve_every_tasks = 5
 heartbeat_minutes = 30
 # 巡检任务清单文件（默认 <home>/HEARTBEAT.md）
 # heartbeat_file = "<home>/HEARTBEAT.md"
+
+[skills]
+# 技能根目录（目录制：每个技能一个子目录，里面放 SKILL.md）
+# 空 = `<home>/skills`（= ~/.minibot/skills），可用 MINIBOT_SKILLS_DIR 覆盖。
+dir = "/root/.minibot/skills"
+# 内置技能第二层（装出来的默认技能放这里，workspace 同名技能优先）
+builtin_dir = "/root/.minibot/skills-builtin"
+# 检查 requires.bins / requires.env：缺依赖的技能不进清单（false = 全部列出并标注缺失）
+check_requirements = true
 
 [guard]
 # shell 工具的工作目录白名单（必须绝对路径；空 = 不允许 shell 执行）

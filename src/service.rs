@@ -66,7 +66,16 @@ pub fn ensure_home() -> std::io::Result<PathBuf> {
 
 /// 纯函数版本：在指定目录建树（便于测试/自定义 home）。
 fn ensure_home_at(h: &std::path::Path) -> std::io::Result<()> {
-    for sub in ["logs", "run", "sandbox", "sandbox/attachments"] {
+    // skills / skills-builtin：目录制技能根（`<name>/SKILL.md`），首次启动就建好，
+    // 否则「技能清单为空」看起来像功能没生效。
+    for sub in [
+        "logs",
+        "run",
+        "sandbox",
+        "sandbox/attachments",
+        "skills",
+        "skills-builtin",
+    ] {
         std::fs::create_dir_all(h.join(sub))?;
     }
     // 人格文件只补不覆盖：用户自定义过的 SOUL.md / USER.md 一律不动。

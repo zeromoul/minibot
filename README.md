@@ -52,7 +52,8 @@ minibot config check                       # 体检：逐字段报错，退出�
 ├── logs/2026/11/23/          # 年/月/日 三级目录，内含 minibot/qq/llm/agent/cron/error.log
 ├── run/minibot.json|lock|stop  # 后台实例状态、启动锁、停止标志
 ├── sandbox/                    # 附件与 shell 工作目录（默认）
-└── skills/                     # 可选：技能目录
+├── skills/                     # 技能根（目录制：<name>/SKILL.md）
+└── skills-builtin/             # 内置技能层（第二层，可空）
 ```
 
 覆盖顺序：`MINIBOT_HOME` 环境变量 > `%USERPROFILE%\.minibot`（Windows）/ `$HOME/.minibot`。
@@ -221,11 +222,53 @@ cargo test --lib --release && cargo build --release
 
 ## Skill（技能）
 
-技能 = Markdown 指令包，nanobot 同款渐进式加载（无关键词触发，由 LLM 自主决定何时读取）：
+技能 = Markdown 指令包，**目录制**（nanobot `skills/<name>/SKILL.md` 同款），按需渐进加载：
 
-1. 在 `skills/` 下放一个 `.md`（环境变量 `MINIBOT_SKILLS_DIR` 可改目录），格式见 [skills/daily-report.md](skills/daily-report.md)：`---` frontmatter 声明 `name` / `description` / `always`（true = 全文常驻 system prompt），正文为给 LLM 的步骤指令。
-2. 注入规则：`always: true` 的技能全文进 system prompt `# Active Skills` 段；其余技能在 `# Skills` 段只列摘要（name — description — 文件路径），模型按需 `read_file` 读全文后遵循执行。直答与规划两条路径均生效。
-3. 启动时自动加载，单个文件解析失败只 warn 跳过；目录缺失 = 空技能集。
+布局（默认根 `<home>/skills` = `~/.minibot/skills`，`MINIBOT_SKILLS_DIR` 可覆盖）：
+
+```
+~/.minibot/skills/
+├── daily-report/
+│   └── SKILL.md          # 一个技能一个目录；扁平 *.md 不再识别
+└── learned/
+    └── SKILL.md          # Dream 自动归纳的可复用经验（agent 自己维护）
+```
+
+`SKILL.md` 格式：`---` frontmatter + Markdown 正文
+
+```markdown
+---
+name: daily-report
+description: 汇总昨天的群消息生成日报
+always: false
+requires:
+  bins: [git]
+  env: [GITHUB_TOKEN]
+---
+
+1. 读 memory 里昨天的对话摘要……
+2. 按「完成 / 进行中 / 阻塞」分组……
+```
+
+四条装配规则（直答与 planner 两条路径都生效）：
+
+1. **`always: true`** → 全文每轮常驻 system prompt `# Active Skills` 段。
+2. **其余技能** → `# Skills` 段只列一行摘要（名字 — 描述 — 目录 — 来源），模型判断相关后
+   调 **`skill` 工具按名字取全文**（不必也不要 `read_file` 猜路径；技能目录已自动并入文件沙箱可读根）。
+3. **显式调用 `$技能名`** → 当轮该技能全文直接注入（`[Active Skills — 本轮显式调用，必须遵循]`），
+   不依赖模型自己判断。`always` 技能已在常驻段，不重复注入。
+4. **依赖门控**：`requires.bins` / `requires.env` 缺一样就不进清单（`skills.check_requirements = false`
+   可关掉，改为列出并标注缺失）。`agent.disabled_skills = ["x","y"]` 按目录名禁用。
+
+分层与热生效：`<home>/skills`（workspace，优先级高）→ `<home>/skills-builtin`（内置层，同名被 workspace 覆盖）；
+**每轮重新扫描目录**，改文件 / 加目录 / `skill_save` 落盘下一轮即生效，无需重启。解析失败只 warn 跳过。
+
+两个写入口：
+
+| 入口 | 说明 |
+| --- | --- |
+| `skill_save` 工具 | 模型自己写技能（`name` + `description` + `body` + `always`），落 `<skills>/<name>/SKILL.md`（原子写）。admin-only，走确认链 |
+| Dream 演化 | 对话里归纳出 `kind=skill` 的条目 → 追加进 `<skills>/learned/SKILL.md`（去重、每次 ≤5 条） |
 
 ## 直答工具预算（max_direct_tool_rounds）
 

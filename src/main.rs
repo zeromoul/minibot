@@ -621,6 +621,23 @@ async fn run_foreground(cfg_path: String) {
     // 1.9) 热配置：之后所有读取都走 hot.get()，文件改动 2s 内自动生效
     let hot = HotCfg::new((*cfg).clone(), Path::new(&cfg_path).to_path_buf());
     let _watcher = minibot::hotcfg::spawn_watcher(hot.clone());
+
+    // 启动自检：技能目录制发现结果（每轮还会重扫，这里给运维一个确定的基线）
+    {
+        let skills_cfg = minibot::skills::SkillsCfg {
+            workspace: cfg.skills.dir.clone(),
+            builtin: cfg.skills.builtin_dir.clone(),
+            disabled: cfg.agent.disabled_skills.clone(),
+            check_requirements: cfg.skills.check_requirements,
+        };
+        let set = minibot::skills::SkillSet::load(&skills_cfg);
+        tracing::info!(
+            count = set.len(),
+            dir = %cfg.skills.dir,
+            names = ?set.names(),
+            "技能已加载（目录制）"
+        );
+    }
     // 日志折叠汇总 + 旧文件 gzip 归档
     minibot::logging::start_background_tasks(hot.clone());
     info!(path = %cfg_path, "配置热重载已启用（冷区字段改动会提示重启）");
