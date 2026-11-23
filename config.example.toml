@@ -1,170 +1,169 @@
-# minibot 配置示例。
+# minibot 配置示例 —— 覆盖全部字段，可直接当默认值参考。
 #
-# 三种配置来源，优先级从低到高（后者覆盖前者）：
-#   1. 本文件（缺字段 = 用内置默认值，无需写全）
-#   2. ${ENV_VAR} 占位符：仅启动/重载时在内存展开，**绝不回写文件**
-#   3. MINIBOT_* 环境变量（见文件末尾清单）
+# 三种来源，后者覆盖前者：
+#   1) 本文件（缺字段自动取内置默认值，缺失的键可以完全不写）
+#   2) ${ENV_VAR} 占位符（只在内存展开，绝不回写文件）
+#   3) MINIBOT_* 环境变量（见文末清单，优先级最高）
 #
-# 最快的起步方式不是手写这个文件，而是 `minibot onboard`（扫码 + 选模型，零手填）。
-# 想看「当前真正生效的值」用 `minibot config show`；体检用 `minibot config check`。
+# 常用命令：
+#   minibot onboard                 交互式向导（选模型 + QQ 扫码，零手填）
+#   minibot config check -c FILE    逐字段校验，列出全部问题
+#   minibot config show  -c FILE    打印当前有效配置（密钥掩码）
+#   minibot config refresh -c FILE  补齐新版本新增字段，保留已有值
+#   minibot config reload -c FILE   通知运行中的进程重载（热区立即生效）
+#
+# 冷/热分区：热区改完 2s 内自动生效（qq.allow_from/ack_message/msg_format/media_dir、
+# guard.admin_openids/rate_limit_per_min/sensitive_tools、agent.max_parallel_nodes/
+# max_direct_tool_rounds/heartbeat_minutes、memory.* 除 db_path、log.*）；
+# 其余为冷区，改完需 `minibot restart`。
 
 [qq]
-# q.qq.com 机器人控制台扫码接入后自动写入（也可 `minibot onboard` 扫码）
-app_id = ""            # [TARGET=QQ_APP_ID]
-app_secret = ""        # [TARGET=QQ_APP_SECRET]
+# q.qq.com 控制台「开发 → 扫码接入」后自动写入；也可手填
+app_id = ""
+app_secret = ""
 # true = 沙箱 sandbox.api.sgroup.qq.com（先在测试群验证）；false = 生产 api.sgroup.qq.com
 sandbox = true
-# intents 位组合；默认 1<<25 = 群 AT 消息 + 群全量消息(需平台白名单) + 单聊消息（v2 事件）
-intents = 33554432
+# intents 位组合：1<<25 = 100663296（群 AT 消息 + 单聊 + 群全量消息，需平台白名单）
+intents = 100663296
+# WebSocket 心跳间隔（毫秒），平台下发 heartbeat_interval 会覆盖此值；看门狗按 2 个周期判死
 heartbeat_ms = 30000
-# 用户白名单（openid 列表）；空 = 允许所有人。未授权：私聊回提示、群静默
+# 出站文本格式："" = 纯文本（默认）；"markdown" = msg_type=2（需机器人有富文本权限）
+msg_format = ""
+# 白名单：非空则只服务这些 openid（空 = 不限制）。扫码绑定时会自动写入你的 openid
 allow_from = []
-# 收到消息即回执的提示语；置空 "" 关闭
+# 收到消息后的第一句回执（空 = 不发）；只对长任务有意义
 ack_message = "⏳ 处理中…"
-# 文本回复格式："plain"（默认，msg_type=0 纯文本）或 "markdown"（msg_type=2 富文本，
-# 需要平台 markdown 权限，个人沙箱可能被拒 40034xxx）。
-# 覆盖范围：对话正文、附件失败提示、中断回执、cron 定时任务结果、heartbeat 通知、
-# 白名单拒绝提示、ack 回执 —— 除按钮卡片（必须 markdown）外全部随此开关。
-msg_format = "plain"
-# 入站附件保存目录
-# media_dir = 留空则默认 <home>/sandbox/attachments（home 见文末说明）
+# 附件落盘目录（默认 <home>/sandbox/attachments）
+# media_dir = "<home>/sandbox/attachments"
 
 [llm]
-# OpenAI 兼容接口（DeepSeek / 通义 / 本地 Ollama 均可）
-api_base = "https://api.deepseek.com/v1"   # [TARGET=LLM_API_BASE]
-# 密钥推荐用占位符，避免明文入库：
-#   api_key = "${DEEPSEEK_API_KEY}"
-api_key = ""                                # [TARGET=LLM_API_KEY]
-model = "deepseek-chat"                     # Base 档
-small_model = "deepseek-chat"               # Small 档（闲聊/摘要，可换更便宜模型）
-# 嵌入模型（/embeddings）；留空 → 本地哈希向量兜底，无需额外服务
+# OpenAI 兼容接口（DeepSeek / 通义 / 本地 Ollama / 自建网关均可）
+api_base = "https://api.deepseek.com/v1"
+# 建议用环境变量占位，别把 key 写进文件：api_key = "${DEEPSEEK_API_KEY}"
+api_key = "${DEEPSEEK_API_KEY}"
+model = "deepseek-chat"
+# 小模型：闲聊/摘要/记忆压缩走它（留空 = 与 model 相同）
+small_model = "deepseek-chat"
+# 嵌入模型（POST /embeddings）；留空 → 本地哈希向量兜底，无需额外服务
 embed_model = ""
-# 嵌入服务可换供应商（如硅基流动 / Ollama），缺省回落上面的 api_base/api_key
 embed_api_base = ""
 embed_api_key = ""
 max_tokens = 4096
 temperature = 0.7
-# 出站代理（LLM 请求走此代理）；留空 = 直连（忽略系统代理环境变量）
+# 出站代理，如 http://127.0.0.1:7890；留空 = 直连（不走系统代理）
 proxy = ""
 
 [memory]
-short_max_msgs = 40            # 短期窗口上限（超出触发 LLM 摘要压缩）
+# 数据库路径（默认 <home>/minibot.db，WAL + synchronous=FULL，断电不坏）
+# db_path = "<home>/minibot.db"
+# 短期窗口上限（条）；超出触发 LLM 摘要压缩
+short_max_msgs = 24
+# 达到窗口的多少比例开始压缩
 summarize_at_ratio = 0.75
-long_max_items = 5000          # 长期记忆容量上限（超出按遗忘评分归档）
-forget_half_life_hours = 168.0 # 遗忘评分半衰期：7 天
-persona_forget_days = 90   # 人格规则未引用满 N 天 → 移入 Forgotten Rules（不再注入）
-persona_drop_days = 180    # 降权后仍满 N 天 → 整条删除（必须大于 persona_forget_days）
-# db_path = 留空则默认 <home>/minibot.db
-msg_retention_days = 7          # 已投递 Agent 信封保留天数（超期清除）
-task_retention_days = 30        # 已终结任务保留天数（tasks+plan_nodes 超期清除）
+# 长期记忆容量（条）；超出按遗忘评分归档
+long_max_items = 5000
+# 遗忘评分半衰期（小时）：168 = 7 天
+forget_half_life_hours = 168.0
+# 消息/任务保留期（天），维护循环按此清理
+msg_retention_days = 7
+task_retention_days = 30
+# Dream 式沉淀周期（分钟）：蒸馏短期会话进长期记忆 + 演化人格（0 = 关闭）
+dream_minutes = 360
+# 空闲压缩节流：连续 N 分钟无对话且消息数 ≥ M 才压缩（0 = 关闭）
+idle_compress_minutes = 15
+idle_compress_min_msgs = 20
+# 人格规则遗忘：未引用满 N 天 → 移入 Forgotten Rules（不再注入）；再满 M 天 → 删除
+persona_forget_days = 90
+persona_drop_days = 180
 
 [agent]
-max_react_steps = 8
+# ReAct 规划器最大步数
+max_react_steps = 12
+# 单次工具调用超时（秒）
 tool_timeout_secs = 30
-# 直答模式的工具调用轮数上限（nanobot max_tool_iterations 同款，默认 200）。
-# 到顶后不再给工具，改发一次「无工具收尾」请求让模型基于已有证据作答，
-# 真答不出来才回兜底说明（不再直接报错中断）。
-max_direct_tool_rounds = 200
+# 并行子 Agent 数量（worker-1..N 常驻消费任务队列）
 max_subagents = 4
-# Planner 同层节点最大并发数（1 = 完全串行执行）
+# 计划图同层并发上限
 max_parallel_nodes = 4
-# Read 类工具全局并发上限
+# 只读工具并发上限
 max_read_concurrency = 4
-kill_grace_secs = 5
-evolve_every_tasks = 10        # 每 N 次任务触发一次经验蒸馏
-heartbeat_minutes = 30         # heartbeat 巡检间隔（分钟，0=禁用）
-# heartbeat_file = 留空则默认 <home>/HEARTBEAT.md
-
-# MCP 服务器接入（可选，多个 [[mcp]] 块）
-# [[mcp]]
-# name = "filesystem"
-# transport = "stdio"
-# command = "npx"
-# args = ["-y", "@modelcontextprotocol/server-filesystem", "C:/tmp"]
-#
-# [[mcp]]
-# name = "mytools"
-# transport = "http"
-# url = "http://127.0.0.1:8811/mcp"
+# 直答工具循环上限：到顶自动发一次「不带工具」的收尾请求，强制模型给结论
+max_direct_tool_rounds = 200
+# 停止/重启时给子进程的优雅退出时间（秒）
+kill_grace_secs = 3
+# 每完成 N 个任务触发一次经验蒸馏（生成可复用 skill）
+evolve_every_tasks = 5
+# HEARTBEAT.md 巡检周期（分钟，0 = 关闭）
+heartbeat_minutes = 30
+# 巡检任务清单文件（默认 <home>/HEARTBEAT.md）
+# heartbeat_file = "<home>/HEARTBEAT.md"
 
 [guard]
-# shell_allow_dirs = 留空则默认 ["<home>/sandbox"]；自定义时必须是绝对路径
-# shell_allow_files = []                                       # 精确文件授权：只放行该文件本身，不允许变成其所在目录
-#                                                              # 例：["<home>/HEARTBEAT.md"]；写目录会校验失败
-admin_openids = []                                             # 可用 shell / spawn_task 的 QQ openid（扫码绑定自动回填）
-rate_limit_per_min = 20                                        # 每用户每分钟回复上限
-sensitive_tools = []                                           # 额外要求二次确认的工具名
+# shell 工具的工作目录白名单（必须绝对路径；空 = 不允许 shell 执行）
+# shell_allow_dirs = ["<home>/sandbox"]
+# 精确文件授权（只对这单个文件生效，不能升级成目录；写进 shell_allow_dirs 才按目录放）
+shell_allow_files = []
+# 每用户每分钟最多回复数
+rate_limit_per_min = 20
+# 管理员 openid：可用 shell / 改文件 / 自重启；扫码绑定时自动写入
+admin_openids = []
+# 高危工具名：命中即强制走确认码
+sensitive_tools = []
 
-# ─── MCP 服务器（可选）─────────────────────────────────────────────
-# 每个 [[mcp]] 一块；工具名自动变成 mcp_<服务器>_<工具>（小写、非字母数字转 _）。
-# trust 决定「一次接一台服务器要弹几次确认」：
-#   read-only  只注册只读工具（readOnlyHint=true），写工具直接不注册 —— 最省事
-#   ask        默认：只读工具免确认，写工具按需确认，破坏性工具每次确认
-#   full       全部零确认（等价 Read）—— 只建议本机/自建服务器
-# allow_tools 命中即预授权（免确认，支持 `prefix*`）；deny_tools 优先于一切，命中的工具直接不注册。
-# 注解（readOnlyHint/destructiveHint）由第三方服务器自报，只用于放宽分级，不当作信任凭据。
-#
-# [[mcp]]
-# name = "gh"                      # 服务器名，进入工具名前缀
-# transport = "stdio"
-# command = "npx"
-# args = ["-y", "@modelcontextprotocol/server-github"]
-# trust = "ask"
-# allow_tools = ["list_*", "get_*"]
-# deny_tools = ["delete_repository", "force_push*"]
-#
-# [[mcp]]
-# name = "kb"
-# transport = "http"
-# url = "http://127.0.0.1:7801/mcp"
-# trust = "read-only"
-
-# ── 环境变量覆盖清单（前缀 MINIBOT_）───────────────────────────────
-#   MINIBOT_QQ_APPID / MINIBOT_QQ_APPSECRET / MINIBOT_QQ_SANDBOX / MINIBOT_QQ_INTENTS
-#   MINIBOT_QQ_ALLOW_FROM（逗号分隔）/ MINIBOT_QQ_MSG_FORMAT / MINIBOT_QQ_MEDIA_DIR
-#   MINIBOT_LLM_API_BASE / MINIBOT_LLM_API_KEY / MINIBOT_LLM_MODEL / MINIBOT_LLM_SMALL_MODEL
-#   MINIBOT_LLM_EMBED_MODEL / MINIBOT_LLM_PROXY
-#   MINIBOT_DB_PATH
-#   MINIBOT_MAX_SUBAGENTS / MINIBOT_MAX_PARALLEL_NODES / MINIBOT_HEARTBEAT_MINUTES
-#   MINIBOT_ADMIN_OPENIDS（逗号分隔）/ MINIBOT_SHELL_ALLOW_FILES（逗号分隔）/ MINIBOT_RATE_LIMIT
-#
-# ── 生效时机（热重载，文件改动 2s 内生效）──────────────────────────
-#   立即生效：qq.allow_from/ack_message/msg_format/media_dir、guard.admin_openids/
-#             rate_limit_per_min、agent.max_parallel_nodes/heartbeat_minutes、memory.*（除 db_path）
-#   需重启：  qq.app_id/app_secret/sandbox/intents/heartbeat_ms、llm.*（全部）、mcp、
-#             agent.max_subagents/max_read_concurrency、memory.db_path、guard.shell_allow_dirs
-
-# ─── 数据目录（home）──────────────────────────────────────────────────────────
-# 所有状态集中在 home 目录，默认 Windows %USERPROFILE%\.minibot、Linux/macOS $HOME/.minibot：
-#   <home>/config.toml            配置文件本身
-#   <home>/minibot.db  (+wal/shm) 记忆/任务/审计/成本
-#   <home>/logs/minibot.log.*     滚动日志
-#   <home>/run/minibot.json|lock|stop   后台实例状态/启动锁/停止信号
-#   <home>/sandbox/               附件与 shell 工作目录
-#   <home>/skills/                技能目录
-# 想换位置：export MINIBOT_HOME=/data/minibot
-# 上面 media_dir / db_path / heartbeat_file / shell_allow_dirs 留空即落到 home 下。
-
-# ───────────────────────────── 日志 ─────────────────────────────
-# 按模块分流成多个按天（UTC）滚动文件，全部写在 <home>/logs/ 下：
-#   minibot.log.YYYY-MM-DD  未归类模块 + 第三方 crate（main）
-#   qq.log.*                minibot::qq::*（token / api / gateway / bind）
-#   llm.log.*               minibot::llm::*
-#   agent.log.*             runtime / agent / tools / planner / memory
-#   cron.log.*              cron / heartbeat
-#   error.log.*             跨模块 WARN/ERROR（唯一双写流，排障第一跳）
-# split = false 会回到单文件 minibot.log（一行回退，按流级别随之失效）。
 [log]
+# 按模块分流到多个文件（minibot / qq / llm / agent / cron / error）
 split = true
-level = "info"          # 全局级别（RUST_LOG 存在时以其为准）
-error_level = "warn"    # error.log 收录门槛：warn | error
-keep_days = 14          # 保留多少天（logs/YYYY/MM/DD/），超期当天目录整个删
-gz_after_days = 3       # 超期目录内的文件逐小时压成 .log.gz（0=不压缩）
-dedupe_window_secs = 60 # 同 target 同级别 WARN/ERROR 折叠窗口（秒，0=关闭）
+# 全局地板级别：trace / debug / info / warn / error
+level = "info"
+# error 流单独的最低级别（warn / error）；error.log 是唯一双写
+error_level = "warn"
+# 保留天数（logs/YYYY/MM/DD/ 超期整天目录删除）
+keep_days = 14
+# 超过 N 天的日志文件自动 gzip（0 = 不压缩）
+gz_after_days = 3
+# 同 target 同级别的 WARN/ERROR 在 N 秒窗口内只写一条，其余折叠计数并定期汇总（0 = 关闭）
+dedupe_window_secs = 60
 
-[log.streams]           # 按流覆盖级别（可选）
+[log.streams]
 main = "debug"
 qq = "debug"
 llm = "debug"
 agent = "debug"
 cron = "info"
+
+# MCP 服务器接入（可选，多个 [[mcp]] 块）
+#
+# trust 决定弹窗多少：
+#   "ask"       默认。按工具注解分级：readOnlyHint → 免确认；destructiveHint → 每次都要码
+#   "read-only" 只注册只读工具，写工具直接不注册（最省心，适合公共服务器）
+#   "full"      全部免确认（零弹窗；只建议本机 / 自建服务器）
+#
+# allow_tools / deny_tools 支持精确名或前缀："delete*"；deny 优先于一切
+# [[mcp]]
+# name = "github"
+# transport = "stdio"                 # stdio | http
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-github"]
+# trust = "read-only"
+# allow_tools = ["search*", "get_file"]
+# deny_tools = ["delete*"]
+#
+# [[mcp]]
+# name = "mytools"
+# transport = "http"
+# url = "http://127.0.0.1:8811/mcp"
+# trust = "ask"
+
+# ─── 环境变量覆盖清单（优先级最高，适合容器 / CI）───────────────────────────
+# QQ：      MINIBOT_QQ_APPID / MINIBOT_QQ_APPSECRET / MINIBOT_QQ_SANDBOX
+#           MINIBOT_QQ_INTENTS / MINIBOT_QQ_ALLOW_FROM / MINIBOT_QQ_MSG_FORMAT
+#           MINIBOT_QQ_MEDIA_DIR
+# LLM：     MINIBOT_LLM_API_BASE / MINIBOT_LLM_API_KEY / MINIBOT_LLM_MODEL
+#           MINIBOT_LLM_SMALL_MODEL / MINIBOT_LLM_EMBED_MODEL / MINIBOT_LLM_PROXY
+# 记忆：    MINIBOT_DB_PATH
+# Agent：   MINIBOT_MAX_SUBAGENTS / MINIBOT_MAX_PARALLEL_NODES / MINIBOT_MAX_DIRECT_ROUNDS
+#           MINIBOT_HEARTBEAT_MINUTES
+# 权限：    MINIBOT_ADMIN_OPENIDS / MINIBOT_RATE_LIMIT / MINIBOT_SHELL_ALLOW_FILES
+# 日志：    MINIBOT_LOG_SPLIT / MINIBOT_LOG_LEVEL / MINIBOT_LOG_ERROR_LEVEL
+#           MINIBOT_LOG_KEEP_DAYS / MINIBOT_LOG_GZ_AFTER_DAYS / MINIBOT_LOG_DEDUPE_SECS
+# 目录：    MINIBOT_HOME（默认 ~/.minibot）/ MINIBOT_SKILLS_DIR

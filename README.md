@@ -71,6 +71,9 @@ minibot status                              # 打印的路径就是真实生效�
 | `${VAR}` 占位符 | 任意字符串值可写 `${DEEPSEEK_API_KEY}`；**只在内存展开、绝不回写**，缺变量则 fail-fast 指出字段路径且不回显值 |
 | `MINIBOT_*` 环境变量 | 容器/CI 覆盖：`MINIBOT_LLM_API_BASE`/`API_KEY`/`MODEL`、`MINIBOT_QQ_APPID`/`APPSECRET`、`MINIBOT_ADMIN_OPENIDS`、`MINIBOT_RATE_LIMIT` 等（完整清单在 `config.example.toml` 末尾） |
 
+`config.example.toml` **覆盖全部字段**（含 `[log]` 分流、`[[mcp]]` trust 示例、人格遗忘阈值、`shell_allow_files`），
+可直接照抄后填值；字段漂移由单测 `config::tests::example_config_covers_every_default_field` 兜住（漏字段即测试失败）。
+
 命令：
 
 ```bash

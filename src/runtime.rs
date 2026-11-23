@@ -2200,12 +2200,8 @@ async fn dream_digest(
             .map(|(n, ts)| n > 0 || ts > cutoff)
             .unwrap_or(false)
         };
-        let rep = crate::persona::forget(
-            &crate::service::home(),
-            forget_days,
-            drop_days,
-            &referenced,
-        );
+        let rep =
+            crate::persona::forget(&crate::service::home(), forget_days, drop_days, &referenced);
         if rep.refreshed + rep.demoted + rep.dropped > 0 {
             tracing::info!(
                 refreshed = rep.refreshed,

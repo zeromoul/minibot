@@ -1418,6 +1418,72 @@ mod tests {
         unsafe { std::env::remove_var("MINIBOT_T_FILE_KEY") };
     }
 
+    /// 示例文件必须覆盖代码里的每一个字段（否则新人照抄 example 会漏配置）。
+    /// 允许“故意注释掉走 home 默认值”的四个路径。
+    #[test]
+    fn example_config_covers_every_default_field() {
+        const ALLOW_COMMENTED: &[&str] = &[
+            "agent.heartbeat_file",
+            "guard.shell_allow_dirs",
+            "memory.db_path",
+            "qq.media_dir",
+        ];
+
+        fn walk(v: &toml::Value, prefix: &str, out: &mut Vec<String>) {
+            match v {
+                toml::Value::Table(t) => {
+                    for (k, child) in t {
+                        let p = if prefix.is_empty() {
+                            k.clone()
+                        } else {
+                            format!("{prefix}.{k}")
+                        };
+                        walk(child, &p, out);
+                    }
+                }
+                toml::Value::Array(a) => {
+                    for (i, child) in a.iter().enumerate() {
+                        walk(child, &format!("{prefix}[{i}]"), out);
+                    }
+                }
+                _ => out.push(prefix.to_string()),
+            }
+        }
+
+        let sample: toml::Value = toml::from_str(include_str!("../config.example.toml"))
+            .expect("config.example.toml 必须是合法 TOML");
+        let mut have = Vec::new();
+        walk(&sample, "", &mut have);
+
+        let defaults = Config::default().to_value().expect("默认配置必须可序列化");
+        let mut want = Vec::new();
+        walk(&defaults, "", &mut want);
+
+        fn base(p: &str) -> &str {
+            match p.find('[') {
+                Some(i) => &p[..i],
+                None => p,
+            }
+        }
+        let missing: Vec<&String> = want
+            .iter()
+            .filter(|p| !have.contains(p) && !ALLOW_COMMENTED.contains(&base(p)))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "config.example.toml 缺少字段（照抄 example 会漏配）：{missing:?}"
+        );
+
+        let extra: Vec<&String> = have
+            .iter()
+            .filter(|p| !want.contains(p) && !p.starts_with("mcp"))
+            .collect();
+        assert!(
+            extra.is_empty(),
+            "config.example.toml 有代码里不存在的字段（拼写错误？）：{extra:?}"
+        );
+    }
+
     #[test]
     fn refresh_adds_missing_defaults_and_keeps_values() {
         let path = tmp("refresh.toml");

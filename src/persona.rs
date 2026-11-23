@@ -855,9 +855,11 @@ mod forget_tests {
         let h = home_with_soul("新规则", 10);
         let r = forget(&h, 90, 180, &never);
         assert_eq!((r.refreshed, r.demoted, r.dropped), (0, 0, 0));
-        assert!(!std::fs::read_to_string(h.join(SOUL_FILE))
-            .unwrap()
-            .contains(FORGOTTEN_SECTION));
+        assert!(
+            !std::fs::read_to_string(h.join(SOUL_FILE))
+                .unwrap()
+                .contains(FORGOTTEN_SECTION)
+        );
     }
 
     #[test]
