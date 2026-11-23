@@ -106,6 +106,9 @@ pub struct DispatchPayload {
     /// glob 模式列表，Worker 只允许写匹配路径。
     #[serde(default)]
     pub write_scope: Vec<String>,
+    /// 命名人格（`<home>/persona/<name>.md`）；空则用 worker.md / SOUL.md。
+    #[serde(default)]
+    pub persona: Option<String>,
     #[serde(default)]
     pub budget: Budget,
 }
@@ -688,6 +691,7 @@ mod tests {
             context_refs: vec![],
             tool_allowlist: vec!["web_fetch".into()],
             write_scope: vec!["out/*.md".into()],
+            persona: None,
             budget: Budget::default(),
         };
         sup.dispatch("t1", "title", "do x", &payload, "w1", "c1", "tr1")
@@ -718,6 +722,7 @@ mod tests {
             context_refs: vec![],
             tool_allowlist: vec![],
             write_scope: vec![],
+            persona: None,
             budget: Budget::default(),
         };
         sup.dispatch("t1", "t", "g", &payload, "worker-1", "c1", "tr1")
@@ -748,6 +753,7 @@ mod tests {
             context_refs: vec![],
             tool_allowlist: vec![],
             write_scope: vec![],
+            persona: None,
             budget: Budget::default(),
         };
         sup.dispatch("t1", "t", "g", &payload, "worker-1", "c1", "tr1")
@@ -786,6 +792,7 @@ mod tests {
             context_refs: vec![],
             tool_allowlist: vec![],
             write_scope: vec![],
+            persona: None,
             budget: Budget::default(),
         };
         // 全空闲 → worker-1
@@ -838,6 +845,7 @@ mod tests {
             context_refs: vec![],
             tool_allowlist: vec![],
             write_scope: vec![],
+            persona: None,
             budget: Budget::default(),
         };
         sup.dispatch("t1", "a", "a", &p, "w1", "c", "t").unwrap();

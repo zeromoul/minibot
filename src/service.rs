@@ -69,6 +69,8 @@ fn ensure_home_at(h: &std::path::Path) -> std::io::Result<()> {
     for sub in ["logs", "run", "sandbox", "sandbox/attachments"] {
         std::fs::create_dir_all(h.join(sub))?;
     }
+    // 人格文件只补不覆盖：用户自定义过的 SOUL.md / USER.md 一律不动。
+    crate::persona::ensure_templates(h)?;
     Ok(())
 }
 

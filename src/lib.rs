@@ -13,6 +13,7 @@ pub mod knowledge;
 pub mod llm;
 pub mod logging;
 pub mod onboard;
+pub mod persona;
 pub mod planner;
 pub mod qq;
 pub mod runtime;

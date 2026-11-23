@@ -108,6 +108,31 @@ minibot config reload     # 让运行中的进程立刻重读（平时 2s 内自
 
 **fail-open**：新文件写坏了（语法错/校验不过），日志给诊断后**继续用旧配置跑**，线上 bot 不会因为一次手滑的编辑掉线。
 
+## 人格灵魂（SOUL.md / USER.md）
+
+人格不是硬编码，是家门口的三份 Markdown：改文件下一轮对话即生效，不用重启。
+
+| 文件 | 作用 | 上限 |
+| --- | --- | --- |
+| `~/.minibot/SOUL.md` | 人格内核：说话方式、立场、禁止事项 | 3000 字 |
+| `~/.minibot/USER.md` | 用户画像：称呼、偏好、长期事实 | 1500 字 |
+| `~/.minibot/persona/<name>.md` | 角色人格，`spawn_task` 传 `persona` 选用 | 3000 字 |
+
+- **首次启动自动写模板**，只补不覆盖；模板内容未改则**整段不注入**（不占 token，也不让模型误以为有额外指令）。
+- **装配顺序固定**：身份/回复协议/工具观 → `## 人格内核` → `## 用户画像` → `## 工作风格`（仅子 Agent）。硬规则永远在前，人格只影响语气与关注点。
+- **子 Agent 人格**：`spawn_task(persona: "analyst")` 指定角色文件；不指定则用 `persona/worker.md`，再回落 `SOUL.md`。
+- **演化（Dream）**：蒸馏出的 `kind=soul` 条目追加到 `SOUL.md` 的 `## Learned Rules`，`kind=pref` 追加到 `USER.md` 的 `## 稳定偏好`，每行带 `<!-- reviewed: 时间戳 -->`。
+  - 护栏：单轮 ≤5 条、单文件 ≤8000 字、完全重复跳过、疑似凭据（`sk-`/`app_secret`/24 位以上十六进制）拒写、只追加不动既有小节。
+  - 版本化：首次写入时对 `<home>` 做 `git init`，每轮演化一次提交，`git -C ~/.minibot log -- SOUL.md` 可审计，`git checkout -- SOUL.md` 单文件回滚。
+
+自检三行：
+
+```bash
+head -3 ~/.minibot/SOUL.md                       # 模板已生成
+minibot logs -s agent -n 30 | grep 人格已装配      # 每轮装配留痕（soul_chars/user_chars）
+git -C ~/.minibot log --oneline -- SOUL.md        # 演化历史
+```
+
 ## 后台运行与服务化
 
 前台（`cargo run` / `minibot run`）吃终端，Ctrl-C 停。要让 bot 常驻（关终端不死）用三形态中的后两种——与 nanobot `gateway --background` 同构：

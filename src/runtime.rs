@@ -840,8 +840,16 @@ impl Runtime {
             "路由决策"
         );
         let answer = if use_plan {
-            self.run_planner(&content, &conv_id, &user_openid, &msg_id, &trace_id, None)
-                .await?
+            self.run_planner(
+                &content,
+                &conv_id,
+                &user_openid,
+                &msg_id,
+                &trace_id,
+                None,
+                None,
+            )
+            .await?
         } else {
             self.direct_reply(
                 &content,
@@ -851,6 +859,7 @@ impl Runtime {
                 images,
                 &msg_id,
                 &user_openid,
+                crate::persona::PersonaKind::Main,
             )
             .await?
         };
@@ -908,6 +917,7 @@ impl Runtime {
         images: Vec<(String, String)>,
         msg_id: &str,
         user_openid: &str,
+        persona_kind: crate::persona::PersonaKind,
     ) -> AppResult<String> {
         let window = Compression::new(&self.db)
             .window_segment(conv_id, WINDOW_TOKEN_BUDGET)
@@ -923,7 +933,8 @@ impl Runtime {
         // 问题走独立 user 消息，便于缓存与多轮复用。
         // 技能走 nanobot 同款渐进式加载：always 全文常驻 + 其余列摘要由模型自主 read_file。
         let skill_sections = self.skills.system_sections();
-        let sys_prompt = format!(
+        // 硬规则（身份/回复协议/工具观/技能清单）在 base，人格只能追加。
+        let base = format!(
             "你是 minibot，一个跑在 QQ 上的助手。回答简洁、口语化、直接给结论；\
              <memory> 与 <recent> 是内部上下文，不要复述标签本身。\
              {REPLY_PROTOCOL}\n\
@@ -935,6 +946,14 @@ impl Runtime {
                 format!("\n\n{skill_sections}")
             }
         );
+        let persona = crate::persona::load(&crate::service::home());
+        tracing::debug!(
+            soul_chars = persona.soul.chars().count(),
+            user_chars = persona.user.chars().count(),
+            worker = persona_kind == crate::persona::PersonaKind::Worker,
+            "人格已装配"
+        );
+        let sys_prompt = crate::persona::render_system(&base, &persona, persona_kind);
         // 用户消息：问题 + 注入的上下文（多模态时图片挂在同一条 user 消息上）
         let user_text = format!(
             "<memory>\n{mem_text}\n</memory>\n\n\
@@ -1101,6 +1120,7 @@ impl Runtime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_planner(
         &self,
         goal: &str,
@@ -1109,6 +1129,7 @@ impl Runtime {
         msg_id: &str,
         trace_id: &str,
         allow_override: Option<Vec<String>>,
+        role: Option<String>,
     ) -> AppResult<String> {
         let exec = Arc::new(RuntimeExecutor {
             reg: self.reg.clone(),
@@ -1142,11 +1163,15 @@ impl Runtime {
         // 技能段（nanobot 渐进式加载，无关键词匹配）：随任务目标注入，
         // 规划器与节点内的 LLM 均可按摘要 read_file 读取技能全文。
         let skill_ctx = self.skills.system_sections();
-        let goal_owned = if skill_ctx.is_empty() {
+        let mut goal_owned = if skill_ctx.is_empty() {
             goal.to_string()
         } else {
             format!("{skill_ctx}\n\n【任务目标】\n{goal}")
         };
+        // 角色人格（P3）：命名人格 > persona/worker.md > SOUL；只影响语气与做法。
+        if let Some(role) = role.filter(|r| !r.is_empty()) {
+            goal_owned = format!("【角色设定】\n{role}\n\n{goal_owned}");
+        }
         let (answer, reason) = planner.run(&goal_owned).await?;
 
         // 自进化：任务后单次反思产物落 experiences（可审计）
@@ -1685,6 +1710,7 @@ impl Runtime {
                 vec![],
                 &msg_id,
                 &job.user_id,
+                crate::persona::PersonaKind::Main,
             )
             .await?;
         self.append_short_term(&job.conv_id, "user", &job.message, &msg_id)?;
@@ -1830,6 +1856,12 @@ impl Runtime {
             payload.tool_allowlist.clone()
         };
         let started = std::time::Instant::now();
+        let home = crate::service::home();
+        let role = payload
+            .persona
+            .as_deref()
+            .and_then(|name| crate::persona::load_named(&home, name))
+            .or_else(|| crate::persona::worker_style(&home));
         let result = self
             .run_planner(
                 &payload.goal,
@@ -1838,6 +1870,7 @@ impl Runtime {
                 &env.msg_id,
                 &env.trace_id,
                 Some(allow),
+                role,
             )
             .await;
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -2073,7 +2106,9 @@ async fn dream_digest(
             let prompt = format!(
                 "以下是若干会话的近期摘要。请提炼出值得长期保留的\"事实/偏好/经验规则\"，\
                  每条独立、自包含（不含指代）。只输出 JSON 数组，元素形如 \
-                 {{\"kind\":\"fact|pref|skill\",\"content\":\"...\",\"importance\":0.0-1.0}}。\
+                 {{\"kind\":\"fact|pref|skill|soul\",\"content\":\"...\",\"importance\":0.0-1.0}}。\
+                 kind 语义：fact=客观事实，pref=用户稳定偏好，skill=可复用经验，\
+                 soul=跨任务的通用行为准则（语气、原则、做事方式）。\
                  最多 8 条，没有值得保留的就输出 []。\n\n{material}"
             );
             let messages = [json!({"role": "user", "content": prompt})];
@@ -2087,6 +2122,13 @@ async fn dream_digest(
         }
         None => Vec::new(),
     };
+
+    // 2.5) 人格演化材料：soul/pref 条目同时写进 SOUL.md / USER.md（P2）
+    let persona_items: Vec<(String, String)> = distilled
+        .iter()
+        .filter(|(k, _, _)| k == "soul" || k == "pref")
+        .map(|(k, c, _)| (k.clone(), c.clone()))
+        .collect();
 
     // 3) 写回 memories（查重：同 content 已存在则提升 importance 而非重复插入）
     let store = MemoryStore::new(db);
@@ -2126,6 +2168,21 @@ async fn dream_digest(
             added += 1;
         }
     }
+    // 4) 人格演化（护栏在 persona::evolve 内部：≤5 条/轮、≤8000 字、拒写凭据、git 提交）
+    if !persona_items.is_empty() {
+        let report = crate::persona::evolve(&crate::service::home(), &persona_items);
+        if !report.soul_added.is_empty() || !report.user_added.is_empty() {
+            tracing::info!(
+                soul = report.soul_added.len(),
+                user = report.user_added.len(),
+                dupe = report.skipped_dupe,
+                guard = report.skipped_guard,
+                committed = report.committed,
+                "人格已演化"
+            );
+        }
+    }
+
     Ok((added, promoted))
 }
 

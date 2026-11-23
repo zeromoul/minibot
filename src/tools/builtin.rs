@@ -446,6 +446,7 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
                 "worker":{"type":"string","description":"执行者名，缺省=自动选最空闲的 worker（并行负载均衡）"},
                 "tool_allowlist":{"type":"array","items":{"type":"string"},"description":"子 Agent 可用工具白名单；空=默认集（不含 shell 与 agent 管理类工具）"},
                 "write_scope":{"type":"array","items":{"type":"string"},"description":"可写路径 glob 列表（可选）"},
+                "persona":{"type":"string","description":"命名人格（<home>/persona/<name>.md，可选；缺省用 persona/worker.md 或 SOUL.md）"},
                 "max_turns":{"type":"number","description":"最大步数，默认 24"},
                 "deadline_ms":{"type":"number","description":"任务截止毫秒，默认 300000"}
             }
@@ -492,6 +493,12 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
                 context_refs: vec![],
                 tool_allowlist: str_list("tool_allowlist"),
                 write_scope: str_list("write_scope"),
+                persona: args
+                    .get("persona")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 budget: crate::agent::Budget {
                     max_turns: args.get("max_turns").and_then(Value::as_u64).unwrap_or(24) as u32,
                     max_tokens: 50_000,

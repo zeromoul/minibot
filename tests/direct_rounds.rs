@@ -120,6 +120,7 @@ async fn budget_exhaustion_sends_no_tools_finalization() {
             vec![],
             "msg-1",
             "user-1",
+            minibot::persona::PersonaKind::Main,
         )
         .await
         .unwrap();
