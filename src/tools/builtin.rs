@@ -456,8 +456,7 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
                 .get("always")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let path = crate::skills::save_skill(&sk_dir, name, desc, body, always)
-                .map_err(AppError::ParamError)?;
+            let path = crate::skills::save_skill(&sk_dir, name, desc, body, always)?;
             tracing::info!(skill = name, always, path = %path.display(), "技能已写入");
             Ok(json!({"ok": true, "path": path.display().to_string(), "always": always}))
         }

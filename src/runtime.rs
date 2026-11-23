@@ -1779,7 +1779,10 @@ pub(crate) async fn send_media(
         MediaSrc::Url(src.to_string())
     } else {
         if !std::path::Path::new(src).exists() {
-            return Err(AppError::ParamError(format!("文件不存在: {src}")));
+            return Err(AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("文件不存在: {src}"),
+            )));
         }
         MediaSrc::Path(std::path::PathBuf::from(src))
     };

@@ -28,6 +28,7 @@
 //!
 //! **每轮重新扫描**（不缓存）：新增/修改/删除技能下一轮即生效，无需重启。
 
+use crate::error::{AppError, AppResult};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -513,10 +514,13 @@ pub fn save_skill(
     description: &str,
     body: &str,
     always: bool,
-) -> Result<PathBuf, String> {
-    let name = sanitize_name(name).ok_or("技能名非法：只能用 A-Z a-z 0-9 _ -，长度 1..=64")?;
+) -> AppResult<PathBuf> {
+    let name = sanitize_name(name).ok_or_else(|| {
+        AppError::ParamError("技能名非法：只能用 A-Z a-z 0-9 _ -，长度 1..=64".into())
+    })?;
     let dir = Path::new(root).join(&name);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建技能目录失败：{e}"))?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| AppError::io_ctx(format!("创建技能目录失败 {dir:?}"), e))?;
     let text = format!(
         "---\nname: {name}\ndescription: {}\nalways: {always}\n---\n\n{}\n",
         description.trim(),
@@ -524,10 +528,11 @@ pub fn save_skill(
     );
     let path = dir.join(SKILL_FILE);
     let tmp = dir.join(format!(".{SKILL_FILE}.tmp"));
-    std::fs::write(&tmp, text.as_bytes()).map_err(|e| format!("写临时文件失败：{e}"))?;
+    std::fs::write(&tmp, text.as_bytes())
+        .map_err(|e| AppError::io_ctx(format!("写临时文件失败 {tmp:?}"), e))?;
     std::fs::rename(&tmp, &path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        format!("替换技能文件失败：{e}")
+        AppError::io_ctx(format!("替换技能文件失败 {path:?}"), e)
     })?;
     Ok(path)
 }
@@ -536,7 +541,7 @@ pub fn save_skill(
 ///
 /// 这是「自进化 → 技能」的落盘路径：模型也可用 `skill_save` 工具手写技能，
 /// 两者都写同一套目录制布局，下一轮扫描即生效。
-pub fn append_learned(root: &str, items: &[String], max_new: usize) -> Result<usize, String> {
+pub fn append_learned(root: &str, items: &[String], max_new: usize) -> AppResult<usize> {
     let dir = Path::new(root).join("learned");
     let path = dir.join(SKILL_FILE);
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
@@ -562,15 +567,17 @@ pub fn append_learned(root: &str, items: &[String], max_new: usize) -> Result<us
         return Ok(0);
     }
     let text = lines.join("\n").trim().to_string();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 learned 目录失败：{e}"))?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| AppError::io_ctx(format!("创建 learned 目录失败 {dir:?}"), e))?;
     let full = format!(
         "---\nname: learned\ndescription: Dream 自动归纳的可复用经验（由 agent 自己维护）\nalways: false\n---\n\n{text}\n"
     );
     let tmp = dir.join(format!(".{SKILL_FILE}.tmp"));
-    std::fs::write(&tmp, full.as_bytes()).map_err(|e| format!("写临时文件失败：{e}"))?;
+    std::fs::write(&tmp, full.as_bytes())
+        .map_err(|e| AppError::io_ctx(format!("写临时文件失败 {tmp:?}"), e))?;
     std::fs::rename(&tmp, &path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        format!("替换 learned 技能失败：{e}")
+        AppError::io_ctx(format!("替换 learned 技能失败 {path:?}"), e)
     })?;
     Ok(added)
 }
@@ -699,6 +706,28 @@ mod tests {
         let tone = explicit_names("$tone", &set);
         assert_eq!(tone, vec!["tone"]);
         assert!(explicit_block(&set, &tone, true).is_none());
+    }
+
+    #[test]
+    fn save_skill_io_failure_is_io_error_not_param_error() {
+        // root 指向一个普通文件 → create_dir_all 必失败；必须保留为 AppError::Io，
+        // 否则 normalize_tool_error 会把它误标成 E_PARAM。
+        let root = tmp_root("skills-io-fail");
+        std::fs::create_dir_all(&root).unwrap();
+        let fake_root = root.join("not-a-dir");
+        std::fs::write(&fake_root, "i am a file").unwrap();
+        let err = save_skill(
+            &fake_root.to_string_lossy(),
+            "my-skill",
+            "描述",
+            "正文",
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, AppError::Io(_)),
+            "IO 失败必须是 AppError::Io，得到 {err:?}"
+        );
     }
 
     #[test]
