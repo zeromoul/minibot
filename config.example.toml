@@ -22,7 +22,9 @@ allow_from = []
 # 收到消息即回执的提示语；置空 "" 关闭
 ack_message = "⏳ 处理中…"
 # 文本回复格式："plain"（默认，msg_type=0 纯文本）或 "markdown"（msg_type=2 富文本，
-# 需要平台 markdown 权限，个人沙箱可能被拒 40034xxx）
+# 需要平台 markdown 权限，个人沙箱可能被拒 40034xxx）。
+# 覆盖范围：对话正文、附件失败提示、中断回执、cron 定时任务结果、heartbeat 通知、
+# 白名单拒绝提示、ack 回执 —— 除按钮卡片（必须 markdown）外全部随此开关。
 msg_format = "plain"
 # 入站附件保存目录
 # media_dir = 留空则默认 <home>/sandbox/attachments（home 见文末说明）

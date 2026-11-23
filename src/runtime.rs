@@ -445,14 +445,13 @@ impl Runtime {
         {
             warn!(user = %user_openid, %conv_id, "用户不在 allow_from 白名单");
             if conv_id.starts_with("c2c:") {
-                let _ = send_once(
-                    &self.api,
-                    &conv_id,
-                    &ev.msg_id,
-                    "你还没有接入本机器人的权限，请联系管理员将你的 openid 加入 allow_from。",
-                    false,
-                )
-                .await;
+                let _ = self
+                    .deliver(
+                        &conv_id,
+                        &ev.msg_id,
+                        "你还没有接入本机器人的权限，请联系管理员将你的 openid 加入 allow_from。",
+                    )
+                    .await;
             }
             return Ok(());
         }
@@ -553,14 +552,9 @@ impl Runtime {
 
         // 4.2) 收到即回执（nanobot ackMessage 同款）：LLM 延迟期间先给用户反馈
         if !self.cfg().qq.ack_message.is_empty() {
-            let _ = send_once(
-                &self.api,
-                &conv_id,
-                &msg_id,
-                &self.cfg().qq.ack_message,
-                false,
-            )
-            .await;
+            let _ = self
+                .deliver(&conv_id, &msg_id, &self.cfg().qq.ack_message)
+                .await;
         }
 
         // 4.5) 确认链短路：confirm <码> / confirm / grant <tool> / cancel —— 在 LLM 之前处理
@@ -1354,6 +1348,13 @@ impl Runtime {
         }
     }
 
+    /// 统一投递：所有「非按钮」出站消息都走这里，保证 `[qq] msg_format`
+    /// 对对话回复、附件提示、中断回执、cron 结果、heartbeat 通知一视同仁。
+    /// `msg_id` 传空 = 主动消息（不走被动窗口，受平台频控）。
+    pub(crate) async fn deliver(&self, conv_id: &str, msg_id: &str, text: &str) -> AppResult<()> {
+        self.send_text(conv_id, msg_id, text).await
+    }
+
     /// 纯文本发送：单聊长文本流式优先（带按钮时跳过流式），失败回退分段重试。
     async fn send_text(&self, conv_id: &str, msg_id: &str, seg: &str) -> AppResult<()> {
         if let Some(target) = conv_id.strip_prefix("c2c:")
@@ -1369,7 +1370,7 @@ impl Runtime {
             }
         }
         for attempt in 0..2 {
-            let use_md = self.cfg().qq.msg_format.eq_ignore_ascii_case("markdown");
+            let use_md = markdown_enabled(&self.cfg());
             match send_once(&self.api, conv_id, msg_id, seg, use_md).await {
                 Ok(_) => return Ok(()),
                 Err(e) if attempt == 0 => {
@@ -1385,6 +1386,11 @@ impl Runtime {
 
 /// 回复协议说明（注入 system prompt；JSON 示例不能直接写在 format! 模板里，故用常量）。
 const REPLY_PROTOCOL: &str = "最终回复直接输出纯文本正文（不要 JSON、不要任何包裹标记或前后缀说明）。需要把文件/图片发给用户时，先调用 send_file 工具发送附件，再输出正文；没有附件就不调用任何工具。";
+
+/// `[qq] msg_format` 是否要求 markdown 消息（`msg_type=2`，正文放 markdown.content）。
+fn markdown_enabled(cfg: &crate::config::Config) -> bool {
+    cfg.qq.msg_format.eq_ignore_ascii_case("markdown")
+}
 
 /// 全局发送序号：QQ 按 msg_id+msg_seq 去重，所有发送统一递增避免撞号。
 static SEND_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1684,7 +1690,7 @@ impl Runtime {
         self.append_short_term(&job.conv_id, "user", &job.message, &msg_id)?;
         self.append_short_term(&job.conv_id, "assistant", &answer, "")?;
         // 主动发送：msg_id 传空 = 不走被动窗口（受平台频控约束）
-        send_once(&self.api, &job.conv_id, "", &answer, false).await?;
+        self.deliver(&job.conv_id, "", &answer).await?;
         tracing::info!(job = %job.name, conv = %job.conv_id, answer = %crate::logging::truncate(&answer, 200), "cron 任务完成");
         Ok(())
     }
@@ -1740,7 +1746,7 @@ impl Runtime {
             .and_then(|v| v.get("notify").and_then(|b| b.as_bool()))
             .unwrap_or(false); // fail-closed
         if notify {
-            send_once(&self.api, &target, "", &reply, false).await?;
+            self.deliver(&target, "", &reply).await?;
             tracing::info!(target = %target, "heartbeat 通知已投递");
         } else {
             tracing::debug!(reason = %crate::logging::truncate(&reply, 120), "heartbeat 判定无需通知");
@@ -2225,6 +2231,18 @@ fn unanswered_user_messages(
 #[cfg(test)]
 mod interrupt_tests {
     use super::*;
+
+    /// `[qq] msg_format` 的判定是纯函数，所有出站文本共用它。
+    #[test]
+    fn markdown_flag_follows_config() {
+        let mut cfg = crate::config::Config::default();
+        cfg.qq.msg_format = "plain".into();
+        assert!(!markdown_enabled(&cfg));
+        cfg.qq.msg_format = "MarkDown".into();
+        assert!(markdown_enabled(&cfg), "大小写不敏感");
+        cfg.qq.msg_format = String::new();
+        assert!(!markdown_enabled(&cfg), "空值=纯文本");
+    }
 
     fn push(db: &Arc<Db>, conv: &str, role: &str, content: &str, ts: i64) {
         db.lock()

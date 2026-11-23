@@ -82,6 +82,9 @@ minibot config reload     # 让运行中的进程立刻重读（平时 2s 内自
 
 **热重载分区**（改完是否要重启，日志会直接告诉你）：
 
+- `qq.msg_format` 覆盖**全部**非按钮出站文本：对话正文、附件失败提示、断电中断回执、
+  `cron` 定时任务结果、`heartbeat` 通知、白名单拒绝提示、`ack_message` 回执；
+  按钮卡片（工具确认）固定 markdown。改这项不用重启，下一条消息即生效。
 - 立即生效：`qq.allow_from / ack_message / msg_format / media_dir`、`guard.admin_openids / rate_limit_per_min`、`agent.max_parallel_nodes / heartbeat_minutes`、`memory.*`（除 `db_path`）
 - 需 `minibot restart`：`qq.app_id / app_secret / sandbox / intents / heartbeat_ms`、`llm.*`、`[[mcp]]`、`agent.max_subagents / max_read_concurrency`、`memory.db_path`、`guard.shell_allow_dirs`、`guard.shell_allow_files`
 
