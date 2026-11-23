@@ -250,6 +250,12 @@ pub struct LogCfg {
     /// 每个流最多保留多少个按天文件（映射 `max_log_files`）。
     #[serde(default = "d_log_keep_days")]
     pub keep_days: usize,
+    /// 超过这么多天的按天文件自动压成 `.gz`（0=不压缩）。
+    #[serde(default = "d_log_gz_after")]
+    pub gz_after_days: u64,
+    /// 同 target 同级别 WARN/ERROR 的折叠窗口（秒，0=关闭折叠）。
+    #[serde(default = "d_log_dedupe")]
+    pub dedupe_window_secs: u64,
     /// 按流覆盖级别：main / qq / llm / agent / cron。
     #[serde(default = "d_log_streams")]
     pub streams: std::collections::BTreeMap<String, String>,
@@ -276,6 +282,14 @@ fn d_log_error_level() -> String {
 
 fn d_log_keep_days() -> usize {
     14
+}
+
+fn d_log_gz_after() -> u64 {
+    3
+}
+
+fn d_log_dedupe() -> u64 {
+    60
 }
 
 /// 默认按流级别：本 crate 各模块沿用历史的 `minibot=debug`，cron 只留 info。
@@ -744,6 +758,18 @@ fn apply_env_overrides(cfg: &mut Config, issues: &mut Vec<ConfigIssue>) {
         issues,
     );
     set_num(
+        &mut cfg.log.gz_after_days,
+        "MINIBOT_LOG_GZ_AFTER_DAYS",
+        "log.gz_after_days",
+        issues,
+    );
+    set_num(
+        &mut cfg.log.dedupe_window_secs,
+        "MINIBOT_LOG_DEDUPE_SECS",
+        "log.dedupe_window_secs",
+        issues,
+    );
+    set_num(
         &mut cfg.guard.rate_limit_per_min,
         "MINIBOT_RATE_LIMIT",
         "guard.rate_limit_per_min",
@@ -795,6 +821,21 @@ impl Config {
                     format!("级别写法非法：{level:?}"),
                 ));
             }
+        }
+        if self.log.gz_after_days > 0 && self.log.gz_after_days >= self.log.keep_days as u64 {
+            issues.push(ConfigIssue::warn(
+                "log.gz_after_days",
+                format!(
+                    "压缩阈值 {} 天不小于保留期 {} 天，旧文件会在压缩前先被删掉",
+                    self.log.gz_after_days, self.log.keep_days
+                ),
+            ));
+        }
+        if self.log.dedupe_window_secs > 3600 {
+            issues.push(ConfigIssue::warn(
+                "log.dedupe_window_secs",
+                "折叠窗口超过 1 小时，告警容易被压太久看不到",
+            ));
         }
         if !self.log.split && !self.log.streams.is_empty() {
             issues.push(ConfigIssue::warn(
@@ -1269,6 +1310,8 @@ mod tests {
         let cfg = Config::default();
         assert!(cfg.log.split);
         assert_eq!(cfg.log.keep_days, 14);
+        assert_eq!(cfg.log.gz_after_days, 3);
+        assert_eq!(cfg.log.dedupe_window_secs, 60);
         assert_eq!(cfg.log.level, "info");
         assert_eq!(cfg.log.error_level, "warn");
         assert_eq!(cfg.log.streams.get("qq").map(String::as_str), Some("debug"));

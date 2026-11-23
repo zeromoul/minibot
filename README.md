@@ -253,7 +253,10 @@ minibot logs --stream all -n 100   # 按时间戳归并当日各流（不支持 
 ```
 
 - **级别**：`[log] level` 作全局地板（`RUST_LOG` 写成裸级别时以其为准）；`[log.streams]` 按流覆盖，默认 `main/qq/llm/agent=debug`、`cron=info`；`[log].error_level` 决定 `error.log` 门槛（默认 `warn`）。
-- **保留**：`[log].keep_days`（默认 14）映射滚动文件的 `max_log_files`，启动时自动删超期文件。
+- **保留与归档**：`[log].keep_days`（默认 14）映射滚动文件的 `max_log_files`；`[log].gz_after_days`（默认 3）天后未压缩的按天文件每小时自动压成 `.gz`（读历史：`gzip -dc <home>/logs/qq.log.2026-11-10.gz | less`）。
+- **告警折叠**：`[log].dedupe_window_secs`（默认 60，0=关闭）内同一 `target + 级别` 的 WARN/ERROR 只写首条，其余计数；每 30s 由 `minibot::dedup` 在主日志里汇总一条「折叠了 N 条」。心跳/重连这类噪声不再刷屏，且 `error.log` 与各流各自一致折叠。
+- **级别可热改**：改 `[log].level` / `[log.streams].<流>` 或折叠窗口，2s 内生效（不用重启）——热重载日志里会写「配置已热重载：立即生效 [log.streams.qq]」。
+- **没改级别却看不到某行**：先看该流的级别（`[log.streams]` 默认 main/qq/llm/agent=debug、cron=info），再看是否被折叠（`minibot logs --stream main | grep dedup`）。
 - **逃生门**：`[log] split = false` 回到单文件 `minibot.log`，一行配置即可回滚（此时按流级别不生效，`config check` 会给警告）。
 - **后台模式**：只装文件层（stdout 已落 `minibot.out.log`），panic 经 hook 落 `minibot.log` 与 `error.log`。
 - **持久化排查数据**：`route_log`/`cost_ledger`/`tool_calls`/`audit` 表（`sqlite3 <home>/minibot.db "select * from audit order by ts desc limit 20"`）。

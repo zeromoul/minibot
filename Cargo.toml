@@ -24,6 +24,7 @@ base64 = "0.22"
 rand = "0.8"
 qrcode = { version = "0.14", default-features = false }
 rpassword = "7.5.5"
+flate2 = "1"
 
 [profile.release]
 opt-level = 2

@@ -251,6 +251,8 @@ pub fn spawn_watcher(hot: Arc<HotCfg>) -> tokio::task::JoinHandle<()> {
                     hot: changed,
                     restart,
                 } => {
+                    // 日志级别/折叠窗口跟着热改（换 subscriber 做不到，改的是运行时值）
+                    crate::logging::refresh(&hot.get());
                     info!(
                         "配置已热重载：立即生效 [{}]",
                         if changed.is_empty() {

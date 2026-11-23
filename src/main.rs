@@ -621,6 +621,8 @@ async fn run_foreground(cfg_path: String) {
     // 1.9) 热配置：之后所有读取都走 hot.get()，文件改动 2s 内自动生效
     let hot = HotCfg::new((*cfg).clone(), Path::new(&cfg_path).to_path_buf());
     let _watcher = minibot::hotcfg::spawn_watcher(hot.clone());
+    // 日志折叠汇总 + 旧文件 gzip 归档
+    minibot::logging::start_background_tasks(hot.clone());
     info!(path = %cfg_path, "配置热重载已启用（冷区字段改动会提示重启）");
 
     // 2) 存储（WAL 单写者）
