@@ -195,6 +195,26 @@ cargo test --lib --release && cargo build --release
 - **cron**：对 bot 说「每天早上 9 点提醒我…」→ 模型调 `cron_create`（支持 `at` 一次性 / `every` 间隔 / `cron` 表达式），到点自动执行并把结果回投原会话。管理：`cron_list` / `cron_pause` / `cron_resume` / `cron_delete` / `cron_run`（跨会话操作需 admin，`heartbeat` 任务受保护）。停机错过的任务不补跑。
 - **heartbeat**：编辑工作目录下 `HEARTBEAT.md` 的 `## Active Tasks` 段写下巡检任务（间隔 `[agent] heartbeat_minutes`，默认 30 分钟）。bot 定期读取并执行，结果先经「值得通知」评估（fail-closed），只有值得打扰你的才推送到最近活跃会话——监控类用 heartbeat（只报异常），提醒类用 cron（到点必发）。
 
+## 断电与崩溃恢复
+
+| 资产 | 断电后果 | 谁负责恢复 |
+|---|---|---|
+| `minibot.db`（WAL + `synchronous=FULL`） | 已提交事务不丢；未提交整体回滚，结构完好 | SQLite 打开时自动回放/丢弃半截事务 |
+| 正在生成的回复 | 丢失，用户收不到 | 启动自愈：检测「用户消息在库、助手没回」→ 发一条回执提示重发（24h 内、最多 3 个会话，落一条 assistant 记录防重复打扰） |
+| 子 Agent 任务 | 停在 `Running/Dispatched` | 启动即 `reap_orphans`（`LEASE_TTL=30s`）→ 标 `Orphaned`，不自动续跑 |
+| cron 任务 | 停机期间到点 | 启动后按 `next_run_ms<=now` **补跑一次**，然后从当前时间推进 |
+| `run/minibot.json` | 原子替换（temp + rename），无删除窗口 | `start` 幂等重建；`status` 最坏只说「未运行」 |
+| `run/minibot.lock` | 残留 | 锁内 PID 已死 → 回收重试 |
+| 登录自启 | — | Windows 启动文件夹 VBS / `~/.config/systemd/user/minibot.service`（含 `Restart=on-failure`） |
+
+断电后自检三行：
+
+```bash
+python -c "import sqlite3;print(sqlite3.connect(r'$HOME/.minibot/minibot.db').execute('PRAGMA integrity_check').fetchone()[0])"   # 期望 ok
+minibot status                                                                                                                    # 期望 pid + 配置/日志路径
+grep -E "reap_orphans|RESUMED|从未收到心跳 ACK" "$HOME/.minibot/logs/minibot.log.$(date -u +%F)" | tail -5
+```
+
 ## 日志排错
 
 - 双写：console + `logs/minibot.log.YYYY-MM-DD`（按天滚动，无 ANSI，带时间/目标/行号；后台模式只写文件）。

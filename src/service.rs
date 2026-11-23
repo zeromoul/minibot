@@ -238,7 +238,8 @@ fn write_state(state: &State) -> std::io::Result<()> {
     let tmp = run_dir().join(format!("minibot.json.{}.tmp", std::process::id()));
     fs::write(&tmp, text)?;
     let dest = state_path();
-    let _ = fs::remove_file(&dest);
+    // 直接 rename 覆盖：std::fs::rename 在 Windows/POSIX 都是 replace-existing。
+    // 先 remove_file 会造出「旧文件已删、新文件未就位」的断电窗口，状态文件会整个消失。
     fs::rename(&tmp, &dest)?;
     Ok(())
 }

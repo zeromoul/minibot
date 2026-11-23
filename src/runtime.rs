@@ -1183,6 +1183,39 @@ impl Runtime {
         Ok(())
     }
 
+    /// 启动自愈：上一次进程是被强杀/断电带走的，用户消息已经落库但没有助手回复。
+    /// 对这类「半截对话」发一条回执，避免用户以为被无视；随后落一条 assistant 记录，
+    /// 保证同一条消息不会在每次重启时重复打扰。最多处理 3 个会话。
+    pub async fn notify_interrupted(self: Arc<Self>) {
+        let cutoff = Db::now_ms() - 24 * 3600 * 1000;
+        let rows = match unanswered_user_messages(&self.db, cutoff, 3) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("中断回执查询失败: {e}");
+                return;
+            }
+        };
+        for (conv_id, content) in rows {
+            if !(conv_id.starts_with("c2c:") || conv_id.starts_with("group:")) {
+                continue;
+            }
+            let preview: String = content.chars().take(40).collect();
+            let text = format!(
+                "⚠️ 上次处理被中断（进程异常退出/断电），这条消息没跑完：{preview}\n需要重新处理就把它再发一遍。"
+            );
+            match self.send_text(&conv_id, "", &text).await {
+                Ok(_) => info!(conv = %conv_id, "已发送中断回执"),
+                Err(e) => warn!("中断回执发送失败({conv_id}): {e}"),
+            }
+            let _ = self.append_short_term(
+                &conv_id,
+                "assistant",
+                "（系统：上次处理被中断，已提示用户重发）",
+                "",
+            );
+        }
+    }
+
     /// 纯文本发送：单聊长文本流式优先（带按钮时跳过流式），失败回退分段重试。
     async fn send_text(&self, conv_id: &str, msg_id: &str, seg: &str) -> AppResult<()> {
         if let Some(target) = conv_id.strip_prefix("c2c:")
@@ -2015,5 +2048,71 @@ mod reply_json_tests {
         assert_eq!(sniff_file_type("b.mp4"), 2);
         assert_eq!(sniff_file_type("c.silk"), 3);
         assert_eq!(sniff_file_type("d.pdf"), 4);
+    }
+}
+
+/// 查出「最后一条用户消息之后没有任何助手回复」的会话（断电/强杀留下的半截对话）。
+/// 纯函数：cutoff 之前的历史不算，limit 限制打扰面，按时间倒序。
+fn unanswered_user_messages(
+    db: &Arc<Db>,
+    cutoff_ms: i64,
+    limit: i64,
+) -> Result<Vec<(String, String)>, AppError> {
+    let conn = db.lock();
+    let mut st = conn
+        .prepare(
+            "SELECT u.conv_id, u.content FROM short_term_log u \
+             WHERE u.role='user' AND u.ts>?1 \
+               AND NOT EXISTS (SELECT 1 FROM short_term_log a \
+                               WHERE a.conv_id=u.conv_id AND a.role='assistant' AND a.ts>u.ts) \
+             ORDER BY u.ts DESC LIMIT ?2",
+        )
+        .map_err(AppError::db)?;
+    let rows = st
+        .query_map(rusqlite::params![cutoff_ms, limit], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(AppError::db)?;
+    Ok(rows.filter_map(Result::ok).collect::<Vec<_>>())
+}
+
+#[cfg(test)]
+mod interrupt_tests {
+    use super::*;
+
+    fn push(db: &Arc<Db>, conv: &str, role: &str, content: &str, ts: i64) {
+        db.lock()
+            .execute(
+                "INSERT INTO short_term_log(conv_id, role, content, msg_id, ts) VALUES(?1,?2,?3,'',?4)",
+                rusqlite::params![conv, role, content, ts],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn only_unanswered_user_messages_are_reported() {
+        let (_p, db) = crate::testutil::tmp_db("interrupt");
+        let now = Db::now_ms();
+        // 已回复的对话：不该被报
+        push(&db, "c2c:answered", "user", "旧问题", now - 3000);
+        push(&db, "c2c:answered", "assistant", "旧回答", now - 2000);
+        // 半截对话：用户问了、助手没回
+        push(&db, "c2c:cut", "user", "断电时的问题", now - 1000);
+        // 太老的不算
+        push(&db, "c2c:stale", "user", "很久以前", now - 48 * 3600 * 1000);
+
+        let got = unanswered_user_messages(&db, now - 24 * 3600 * 1000, 3).unwrap();
+        let convs: Vec<&str> = got.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(convs, vec!["c2c:cut"]);
+    }
+
+    #[test]
+    fn limit_caps_the_number_of_conversations() {
+        let (_p, db) = crate::testutil::tmp_db("interrupt-limit");
+        let now = Db::now_ms();
+        for i in 0..5 {
+            push(&db, &format!("c2c:{i}"), "user", "hi", now - i * 10);
+        }
+        assert_eq!(unanswered_user_messages(&db, 0, 3).unwrap().len(), 3);
     }
 }

@@ -419,35 +419,24 @@ mod cron_tests {
             )
             .unwrap();
         assert!(store.due(now).iter().all(|j| j.id != future.id));
-        // 到点返回
+        // 到点返回（at 设在未来 60s，再按该时刻之后查询）
+        let due_at = now + 60_000;
         let duejob = store
             .create(
                 "到点",
                 "group:g1",
                 "u1",
                 "at",
-                Some(now - 1),
+                Some(due_at),
                 None,
                 None,
                 "hi",
             )
-            .unwrap_or_else(|_| {
-                store
-                    .create(
-                        "到点",
-                        "group:g1",
-                        "u1",
-                        "at",
-                        Some(now + 5),
-                        None,
-                        None,
-                        "hi",
-                    )
-                    .unwrap()
-            });
+            .expect("一次性任务必须能建（at 设在未来）");
+        // at 用未来 60s 判定「到点」，避免 now+5 被测试耗时吃掉的偶发抖动
         assert_eq!(
             store
-                .due(now + 10)
+                .due(due_at + 1)
                 .iter()
                 .filter(|j| j.id == duejob.id)
                 .count(),

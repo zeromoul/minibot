@@ -628,6 +628,9 @@ async fn run_foreground(cfg_path: String) {
         sup,
     ));
 
+    // 5.45) 启动自愈：上次被强杀/断电时有「用户消息已落库、助手没回」的半截对话 → 发回执
+    tokio::spawn(rt.clone().notify_interrupted());
+
     // 5.5) 子 Agent worker 循环 ×N 并行实例（N=[agent].max_subagents，各自拉自己信箱）
     for i in 1..=cfg.agent.max_subagents.max(1) {
         tokio::spawn(rt.clone().subagent_worker_loop(format!("worker-{i}")));

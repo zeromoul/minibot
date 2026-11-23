@@ -14,7 +14,10 @@ pub fn open(path: &Path) -> AppResult<Db> {
     let conn = Connection::open(path).map_err(AppError::Db)?;
     conn.busy_timeout(std::time::Duration::from_millis(5000))?;
     conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+        // synchronous=FULL：断电/掉电时每次提交都 fsync，至少不丢已确认的写入。
+        // NORMAL 在 WAL 下允许「最近若干事务随 OS 缓存一起蒸发」（结构仍完好）。
+        // minibot 写入量低（一次对话几条写），FULL 的额外 1-5ms 完全可接受。
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
     )?;
     let db = Db {
         conn: Mutex::new(conn),
@@ -224,5 +227,27 @@ CREATE TABLE IF NOT EXISTS context_state (
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durability_pragmas_are_applied() {
+        let p = crate::testutil::tmp_path("durability").with_extension("db");
+        let db = open(&p).unwrap();
+        let sync: i64 = db
+            .lock()
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        let mode: String = db
+            .lock()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        // 2 = FULL：断电也不丢已提交事务；wal = 崩溃可回放的日志模式
+        assert_eq!(sync, 2, "synchronous 必须是 FULL");
+        assert_eq!(mode.to_lowercase(), "wal");
     }
 }
