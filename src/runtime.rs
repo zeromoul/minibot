@@ -107,6 +107,8 @@ const APPROVAL_FREE_TOOLS: &[&str] = &[
     "recall",
     // 给用户发东西：send_file 是模型主动发附件/图片/语音的唯一工具入口
     "send_file",
+    // send_media 的 QQ 工具入口（若将来注册为独立工具，同样免审批）
+    "send_media",
 ];
 
 /// 角色 → allowlist：admin（guard.admin_openids 白名单）拿全集（空 override 语义）；
@@ -1595,6 +1597,10 @@ mod confirm_gate_tests {
         assert!(
             APPROVAL_FREE_TOOLS.contains(&"send_file"),
             "给用户发文件/图片应免审批"
+        );
+        assert!(
+            APPROVAL_FREE_TOOLS.contains(&"send_media"),
+            "给用户发媒体应免审批"
         );
         assert!(APPROVAL_FREE_TOOLS.contains(&"read_agent_inbox"));
         assert!(APPROVAL_FREE_TOOLS.contains(&"cron_list"));
