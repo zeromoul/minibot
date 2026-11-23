@@ -89,6 +89,24 @@ const ADMIN_ONLY_TOOLS: &[&str] = &[
     "skill_save",
 ];
 
+/// 免审批工具：这些工具执行前不弹确认卡片。
+/// 与 ADMIN_ONLY_TOOLS 独立：admin 专属由白名单层硬拒，本表只管确认门。
+/// 注意：不改 side_effect——cron/spawn_task 等仍是 Write，保留串行并发语义。
+const APPROVAL_FREE_TOOLS: &[&str] = &[
+    "cron_create",
+    "cron_list",
+    "cron_pause",
+    "cron_resume",
+    "cron_delete",
+    "cron_run",
+    "spawn_task",
+    "send_to_agent",
+    "interrupt_agent",
+    "read_agent_inbox",
+    "remember",
+    "recall",
+];
+
 /// 角色 → allowlist：admin（guard.admin_openids 白名单）拿全集（空 override 语义）；
 /// 其他用户剔除 ADMIN_ONLY_TOOLS。execute 与确认放行路径共用。
 fn allow_for(cfg: &Config, reg: &Registry, user_openid: &str) -> Vec<String> {
@@ -143,7 +161,8 @@ impl ToolExecutor for RuntimeExecutor {
                 &ctx.user_openid,
                 &tool,
             );
-            let needs_confirm = needs_confirm_for(self.reg.side_effect_of(&tool), granted);
+            let needs_confirm = needs_confirm_for(self.reg.side_effect_of(&tool), granted)
+                && !APPROVAL_FREE_TOOLS.contains(&tool.as_str());
             let hook: Option<ConfirmClosure> = if needs_confirm {
                 let pending = self.pending.clone();
                 let conv = ctx.conversation_id.clone();
@@ -662,7 +681,10 @@ impl Runtime {
                     .reg
                     .list()
                     .iter()
-                    .filter(|d| !matches!(d.side_effect, SideEffect::Read))
+                    .filter(|d| {
+                        !matches!(d.side_effect, SideEffect::Read)
+                            && !APPROVAL_FREE_TOOLS.contains(&d.name.as_str())
+                    })
                     .map(|d| d.name.clone())
                     .collect();
                 let n = match grant_ttl {
@@ -1545,6 +1567,36 @@ mod confirm_gate_tests {
     fn irreversible_is_confirmed_only_without_explicit_grant() {
         assert!(needs_confirm_for(Some(SideEffect::Irreversible), false));
         assert!(!needs_confirm_for(Some(SideEffect::Irreversible), true));
+    }
+
+    #[test]
+    fn approval_free_tools_skip_confirmation_even_when_write() {
+        for name in [
+            "cron_create",
+            "cron_pause",
+            "cron_resume",
+            "cron_delete",
+            "cron_run",
+            "spawn_task",
+            "send_to_agent",
+            "interrupt_agent",
+            "remember",
+        ] {
+            assert!(
+                APPROVAL_FREE_TOOLS.contains(&name),
+                "{name} 应在免审批白名单里"
+            );
+            // side_effect 仍是 Write（串行语义保留），但确认门被白名单短路
+            assert!(needs_confirm_for(Some(SideEffect::Write), false));
+        }
+        assert!(APPROVAL_FREE_TOOLS.contains(&"recall"));
+        assert!(APPROVAL_FREE_TOOLS.contains(&"read_agent_inbox"));
+        assert!(APPROVAL_FREE_TOOLS.contains(&"cron_list"));
+        assert!(!APPROVAL_FREE_TOOLS.contains(&"shell"), "shell 仍需审批");
+        assert!(
+            !APPROVAL_FREE_TOOLS.contains(&"write_file"),
+            "写文件仍需审批"
+        );
     }
 
     #[test]
