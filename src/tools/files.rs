@@ -88,7 +88,7 @@ impl FsRoots {
         }
         let canonical = probe
             .canonicalize()
-            .map_err(|e| AppError::ParamError(format!("路径不可解析 {joined:?}: {e}")))?;
+            .map_err(|e| AppError::io_ctx(format!("路径不可解析 {joined:?}"), e))?;
         Ok((canonical, need_create))
     }
 
@@ -240,8 +240,8 @@ pub async fn read_file(roots: &FsRoots, db: Option<&Arc<Db>>, args: Value) -> Ap
         .and_then(Value::as_str)
         .ok_or_else(|| AppError::ParamError("缺少 path".into()))?;
     let p = escalate_or_err(roots, db, &args, path)?;
-    let content = std::fs::read_to_string(&p)
-        .map_err(|e| AppError::ParamError(format!("读取失败 {p:?}: {e}")))?;
+    let content =
+        std::fs::read_to_string(&p).map_err(|e| AppError::io_ctx(format!("读取失败 {p:?}"), e))?;
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1);
     let limit = args
         .get("limit")
@@ -278,11 +278,10 @@ pub async fn write_file(roots: &FsRoots, db: Option<&Arc<Db>>, args: Value) -> A
     }
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir)
-            .map_err(|e| AppError::ParamError(format!("建目录失败 {dir:?}: {e}")))?;
+            .map_err(|e| AppError::io_ctx(format!("建目录失败 {dir:?}"), e))?;
     }
     let bytes = content.len();
-    std::fs::write(&p, content)
-        .map_err(|e| AppError::ParamError(format!("写入失败 {p:?}: {e}")))?;
+    std::fs::write(&p, content).map_err(|e| AppError::io_ctx(format!("写入失败 {p:?}"), e))?;
     Ok(json!({
         "path": p.display().to_string(),
         "bytes": bytes,
@@ -307,8 +306,8 @@ pub async fn edit_file(roots: &FsRoots, db: Option<&Arc<Db>>, args: Value) -> Ap
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let p = escalate_or_err(roots, db, &args, path)?;
-    let text = std::fs::read_to_string(&p)
-        .map_err(|e| AppError::ParamError(format!("读取失败 {p:?}: {e}")))?;
+    let text =
+        std::fs::read_to_string(&p).map_err(|e| AppError::io_ctx(format!("读取失败 {p:?}"), e))?;
     let (updated, count) =
         apply_edit(&text, old, new, replace_all).map_err(AppError::ParamError)?;
     let bak = p.with_extension(format!(
@@ -317,10 +316,8 @@ pub async fn edit_file(roots: &FsRoots, db: Option<&Arc<Db>>, args: Value) -> Ap
             .map(|e| format!("{}.", e.to_string_lossy()))
             .unwrap_or_default()
     ));
-    std::fs::write(&bak, &text)
-        .map_err(|e| AppError::ParamError(format!("备份失败 {bak:?}: {e}")))?;
-    std::fs::write(&p, &updated)
-        .map_err(|e| AppError::ParamError(format!("写回失败 {p:?}: {e}")))?;
+    std::fs::write(&bak, &text).map_err(|e| AppError::io_ctx(format!("备份失败 {bak:?}"), e))?;
+    std::fs::write(&p, &updated).map_err(|e| AppError::io_ctx(format!("写回失败 {p:?}"), e))?;
     Ok(json!({
         "path": p.display().to_string(),
         "replacements": count,
@@ -333,8 +330,8 @@ pub async fn edit_file(roots: &FsRoots, db: Option<&Arc<Db>>, args: Value) -> Ap
 pub async fn list_dir(roots: &FsRoots, db: Option<&Arc<Db>>, args: Value) -> AppResult<Value> {
     let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
     let p = escalate_or_err(roots, db, &args, raw)?;
-    let entries = std::fs::read_dir(&p)
-        .map_err(|e| AppError::ParamError(format!("列目录失败 {p:?}: {e}")))?;
+    let entries =
+        std::fs::read_dir(&p).map_err(|e| AppError::io_ctx(format!("列目录失败 {p:?}"), e))?;
     let mut items: Vec<Value> = Vec::new();
     for e in entries.flatten() {
         if items.len() >= LIST_MAX_ENTRIES {

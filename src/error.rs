@@ -56,6 +56,13 @@ impl AppError {
         AppError::Io(std::io::Error::other(msg.to_string()))
     }
 
+    /// 带上下文的 IO 错误：**保留原始 ErrorKind**（NotFound / IsADirectory / PermissionDenied …），
+    /// 让上层 normalize_tool_error 能按 code 区分运行时 IO 故障与参数错误。
+    pub fn io_ctx(ctx: impl std::fmt::Display, e: std::io::Error) -> AppError {
+        let kind = e.kind();
+        AppError::Io(std::io::Error::new(kind, format!("{ctx}: {e}")))
+    }
+
     pub fn is_recoverable(&self) -> bool {
         !matches!(self, AppError::Fatal(_) | AppError::BudgetExhausted(_))
     }
@@ -73,4 +80,24 @@ impl AppError {
 
 pub fn other<E: std::fmt::Display>(e: E) -> AppError {
     AppError::Fatal(e.to_string())
+}
+
+#[cfg(test)]
+mod io_ctx_tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn io_ctx_preserves_error_kind_and_context() {
+        let src = std::io::Error::new(ErrorKind::NotFound, "No such file or directory");
+        let e = AppError::io_ctx("读取失败 /tmp/x", src);
+        match e {
+            AppError::Io(io) => {
+                assert_eq!(io.kind(), ErrorKind::NotFound);
+                assert!(io.to_string().contains("读取失败 /tmp/x"));
+                assert!(io.to_string().contains("No such file"));
+            }
+            other => panic!("期望 AppError::Io，得到 {other:?}"),
+        }
+    }
 }

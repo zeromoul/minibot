@@ -546,6 +546,10 @@ fn normalize_tool_error(e: AppError, tool: &str) -> AppError {
     }
     let code = match &e {
         AppError::ParamError(_) => "E_PARAM",
+        // IO 故障单列：NotFound → E_NOT_FOUND，其余（IsADirectory / PermissionDenied /
+        // 磁盘满 …）→ E_IO。程序化判断不再把「文件不存在」误当「参数写错」。
+        AppError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => "E_NOT_FOUND",
+        AppError::Io(_) => "E_IO",
         AppError::GuardDeny(_) => "E_GUARD",
         AppError::Timeout(_) => "E_TIMEOUT",
         AppError::Mcp(_) => "E_MCP",
@@ -571,6 +575,37 @@ mod error_normalization_tests {
             matches!(&out, AppError::GuardDeny(msg) if msg.contains("路径越界")),
             "越界必须保留 GuardDeny，否则 runtime 的 AWAIT_CONFIRM:file_access 分支是死代码"
         );
+    }
+
+    #[test]
+    fn io_errors_are_not_mislabeled_as_param_errors() {
+        let not_found = AppError::io_ctx(
+            "读取失败 /tmp/nope",
+            std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory"),
+        );
+        let out = normalize_tool_error(not_found, "read_file");
+        assert!(
+            matches!(&out, AppError::ToolError(s) if s.contains("E_NOT_FOUND")),
+            "{out:?}"
+        );
+
+        let io_err = AppError::io_ctx(
+            "读取失败 /tmp/adir",
+            std::io::Error::new(std::io::ErrorKind::IsADirectory, "Is a directory"),
+        );
+        let out = normalize_tool_error(io_err, "read_file");
+        assert!(
+            matches!(&out, AppError::ToolError(s) if s.contains("E_IO")),
+            "{out:?}"
+        );
+        assert!(
+            !out.to_string().contains("E_PARAM"),
+            "IO 错误不能混入 E_PARAM"
+        );
+
+        let param = AppError::ParamError("缺少 path".into());
+        let out = normalize_tool_error(param, "read_file");
+        assert!(matches!(&out, AppError::ToolError(s) if s.contains("E_PARAM")));
     }
 
     #[test]
