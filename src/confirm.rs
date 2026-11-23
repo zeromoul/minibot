@@ -136,6 +136,33 @@ impl ConfirmGrants {
         self.grant_with_ttl(conv, user, tool, 0);
     }
 
+    /// 批量永久授权（`grant all`）：返回实际写入条数。
+    pub fn grant_many(&self, conv: &str, user: &str, tools: &[String]) -> usize {
+        for t in tools {
+            self.grant(conv, user, t);
+        }
+        tools.len()
+    }
+
+    /// 授权清单：`(工具, 是否永久)`；会话级按剩余时间排序在前。
+    pub fn list_grants(&self, conv: &str, user: &str) -> Vec<(String, bool)> {
+        let now = crate::store::db::Db::now_ms();
+        let conn = self.db.lock();
+        let mut st = match conn.prepare(
+            "SELECT tool, expires_at FROM grants \
+             WHERE conv_id=?1 AND user_id=?2 AND (expires_at=0 OR expires_at>?3) \
+             ORDER BY expires_at ASC, tool ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = st.query_map(rusqlite::params![conv, user, now], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? == 0))
+        });
+        rows.map(|r| r.filter_map(|x| x.ok()).collect())
+            .unwrap_or_default()
+    }
+
     /// 会话级授权：`ttl_ms` 后自动失效（0 = 永久）。
     pub fn grant_with_ttl(&self, conv: &str, user: &str, tool: &str, ttl_ms: i64) {
         let now = crate::store::db::Db::now_ms();
@@ -356,6 +383,23 @@ mod tests {
 #[cfg(test)]
 mod grant_scope_tests {
     use super::*;
+
+    /// `grant all` 批量写入；`grants` 清单能区分永久与会话级，且过期项不出现。
+    #[test]
+    fn grant_many_and_list_grants() {
+        let (_p, db) = crate::testutil::tmp_db("grant-list");
+        let g = ConfirmGrants::new(db);
+        let names = vec!["shell".to_string(), "mcp_gh_".to_string()];
+        assert_eq!(g.grant_many("c2c:u", "u1", &names), 2);
+        g.grant_with_ttl("c2c:u", "u1", "browser", 1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let listed = g.list_grants("c2c:u", "u1");
+        assert_eq!(
+            listed,
+            vec![("mcp_gh_".to_string(), true), ("shell".to_string(), true)]
+        );
+        assert!(g.is_granted("c2c:u", "u1", "mcp_gh_search"));
+    }
 
     #[test]
     fn prefix_grant_covers_server_tools_but_not_others() {

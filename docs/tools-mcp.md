@@ -102,10 +102,15 @@ Planner 层同层并发：DAG 中依赖全部就绪的节点一批 ≤`MAX_PARAL
 
 ```
 grant mcp_gh                  整台服务器永久放行（规范化为前缀 mcp_gh_）
-grant session mcp_gh_         会话级，1 小时自动失效
-grant mcp_gh_delete_issue     单个工具
+grant mcp_gh_delete_issue     单个工具永久放行
+grant all                     全部需确认工具一次永久放行（Irreversible 仍逐次确认）
+grant session mcp_gh_         会话级，1 小时自动失效（`grant session all` 同理）
+grants / 授权列表              看当前授权清单（标出永久 vs 会话级）
 revoke mcp_gh / revoke all    撤销（含前缀批量撤销）
 ```
+
+永久授权落在 SQLite `grants` 表（`expires_at = 0`），重启后依然有效，
+按 `conv_id + user_id` 隔离——别人不会继承你的授权。
 
 确认卡片对 MCP 工具会多出一个「➕ 允许整台服务器」按钮，回调数据 `grant mcp_<server>_`。
 

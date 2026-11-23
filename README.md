@@ -94,7 +94,7 @@ minibot config reload     # 让运行中的进程立刻重读（平时 2s 内自
 | 硬边界不重试 | 越界错误带「换路径、换工具或改参数重试都不会成功」，避免模型绕行 | `src/error.rs` `BOUNDARY_NOTE` |
 | 可撤销 | `revoke <tool>` / `revoke all` / `撤销` 撤销永久授权，回复给出条数 | `src/runtime.rs` 4.5 步 |
 | MCP 按注解分级 | `readOnlyHint` 免确认；`destructiveHint` 永远逐次确认（批量/前缀授权不覆盖）；`trust=read-only\|ask\|full`、`allow_tools`/`deny_tools` 在配置里一次定策略 | `src/tools/registry.rs` `plan_side_effect` |
-| 服务器级授权 | `grant mcp_<服务器>`（或卡片「➕ 允许整台服务器」）一次覆盖该服务器全部工具；`grant session <x>` 1 小时自动失效 | `src/confirm.rs` `is_granted` / `grant_with_ttl` |
+| 服务器级授权 | `grant mcp_<服务器>`（或卡片「➕ 允许整台服务器」）一次覆盖该服务器全部工具；`grant session <x>` 1 小时自动失效；`grant all` 一次放行全部需确认工具；`grants` 看清单 | `src/confirm.rs` `is_granted` / `grant_with_ttl` / `list_grants` |
 
 轮次快照随消息保留期清理（`msg_retention_days + 1` 天）。
 

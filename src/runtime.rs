@@ -567,6 +567,8 @@ impl Runtime {
         let lower = content.to_lowercase();
         if lower == "cancel"
             || lower == "取消"
+            || lower == "grants"
+            || lower == "授权列表"
             || lower == "revoke"
             || lower == "撤销"
             || lower.starts_with("confirm")
@@ -622,6 +624,62 @@ impl Runtime {
                 Some(rest) => (rest.trim().to_string(), Some(SESSION_GRANT_TTL_MS)),
                 None => (grant_raw, None),
             };
+            // `grant all` 一次永久允许全部需确认的工具；Irreversible 仍逐次确认（设计如此）
+            if grant_raw == "all" || grant_raw == "全部" {
+                let targets: Vec<String> = self
+                    .reg
+                    .list()
+                    .iter()
+                    .filter(|d| !matches!(d.side_effect, SideEffect::Read))
+                    .map(|d| d.name.clone())
+                    .collect();
+                let n = match grant_ttl {
+                    Some(ttl) => {
+                        for t in &targets {
+                            self.grants.grant_with_ttl(&conv_id, &user_openid, t, ttl);
+                        }
+                        targets.len()
+                    }
+                    None => self.grants.grant_many(&conv_id, &user_openid, &targets),
+                };
+                let scope = if grant_ttl.is_some() {
+                    "1 小时"
+                } else {
+                    "永久"
+                };
+                self.reply(
+                    &conv_id,
+                    &msg_id,
+                    &format!(
+                        "已{scope}允许 {n} 个工具（破坏性操作仍会每次确认，其余不再打扰）。\n列清单：`grants`；全部撤销：`revoke all`。"
+                    ),
+                )
+                .await?;
+                return Ok(());
+            }
+            // `grant list` / `grants` / `授权列表` 查看当前授权
+            if grant_raw == "list" || lower == "grants" || lower == "授权列表" {
+                let rows = self.grants.list_grants(&conv_id, &user_openid);
+                let text = if rows.is_empty() {
+                    "当前没有任何授权（全部工具执行前都会确认）。".to_string()
+                } else {
+                    let mut s = format!("当前授权 {} 条：\n", rows.len());
+                    for (t, permanent) in rows {
+                        s.push_str(&format!(
+                            "- `{t}` {}\n",
+                            if permanent {
+                                "（永久）"
+                            } else {
+                                "（会话级，到期自动失效）"
+                            }
+                        ));
+                    }
+                    s.push_str("\n撤销：`revoke <工具>`｜`revoke all`");
+                    s
+                };
+                self.reply(&conv_id, &msg_id, &text).await?;
+                return Ok(());
+            }
             if !grant_raw.is_empty() {
                 // `grant mcp_gh` → 服务器前缀 `mcp_gh_`（一次覆盖该服务器全部工具）
                 let tool = if grant_raw.starts_with("mcp_")
