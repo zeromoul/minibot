@@ -151,21 +151,43 @@ fn daily_log_path(stream: Stream) -> PathBuf {
     crate::logging::log_path(stream, &chrono::Utc::now().format("%Y-%m-%d").to_string())
 }
 
-/// 该流最新的日志文件：按日期目录倒序找第一个存在的 `logs/<YYYY-MM-DD>/<prefix>`。
+/// 该流最新的日志文件：在 `logs/<YYYY>/<MM>/<DD>/<prefix>` 里找日期最大且存在的那个。
 ///
-/// 目录名是零填充的 ISO 日期，字典序比较即时间序；跨零点时新目录一出现就自然切过去。
+/// 目录名是零填充数字，逐级排序即时间序；跨零点时新目录一出现就自然切过去。
 fn newest_log_file(stream: Stream) -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(log_dir())
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    dirs.sort();
-    for dir in dirs.iter().rev() {
-        let candidate = dir.join(stream.prefix());
-        if candidate.is_file() {
-            return Some(candidate);
+    fn subdirs(dir: &std::path::Path) -> Vec<PathBuf> {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut out: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        out.sort();
+        out
+    }
+    fn digits(p: &std::path::Path, len: usize) -> bool {
+        p.file_name()
+            .map(|n| {
+                let n = n.to_string_lossy();
+                n.len() == len && n.chars().all(|c| c.is_ascii_digit())
+            })
+            .unwrap_or(false)
+    }
+
+    for year in subdirs(&log_dir())
+        .into_iter()
+        .rev()
+        .filter(|p| digits(p, 4))
+    {
+        for month in subdirs(&year).into_iter().rev().filter(|p| digits(p, 2)) {
+            for day in subdirs(&month).into_iter().rev().filter(|p| digits(p, 2)) {
+                let candidate = day.join(stream.prefix());
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
         }
     }
     None
@@ -175,7 +197,7 @@ fn newest_log_file(stream: Stream) -> Option<PathBuf> {
 fn read_tail_of(stream: Stream, lines: usize) -> Result<String, String> {
     let Some(path) = newest_log_file(stream) else {
         return Err(format!(
-            "未找到日志文件（{}/YYYY-MM-DD/{}）",
+            "未找到日志文件（{}/YYYY/MM/DD/{}）",
             log_dir().display(),
             stream.prefix()
         ));
@@ -201,7 +223,7 @@ fn read_tail_all(lines: usize) -> Result<String, String> {
     }
     if merged.is_empty() {
         return Err(format!(
-            "未找到任何日志文件（{}/YYYY-MM-DD/<prefix>）",
+            "未找到任何日志文件（{}/YYYY/MM/DD/<prefix>）",
             log_dir().display()
         ));
     }

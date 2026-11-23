@@ -340,7 +340,7 @@ impl<S: tracing::Subscriber> Filter<S> for DedupFilter {
     }
 }
 
-/// 按天目录写入器：`logs/<YYYY-MM-DD>/<prefix>`，跨零点自动换目录。
+/// 按天目录写入器：`logs/<YYYY>/<MM>/<DD>/<prefix>`，跨零点自动换目录。
 ///
 /// `tracing_appender::rolling` 只能做到「同目录多文件」，做不到「一天一个目录」，
 /// 所以这里自己管文件句柄：每次写前比一次 UTC 日期，变了就重开文件（`append` 模式）。
@@ -367,11 +367,17 @@ impl DateDirWriter {
     }
 
     fn ensure(&mut self) -> std::io::Result<()> {
-        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let now = chrono::Utc::now();
+        let today = now.format("%Y-%m-%d").to_string();
         if self.date == today && self.file.is_some() {
             return Ok(());
         }
-        let dir = self.root.join(&today);
+        // 年/月/日 三级目录：`logs/2026/11/23/qq.log`
+        let dir = self
+            .root
+            .join(now.format("%Y").to_string())
+            .join(now.format("%m").to_string())
+            .join(now.format("%d").to_string());
         std::fs::create_dir_all(&dir)?;
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -553,10 +559,72 @@ pub fn compress_old_logs(cfg: &crate::config::Config) -> GzStats {
     )
 }
 
+/// 收集 `<root>/<YYYY>/<MM>/<DD>` 三层目录（升序）。非日期目录原样跳过。
+fn day_dirs(root: &Path) -> Vec<(chrono::NaiveDate, PathBuf)> {
+    fn subdirs(dir: &Path) -> Vec<(String, PathBuf)> {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, PathBuf)> = rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .filter_map(|p| {
+                let name = p.file_name()?.to_string_lossy().to_string();
+                Some((name, p))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+    let mut out = Vec::new();
+    for (y, ydir) in subdirs(root) {
+        if y.len() != 4 || !y.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        for (m, mdir) in subdirs(&ydir) {
+            if m.len() != 2 || !m.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            for (d, ddir) in subdirs(&mdir) {
+                if d.len() != 2 || !d.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                let (Ok(y), Ok(m), Ok(d)) = (y.parse::<i32>(), m.parse::<u32>(), d.parse::<u32>())
+                else {
+                    continue;
+                };
+                if let Some(date) = chrono::NaiveDate::from_ymd_opt(y, m, d) {
+                    out.push((date, ddir));
+                }
+            }
+        }
+    }
+    out.sort_by_key(|(d, _)| *d);
+    out
+}
+
+/// 删掉空的「月/年」父目录（日期目录被整删后不留空壳）。
+fn prune_empty_parents(day_dir: &Path) {
+    for parent in day_dir.ancestors().skip(1).take(2) {
+        let Ok(mut rd) = std::fs::read_dir(parent) else {
+            break;
+        };
+        if rd.next().is_some() {
+            break;
+        }
+        drop(rd);
+        if std::fs::remove_dir(parent).is_err() {
+            break;
+        }
+    }
+}
+
 /// 可测的核心：给定日志根目录、保留天数、归档阈值与"今天"。
 ///
-/// 目录布局是 `logs/<YYYY-MM-DD>/<prefix>`，所以归档单位是**日期目录**：
-/// 超 `keep_days` 的目录整个删掉；超 `gz_after_days` 的目录逐文件压成 `.gz`（保留目录）。
+/// 目录布局是 `logs/<YYYY>/<MM>/<DD>/<prefix>`，归档单位是**那一天**的目录：
+/// 超 `keep_days` 的那天目录整个删掉（并顺手清空的月/年目录）；
+/// `gz_after_days <= age < keep_days` 的目录内未压缩文件逐个压成 `.gz`（目录保留）。
 pub fn compress_in(
     root: &Path,
     keep_days: usize,
@@ -564,34 +632,22 @@ pub fn compress_in(
     today: chrono::NaiveDate,
 ) -> GzStats {
     let mut stats = GzStats::default();
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return stats;
-    };
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let Some(name) = dir.file_name().map(|n| n.to_string_lossy().to_string()) else {
-            continue;
-        };
-        let Ok(date) = chrono::NaiveDate::parse_from_str(&name, "%Y-%m-%d") else {
-            continue;
-        };
+    for (date, day_dir) in day_dirs(root) {
         let age = (today - date).num_days();
         if age < 0 {
             continue;
         }
-        // 1) 整个日期目录超期 → 一次删掉
+        // 1) 那一天超期 → 整个目录删掉
         if age >= keep_days as i64 {
-            if std::fs::remove_dir_all(&dir).is_ok() {
+            if std::fs::remove_dir_all(&day_dir).is_ok() {
                 stats.removed += 1;
+                prune_empty_parents(&day_dir);
             }
             continue;
         }
-        // 2) 目录到了归档年龄 → 里面的未压缩文件逐个压
+        // 2) 到了归档年龄 → 目录内未压缩文件逐个压
         if gz_after_days > 0 && age >= gz_after_days as i64 {
-            let Ok(files) = std::fs::read_dir(&dir) else {
+            let Ok(files) = std::fs::read_dir(&day_dir) else {
                 continue;
             };
             for f in files.flatten() {
@@ -659,9 +715,13 @@ pub fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// 日志文件绝对路径（`<home>/logs/<YYYY-MM-DD>/<prefix>`），供 CLI 与测试复用。
+/// 日志文件绝对路径（`<home>/logs/<YYYY>/<MM>/<DD>/<prefix>`），供 CLI 与测试复用。
 pub fn log_path(stream: Stream, date: &str) -> PathBuf {
-    crate::service::log_dir().join(date).join(stream.prefix())
+    let mut p = crate::service::log_dir();
+    for part in date.split('-') {
+        p = p.join(part);
+    }
+    p.join(stream.prefix())
 }
 
 #[cfg(test)]
@@ -732,8 +792,12 @@ mod tests {
         let mut w = DateDirWriter::at(root.clone(), Stream::Qq);
         w.write_all(b"hello\n").unwrap();
         w.flush().unwrap();
-        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
-        let path = root.join(&today).join(Stream::Qq.prefix());
+        let now = chrono::Utc::now();
+        let path = root
+            .join(now.format("%Y").to_string())
+            .join(now.format("%m").to_string())
+            .join(now.format("%d").to_string())
+            .join(Stream::Qq.prefix());
         assert!(path.is_file(), "应落在 {} 下", path.display());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\n");
         // 同一个写入器继续写：不重开文件、内容追加
@@ -753,28 +817,46 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join(name), body).unwrap();
         };
-        make("2026-11-22", "qq.log", "kept\n"); // age 1：留着
-        make("2026-11-10", "qq.log", "archive-me\n"); // age 13：压缩
-        make("2026-11-10", "agent.log", "archive-me-too\n"); // 同目录都要压
-        make("2026-11-01", "llm.log", "too-old\n"); // age 22：整目录删
+        make("2026/11/22", "qq.log", "kept\n"); // age 1：留着
+        make("2026/11/10", "qq.log", "archive-me\n"); // age 13：压缩
+        make("2026/11/10", "agent.log", "archive-me-too\n"); // 同目录都要压
+        make("2025/10/01", "llm.log", "too-old\n"); // 整目录删（跨年）
         std::fs::create_dir_all(root.join("not-a-date")).unwrap();
         std::fs::write(root.join("not-a-date").join("x.log"), "keep\n").unwrap();
 
         let stats = compress_in(&root, 14, 7, today);
         assert_eq!(stats.compressed, 2, "{stats:?}");
         assert_eq!(stats.removed, 1, "{stats:?}");
-        assert!(root.join("2026-11-22").join("qq.log").exists());
-        assert!(!root.join("2026-11-10").join("qq.log").exists());
-        assert!(root.join("2026-11-10").join("qq.log.gz").exists());
-        assert!(root.join("2026-11-10").join("agent.log.gz").exists());
-        assert!(!root.join("2026-11-01").exists());
+        assert!(root.join("2026/11/22/qq.log").exists());
+        assert!(!root.join("2026/11/10/qq.log").exists());
+        assert!(root.join("2026/11/10/qq.log.gz").exists());
+        assert!(root.join("2026/11/10/agent.log.gz").exists());
+        // 整目录删后，空的 2025/10 与 2025 被顺手清掉
+        assert!(!root.join("2025/10/01").exists());
+        assert!(!root.join("2025/10").exists());
+        assert!(!root.join("2025").exists());
         assert!(root.join("not-a-date").join("x.log").exists());
 
-        let gz = std::fs::read(root.join("2026-11-10").join("qq.log.gz")).unwrap();
+        let gz = std::fs::read(root.join("2026/11/10/qq.log.gz")).unwrap();
         let mut out = String::new();
         std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&gz[..]), &mut out)
             .unwrap();
         assert_eq!(out, "archive-me\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn day_dirs_ignore_non_date_directories() {
+        let root = crate::testutil::tmp_dir("logscan");
+        std::fs::create_dir_all(root.join("2026/11/23")).unwrap();
+        std::fs::create_dir_all(root.join("2026/13/01")).unwrap(); // 非法月份
+        std::fs::create_dir_all(root.join("tmp")).unwrap();
+        std::fs::create_dir_all(root.join("2026/11/xx")).unwrap();
+        let days: Vec<String> = day_dirs(&root)
+            .into_iter()
+            .map(|(d, _)| d.to_string())
+            .collect();
+        assert_eq!(days, vec!["2026-11-23".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

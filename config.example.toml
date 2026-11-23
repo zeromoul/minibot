@@ -154,7 +154,7 @@ sensitive_tools = []                                           # 额外要求二
 split = true
 level = "info"          # 全局级别（RUST_LOG 存在时以其为准）
 error_level = "warn"    # error.log 收录门槛：warn | error
-keep_days = 14          # 保留多少个日期目录（logs/<YYYY-MM-DD>/），超期整目录删
+keep_days = 14          # 保留多少天（logs/YYYY/MM/DD/），超期当天目录整个删
 gz_after_days = 3       # 超期目录内的文件逐小时压成 .log.gz（0=不压缩）
 dedupe_window_secs = 60 # 同 target 同级别 WARN/ERROR 折叠窗口（秒，0=关闭）
 
