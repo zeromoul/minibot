@@ -134,18 +134,16 @@ impl ToolExecutor for RuntimeExecutor {
             // dispatch 确认钩子返回 false 后以 AWAIT_CONFIRM 标记返回。
             // 永久授权命中（grants 表）→ 跳过钩子直接执行。
             // 只读（含 MCP readOnlyHint / allow_tools 命中）永不确认；
-            // 破坏性操作（destructiveHint）永不被历史授权跳过——批量/前缀授权
-            // 不得覆盖 Irreversible；其余 Write 命中授权即放行。
-            let needs_confirm = match self.reg.side_effect_of(&tool) {
-                Some(SideEffect::Read) | None => false,
-                Some(SideEffect::Irreversible) => true,
-                Some(SideEffect::Write) => !self.grants.is_granted_at(
-                    &ctx.msg_id,
-                    &ctx.conversation_id,
-                    &ctx.user_openid,
-                    &tool,
-                ),
-            };
+            // 其余（含 destructiveHint 标记的 Irreversible）命中显式授权
+            // （单工具 / 前缀 / 整台服务器 / grant all）即放行——
+            // 用户点过「永久允许」代表知情，破坏性操作不再每次弹卡。
+            let granted = self.grants.is_granted_at(
+                &ctx.msg_id,
+                &ctx.conversation_id,
+                &ctx.user_openid,
+                &tool,
+            );
+            let needs_confirm = needs_confirm_for(self.reg.side_effect_of(&tool), granted);
             let hook: Option<ConfirmClosure> = if needs_confirm {
                 let pending = self.pending.clone();
                 let conv = ctx.conversation_id.clone();
@@ -303,7 +301,7 @@ impl Runtime {
         let grants = Arc::new(ConfirmGrants::new(db.clone()));
 
         // MCP 服务器前缀快照：确认卡片据此给出「整台服务器一次允许」入口，
-        // 一台服务器几十个工具不必逐个点（前缀授权；Irreversible 仍逐次确认）。
+        // 一台服务器几十个工具不必逐个点（前缀授权覆盖 Write 与 Irreversible）。
         let mcp_prefixes = reg.mcp_prefix_snapshot();
         let confirm_sender: ConfirmSender = {
             let api = api.clone();
@@ -629,7 +627,7 @@ impl Runtime {
                 Some(rest) => (rest.trim().to_string(), Some(SESSION_GRANT_TTL_MS)),
                 None => (grant_raw, None),
             };
-            // `grant all` 一次永久允许全部需确认的工具；Irreversible 仍逐次确认（设计如此）
+            // `grant all` 一次永久允许全部需确认的工具（含破坏性工具）。
             if grant_raw == "all" || grant_raw == "全部" {
                 let targets: Vec<String> = self
                     .reg
@@ -656,7 +654,7 @@ impl Runtime {
                     &conv_id,
                     &msg_id,
                     &format!(
-                        "已{scope}允许 {n} 个工具（破坏性操作仍会每次确认，其余不再打扰）。\n列清单：`grants`；全部撤销：`revoke all`。"
+                        "已{scope}允许 {n} 个工具（含破坏性工具，之后不再打扰）。\n列清单：`grants`；全部撤销：`revoke all`。"
                     ),
                 )
                 .await?;
@@ -1432,6 +1430,34 @@ impl Runtime {
 
 /// 回复协议说明（注入 system prompt；JSON 示例不能直接写在 format! 模板里，故用常量）。
 const REPLY_PROTOCOL: &str = "最终回复直接输出纯文本正文（不要 JSON、不要任何包裹标记或前后缀说明）。需要把文件/图片发给用户时，先调用 send_file 工具发送附件，再输出正文；没有附件就不调用任何工具。";
+
+/// 是否需要弹确认卡片：Read/None 永不；Write/Irreversible 命中显式授权即放行。
+/// 抽成纯函数便于回归——破坏性工具（Irreversible）在显式授权后也必须不再弹卡。
+fn needs_confirm_for(side_effect: Option<SideEffect>, granted: bool) -> bool {
+    match side_effect {
+        Some(SideEffect::Read) | None => false,
+        Some(SideEffect::Write) | Some(SideEffect::Irreversible) => !granted,
+    }
+}
+
+#[cfg(test)]
+mod confirm_gate_tests {
+    use super::*;
+
+    #[test]
+    fn irreversible_is_confirmed_only_without_explicit_grant() {
+        assert!(needs_confirm_for(Some(SideEffect::Irreversible), false));
+        assert!(!needs_confirm_for(Some(SideEffect::Irreversible), true));
+    }
+
+    #[test]
+    fn read_and_write_keep_existing_semantics() {
+        assert!(!needs_confirm_for(Some(SideEffect::Read), false));
+        assert!(!needs_confirm_for(None, false));
+        assert!(needs_confirm_for(Some(SideEffect::Write), false));
+        assert!(!needs_confirm_for(Some(SideEffect::Write), true));
+    }
+}
 
 /// `[qq] msg_format` 是否要求 markdown 消息（`msg_type=2`，正文放 markdown.content）。
 fn markdown_enabled(cfg: &crate::config::Config) -> bool {

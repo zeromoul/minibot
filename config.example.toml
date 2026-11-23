@@ -145,7 +145,7 @@ cron = "info"
 # MCP 服务器接入（可选，多个 [[mcp]] 块）
 #
 # trust 决定弹窗多少：
-#   "ask"       默认。按工具注解分级：readOnlyHint → 免确认；destructiveHint → 每次都要码
+#   "ask"       默认。按工具注解分级：readOnlyHint → 免确认；destructiveHint → 首次确认，grant 后放行
 #   "read-only" 只注册只读工具，写工具直接不注册（最省心，适合公共服务器）
 #   "full"      全部免确认（零弹窗；只建议本机 / 自建服务器）
 #
