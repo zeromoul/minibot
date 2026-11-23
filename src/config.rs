@@ -244,6 +244,20 @@ pub struct McpServerCfg {
     pub url: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
+    /// 授权策略：read-only（只放行只读工具）/ ask（首次确认，可批量授权）/ full（零确认）。
+    #[serde(default = "d_trust")]
+    pub trust: String,
+    /// 预授权白名单（免确认；支持尾部 `*` 前缀匹配）。
+    #[serde(default)]
+    pub allow_tools: Vec<String>,
+    /// 拒绝名单（优先于 allow 与任何 grant；支持尾部 `*`）。
+    #[serde(default)]
+    pub deny_tools: Vec<String>,
+}
+
+/// MCP 授权策略默认值：首次确认（保守但不烦人）。
+fn d_trust() -> String {
+    "ask".into()
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -853,6 +867,33 @@ impl Config {
         let mut names = std::collections::HashSet::new();
         for (idx, s) in self.mcp.iter().enumerate() {
             let base = format!("mcp[{idx}]");
+            if !matches!(s.trust.as_str(), "read-only" | "ask" | "full") {
+                issues.push(ConfigIssue::error(
+                    format!("{base}.trust"),
+                    format!("必须是 read-only / ask / full 之一：{}", s.trust),
+                ));
+            } else if s.trust == "full" {
+                issues.push(ConfigIssue::warn(
+                    format!("{base}.trust"),
+                    format!(
+                        "{} 是零确认模式，全部工具直接执行（只建议本机/自建服务器）",
+                        s.name
+                    ),
+                ));
+            }
+            for (kind, list) in [
+                ("allow_tools", &s.allow_tools),
+                ("deny_tools", &s.deny_tools),
+            ] {
+                for (i, pat) in list.iter().enumerate() {
+                    if pat.trim().is_empty() {
+                        issues.push(ConfigIssue::warn(
+                            format!("{base}.{kind}[{i}]"),
+                            "空字符串（已忽略）",
+                        ));
+                    }
+                }
+            }
             if s.name.trim().is_empty() {
                 issues.push(ConfigIssue::error(format!("{base}.name"), "为空"));
             } else if !names.insert(s.name.clone()) {

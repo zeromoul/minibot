@@ -16,6 +16,18 @@ pub const IO_TIMEOUT_MS: u64 = 30_000;
 pub const STDIO_KILL_GRACE_MS: u64 = 3000;
 pub const MAX_TOOLS_PAGES: usize = 16;
 
+/// MCP 规范的 tool annotations。第三方可能谎报，只用于「自动分级放宽」，
+/// 不当作信任凭据；destructiveHint 只用于收紧（永不批量放行）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpAnnotations {
+    #[serde(default, rename = "readOnlyHint")]
+    pub read_only_hint: bool,
+    #[serde(default, rename = "destructiveHint")]
+    pub destructive_hint: bool,
+    #[serde(default, rename = "openWorldHint")]
+    pub open_world_hint: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpToolDef {
     pub name: String,
@@ -23,6 +35,8 @@ pub struct McpToolDef {
     pub description: String,
     #[serde(rename = "inputSchema", default)]
     pub input_schema: Value,
+    #[serde(default)]
+    pub annotations: Option<McpAnnotations>,
 }
 
 #[derive(Serialize)]

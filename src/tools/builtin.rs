@@ -857,9 +857,21 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
             let mut c = client.lock().await;
             match c.list_tools().await {
                 Ok(tools) => {
-                    let n =
-                        reg.register_mcp_tools(&server, &tools, Some(cfg.agent.tool_timeout_secs))?;
-                    tracing::info!("MCP[{server}] 注册 {n} 个工具");
+                    // 授权策略来自 [[mcp]]：trust 决定默认严格度，allow/deny 名单
+                    // 允许「配置即预授权」，避免每台服务器几十个工具逐个审批。
+                    let srv = cfg.mcp.iter().find(|m| m.name == server);
+                    let policy = crate::tools::registry::McpPolicy {
+                        trust: srv.map(|s| s.trust.as_str()).unwrap_or("ask"),
+                        allow: srv.map(|s| s.allow_tools.as_slice()).unwrap_or(&[]),
+                        deny: srv.map(|s| s.deny_tools.as_slice()).unwrap_or(&[]),
+                    };
+                    let n = reg.register_mcp_tools(
+                        &server,
+                        &tools,
+                        Some(cfg.agent.tool_timeout_secs),
+                        &policy,
+                    )?;
+                    tracing::info!("MCP[{server}] 注册 {n} 个工具（trust={}）", policy.trust);
                 }
                 Err(e) => {
                     tracing::warn!("MCP[{server}] tools/list 失败: {e}（跳过，不影响主流程）")

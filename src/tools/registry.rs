@@ -23,25 +23,31 @@ use std::time::{Duration, Instant};
 /// `[a-zA-Z0-9_-]{1,64}` —— 原始 `mcp:<server>:<tool>` 里的冒号会被
 /// 服务端直接拒绝。规则：非 `[a-zA-Z0-9_-]` 折叠为单个 `_`，前缀
 /// `mcp_`；名字超 64 截断并追加 sha1 前 8 位消撞（nanobot 同款策略）。
+/// 非 `[a-zA-Z0-9]` 折叠为单个 `_`（OpenAI function name 只允许 `[a-zA-Z0-9_-]`）。
+fn fold_name(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_us = false;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_us = false;
+        } else if !prev_us {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+/// 某服务器的工具名前缀 `mcp_<fold(server)>_`（前缀授权与反向归属都用它）。
+pub fn mcp_prefix_for(server: &str) -> String {
+    format!("mcp_{}_", fold_name(server))
+}
+
 pub fn sanitize_mcp_tool_name(server: &str, tool: &str) -> String {
     use sha1::{Digest, Sha1};
 
-    fn fold(s: &str) -> String {
-        let mut out = String::with_capacity(s.len());
-        let mut prev_us = false;
-        for ch in s.chars() {
-            if ch.is_ascii_alphanumeric() {
-                out.push(ch);
-                prev_us = false;
-            } else if !prev_us {
-                out.push('_');
-                prev_us = true;
-            }
-        }
-        out.trim_matches('_').to_string()
-    }
-
-    let mut name = format!("mcp_{}_{}", fold(server), fold(tool));
+    let mut name = format!("mcp_{}_{}", fold_name(server), fold_name(tool));
     if name.len() > 64 {
         let mut h = Sha1::new();
         h.update(name.as_bytes());
@@ -53,6 +59,146 @@ pub fn sanitize_mcp_tool_name(server: &str, tool: &str) -> String {
         name.push_str(&hex[..8]);
     }
     name
+}
+
+/// MCP 授权策略（来自 `[[mcp]]` 的 trust / allow_tools / deny_tools）。
+pub struct McpPolicy<'a> {
+    pub trust: &'a str,
+    pub allow: &'a [String],
+    pub deny: &'a [String],
+}
+
+/// 名单匹配：精确相等，或 `prefix*` 前缀匹配；完整名与原始名任一命中即算命中。
+fn matches_any(patterns: &[String], full: &str, raw: &str) -> bool {
+    patterns.iter().any(|p| {
+        let p = p.trim();
+        if p.is_empty() {
+            return false;
+        }
+        if let Some(pre) = p.strip_suffix('*') {
+            full.starts_with(pre) || raw.starts_with(pre)
+        } else {
+            full == p || raw == p
+        }
+    })
+}
+
+/// MCP 工具的分级决策：`Some(副作用)` = 注册该工具，`None` = 按策略跳过。
+///
+/// 判定顺序（先命中先决定）：
+/// 1. `deny_tools`
+/// 2. `trust=read-only`
+/// 3. `trust=full`
+/// 4. `readOnlyHint`
+/// 5. `destructiveHint`
+/// 6. `allow_tools`
+/// 7. 默认 Write（首次确认）
+///
+/// `destructiveHint` 只用于收紧：Irreversible 永不参与批量/前缀授权。
+pub fn plan_side_effect(
+    policy: &McpPolicy<'_>,
+    full_name: &str,
+    raw_name: &str,
+    ann: Option<&crate::tools::mcp::McpAnnotations>,
+) -> Option<SideEffect> {
+    if matches_any(policy.deny, full_name, raw_name) {
+        return None;
+    }
+    let read_only = ann.map(|a| a.read_only_hint).unwrap_or(false);
+    if policy.trust == "read-only" {
+        return read_only.then_some(SideEffect::Read);
+    }
+    if policy.trust == "full" {
+        return Some(SideEffect::Read);
+    }
+    if read_only {
+        return Some(SideEffect::Read);
+    }
+    if ann.map(|a| a.destructive_hint).unwrap_or(false) {
+        return Some(SideEffect::Irreversible);
+    }
+    if matches_any(policy.allow, full_name, raw_name) {
+        return Some(SideEffect::Read);
+    }
+    Some(SideEffect::Write)
+}
+
+#[cfg(test)]
+mod mcp_policy_tests {
+    use super::*;
+    use crate::tools::mcp::McpAnnotations;
+
+    fn pol<'a>(trust: &'a str, allow: &'a [String], deny: &'a [String]) -> McpPolicy<'a> {
+        McpPolicy { trust, allow, deny }
+    }
+
+    #[test]
+    fn read_only_hint_skips_confirmation() {
+        let a = McpAnnotations {
+            read_only_hint: true,
+            ..Default::default()
+        };
+        let p = pol("ask", &[], &[]);
+        assert_eq!(
+            plan_side_effect(&p, "mcp_gh_search", "search", Some(&a)),
+            Some(SideEffect::Read)
+        );
+    }
+
+    #[test]
+    fn destructive_hint_is_irreversible_and_never_batched() {
+        let a = McpAnnotations {
+            destructive_hint: true,
+            ..Default::default()
+        };
+        let p = pol("ask", &[], &[]);
+        assert_eq!(
+            plan_side_effect(&p, "mcp_gh_delete", "delete", Some(&a)),
+            Some(SideEffect::Irreversible)
+        );
+    }
+
+    #[test]
+    fn deny_beats_everything_including_trust_full() {
+        let deny = vec!["delete_*".to_string()];
+        let p = pol("full", &[], &deny);
+        assert_eq!(
+            plan_side_effect(&p, "mcp_gh_delete_repo", "delete_repo", None),
+            None
+        );
+    }
+
+    #[test]
+    fn trust_read_only_drops_write_tools() {
+        let p = pol("read-only", &[], &[]);
+        assert_eq!(plan_side_effect(&p, "mcp_gh_list", "list", None), None);
+        let a = McpAnnotations {
+            read_only_hint: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_side_effect(&p, "mcp_gh_list", "list", Some(&a)),
+            Some(SideEffect::Read)
+        );
+    }
+
+    #[test]
+    fn allow_list_pre_authorizes_by_prefix() {
+        let allow = vec!["search".to_string(), "mcp_gh_list*".to_string()];
+        let p = pol("ask", &allow, &[]);
+        assert_eq!(
+            plan_side_effect(&p, "mcp_gh_search", "search", None),
+            Some(SideEffect::Read)
+        );
+        assert_eq!(
+            plan_side_effect(&p, "mcp_gh_list_issues", "list_issues", None),
+            Some(SideEffect::Read)
+        );
+        assert_eq!(
+            plan_side_effect(&p, "mcp_gh_create", "create", None),
+            Some(SideEffect::Write)
+        );
+    }
 }
 
 pub const WRITE_SERIAL_GATE: &str = "write";
@@ -98,6 +244,8 @@ impl ToolDef {
 pub struct Registry {
     tools: HashMap<String, Box<dyn Tool>>,
     defs: HashMap<String, ToolDef>,
+    /// MCP 服务器前缀索引：(prefix, server)，用于 `grant mcp_<server>_` 与反向归属。
+    mcp_prefixes: Vec<(String, String)>,
     pub guard: Guard,
     write_gate: tokio::sync::Mutex<()>,
     read_permits: Arc<tokio::sync::Semaphore>,
@@ -109,6 +257,7 @@ impl Registry {
         Self {
             tools: HashMap::new(),
             defs: HashMap::new(),
+            mcp_prefixes: Vec::new(),
             guard: Guard::new(),
             write_gate: tokio::sync::Mutex::new(()),
             read_permits: Arc::new(tokio::sync::Semaphore::new(max_read_concurrency.max(1))),
@@ -134,9 +283,22 @@ impl Registry {
         server: &str,
         tools: &[crate::tools::mcp::McpToolDef],
         timeout_secs: Option<u64>,
+        policy: &McpPolicy<'_>,
     ) -> AppResult<usize> {
+        let prefix = mcp_prefix_for(server);
+        if !self.mcp_prefixes.iter().any(|(p, _)| *p == prefix) {
+            self.mcp_prefixes.push((prefix.clone(), server.to_string()));
+        }
+        let mut registered = 0usize;
+        let mut skipped = 0usize;
         for t in tools {
             let name = sanitize_mcp_tool_name(server, &t.name);
+            let Some(side_effect) =
+                plan_side_effect(policy, &name, &t.name, t.annotations.as_ref())
+            else {
+                skipped += 1;
+                continue;
+            };
             if self.tools.contains_key(&name) {
                 return Err(AppError::Config(format!("工具重名: {name}")));
             }
@@ -149,12 +311,13 @@ impl Registry {
                 name: name.clone(),
                 description: t.description.clone(),
                 input_schema: schema,
-                side_effect: SideEffect::Write, // 外部工具保守按 Write（串行+闸门）
+                side_effect,
                 timeout_secs,
             };
             self.defs.insert(name.clone(), def);
             let srv = server.to_string();
             let tname = t.name.clone();
+            registered += 1;
             self.tools.insert(
                 name,
                 Box::new(crate::tools::builtin::SimpleTool(move |args| {
@@ -166,7 +329,41 @@ impl Registry {
                 })),
             );
         }
-        Ok(tools.len())
+        if skipped > 0 {
+            tracing::info!(
+                "MCP[{server}] 按策略跳过 {skipped} 个工具（trust={} deny={:?}）",
+                policy.trust,
+                policy.deny
+            );
+        }
+        Ok(registered)
+    }
+
+    /// 工具归属的 MCP 服务器（最长前缀匹配；非 MCP 工具 → None）。
+    pub fn mcp_server_of(&self, tool: &str) -> Option<String> {
+        self.mcp_prefixes
+            .iter()
+            .filter(|(p, _)| tool.starts_with(p))
+            .max_by_key(|(p, _)| p.len())
+            .map(|(_, s)| s.clone())
+    }
+
+    /// 某服务器对应的授权前缀 `mcp_<server>_`。
+    pub fn mcp_prefix_of_server(&self, server: &str) -> String {
+        mcp_prefix_for(server)
+    }
+
+    /// 前缀 → 服务器名（`grant mcp_gh` 规范化成 `mcp_gh_` 时校验用）。
+    pub fn mcp_server_for_prefix(&self, prefix: &str) -> Option<String> {
+        self.mcp_prefixes
+            .iter()
+            .find(|(p, _)| p == prefix)
+            .map(|(_, s)| s.clone())
+    }
+
+    /// 前缀索引快照（确认卡片里判断「这个工具属于哪台服务器」用）。
+    pub fn mcp_prefix_snapshot(&self) -> Vec<(String, String)> {
+        self.mcp_prefixes.clone()
     }
 
     pub fn list(&self) -> Vec<&ToolDef> {

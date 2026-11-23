@@ -80,6 +80,51 @@ Planner 层同层并发：DAG 中依赖全部就绪的节点一批 ≤`MAX_PARAL
 | `[CONFIRM_HOOK]` | agent 层注入的确认回调；IM 场景回推会话等待用户 yes/no |
 | `[TOOL_TIMEOUT]` | `ToolDef.timeout_secs` 或回落 `agent.tool_timeout_secs`（默认 30s） |
 
+## 授权与确认（MCP 减负）
+
+一台 MCP 服务器常带几十个工具，逐个点「永久允许」会撞上 QQ 被动回复 5 条/消息的配额。
+现在的判定链按顺序短路（`src/tools/registry.rs` `plan_side_effect`）：
+
+| 顺序 | 条件 | 结果 |
+|---|---|---|
+| 1 | `deny_tools` 命中（精确或 `prefix*`） | 不注册该工具 |
+| 2 | `trust = "read-only"` 且工具带写语义 | 不注册 |
+| 3 | `trust = "full"` | `Read`（零确认） |
+| 4 | `annotations.readOnlyHint = true` | `Read` |
+| 5 | `annotations.destructiveHint = true` | `Irreversible`（**每次**确认，任何授权都不跳过） |
+| 6 | `allow_tools` 命中 | `Read`（配置即预授权） |
+| 7 | 其余 | `Write`（首次确认后可 `grant`） |
+
+注解由第三方服务器自报，只用于放宽分级——恶意服务器谎报 `readOnlyHint` 等价于它自己被信任，
+所以默认 `trust = "ask"`，不要给不明来源的服务器 `full`。
+
+回复里的授权命令（无需管理员权限，按 `conv|user` 隔离）：
+
+```
+grant mcp_gh                  整台服务器永久放行（规范化为前缀 mcp_gh_）
+grant session mcp_gh_         会话级，1 小时自动失效
+grant mcp_gh_delete_issue     单个工具
+revoke mcp_gh / revoke all    撤销（含前缀批量撤销）
+```
+
+确认卡片对 MCP 工具会多出一个「➕ 允许整台服务器」按钮，回调数据 `grant mcp_<server>_`。
+
+### 存储与迁移
+
+- `grants` 表新增 `expires_at INTEGER NOT NULL DEFAULT 0`（0 = 永久，>0 = 到期毫秒）；
+  老库由 `Db::alter_add_column` 幂等补列（`duplicate column` 视为已存在）。
+- 前缀授权 = 行内 `tool` 以 `_` 结尾，`is_granted` 用 `instr(?3, tool) = 1` 前缀匹配。
+- 轮次快照（`turn_grants`）优先于实时授权：入站消息入队时钉住当时的永久授权，
+  之后 `revoke` 不追溯正在跑的这一轮。
+
+### 验证
+
+```bash
+cargo test --lib tools::registry::mcp_policy_tests   # 5 passed：分级/deny 优先/前缀预授权
+cargo test --lib confirm                             # 10 passed：前缀/过期/永久/快照
+minibot config check -c config.example.toml          # trust 三值合法；非法值报 [错误] mcp[0].trust
+```
+
 ## 执行与验证
 
 ```bash

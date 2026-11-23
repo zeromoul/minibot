@@ -93,8 +93,13 @@ minibot config reload     # 让运行中的进程立刻重读（平时 2s 内自
 | 权限随消息快照 | 入站消息入队时把当时有效的永久授权钉在 `msg_id`（`turn_grants` 表），之后 `revoke` / 新 `grant` 不追溯本轮 | `src/confirm.rs` `snapshot_turn` / `is_granted_at` |
 | 硬边界不重试 | 越界错误带「换路径、换工具或改参数重试都不会成功」，避免模型绕行 | `src/error.rs` `BOUNDARY_NOTE` |
 | 可撤销 | `revoke <tool>` / `revoke all` / `撤销` 撤销永久授权，回复给出条数 | `src/runtime.rs` 4.5 步 |
+| MCP 按注解分级 | `readOnlyHint` 免确认；`destructiveHint` 永远逐次确认（批量/前缀授权不覆盖）；`trust=read-only\|ask\|full`、`allow_tools`/`deny_tools` 在配置里一次定策略 | `src/tools/registry.rs` `plan_side_effect` |
+| 服务器级授权 | `grant mcp_<服务器>`（或卡片「➕ 允许整台服务器」）一次覆盖该服务器全部工具；`grant session <x>` 1 小时自动失效 | `src/confirm.rs` `is_granted` / `grant_with_ttl` |
 
 轮次快照随消息保留期清理（`msg_retention_days + 1` 天）。
+
+**MCP 授权语法（回复即可）**：`grant mcp_gh` 整台服务器永久放行｜`grant session mcp_gh_` 会话级（1h）｜
+`grant <完整工具名>` 单个｜`revoke mcp_gh` / `revoke all` 撤销。一台 40 个工具的服务器现在最多弹一次卡片。
 
 这些值是装配期固化进 TokenManager / LlmClient / Embedder / Registry / Db 的，热换会半新半旧——所以只提示、不硬改。
 

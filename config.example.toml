@@ -91,6 +91,30 @@ admin_openids = []                                             # 可用 shell / 
 rate_limit_per_min = 20                                        # 每用户每分钟回复上限
 sensitive_tools = []                                           # 额外要求二次确认的工具名
 
+# ─── MCP 服务器（可选）─────────────────────────────────────────────
+# 每个 [[mcp]] 一块；工具名自动变成 mcp_<服务器>_<工具>（小写、非字母数字转 _）。
+# trust 决定「一次接一台服务器要弹几次确认」：
+#   read-only  只注册只读工具（readOnlyHint=true），写工具直接不注册 —— 最省事
+#   ask        默认：只读工具免确认，写工具按需确认，破坏性工具每次确认
+#   full       全部零确认（等价 Read）—— 只建议本机/自建服务器
+# allow_tools 命中即预授权（免确认，支持 `prefix*`）；deny_tools 优先于一切，命中的工具直接不注册。
+# 注解（readOnlyHint/destructiveHint）由第三方服务器自报，只用于放宽分级，不当作信任凭据。
+#
+# [[mcp]]
+# name = "gh"                      # 服务器名，进入工具名前缀
+# transport = "stdio"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-github"]
+# trust = "ask"
+# allow_tools = ["list_*", "get_*"]
+# deny_tools = ["delete_repository", "force_push*"]
+#
+# [[mcp]]
+# name = "kb"
+# transport = "http"
+# url = "http://127.0.0.1:7801/mcp"
+# trust = "read-only"
+
 # ── 环境变量覆盖清单（前缀 MINIBOT_）───────────────────────────────
 #   MINIBOT_QQ_APPID / MINIBOT_QQ_APPSECRET / MINIBOT_QQ_SANDBOX / MINIBOT_QQ_INTENTS
 #   MINIBOT_QQ_ALLOW_FROM（逗号分隔）/ MINIBOT_QQ_MSG_FORMAT / MINIBOT_QQ_MEDIA_DIR

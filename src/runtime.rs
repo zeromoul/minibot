@@ -36,6 +36,9 @@ use crate::tools::registry::{Registry, SideEffect};
 use rusqlite::params;
 
 const WINDOW_TOKEN_BUDGET: usize = 4000;
+
+/// `grant session <工具|前缀>` 的默认有效期：1 小时（过期自动失效，无需 revoke）。
+const SESSION_GRANT_TTL_MS: i64 = 60 * 60 * 1000;
 /// 直答工具预算耗尽时的收尾提示（nanobot `BUDGET_EXHAUSTED_FINALIZATION_PROMPT` 同款）。
 /// 关键：这次请求不带工具（tools=[]），物理上不允许模型再"请求工具"，只能基于已有证据作答。
 const BUDGET_EXHAUSTED_FINALIZE_PROMPT: &str = "本轮工具调用预算已用尽。仅根据以上对话与工具结果，\
@@ -129,17 +132,19 @@ impl ToolExecutor for RuntimeExecutor {
             // Write/Irreversible 工具 → 注册待确认项 + 发 QQ 确认卡片；
             // dispatch 确认钩子返回 false 后以 AWAIT_CONFIRM 标记返回。
             // 永久授权命中（grants 表）→ 跳过钩子直接执行。
-            let needs_confirm = self
-                .reg
-                .side_effect_of(&tool)
-                .map(|s| s != SideEffect::Read)
-                .unwrap_or(false)
-                && !self.grants.is_granted_at(
+            // 只读（含 MCP readOnlyHint / allow_tools 命中）永不确认；
+            // 破坏性操作（destructiveHint）永不被历史授权跳过——批量/前缀授权
+            // 不得覆盖 Irreversible；其余 Write 命中授权即放行。
+            let needs_confirm = match self.reg.side_effect_of(&tool) {
+                Some(SideEffect::Read) | None => false,
+                Some(SideEffect::Irreversible) => true,
+                Some(SideEffect::Write) => !self.grants.is_granted_at(
                     &ctx.msg_id,
                     &ctx.conversation_id,
                     &ctx.user_openid,
                     &tool,
-                );
+                ),
+            };
             let hook: Option<ConfirmClosure> = if needs_confirm {
                 let pending = self.pending.clone();
                 let conv = ctx.conversation_id.clone();
@@ -291,16 +296,42 @@ impl Runtime {
         let pending = Arc::new(PendingConfirms::new());
         let grants = Arc::new(ConfirmGrants::new(db.clone()));
 
+        // MCP 服务器前缀快照：确认卡片据此给出「整台服务器一次允许」入口，
+        // 一台服务器几十个工具不必逐个点（前缀授权；Irreversible 仍逐次确认）。
+        let mcp_prefixes = reg.mcp_prefix_snapshot();
         let confirm_sender: ConfirmSender = {
             let api = api.clone();
+            let mcp_prefixes = mcp_prefixes.clone();
             Arc::new(move |conv, msg_id, tool, token| {
                 let api = api.clone();
+                let mcp_prefixes = mcp_prefixes.clone();
                 Box::pin(async move {
-                    let text = format!(
-                        "⚠️ 工具 {tool} 需要你确认后才会执行：\n回复「confirm {token}」执行，回复「grant {tool}」永久允许，回复「cancel」取消（1 小时内有效）"
-                    );
-                    // 确认卡片：一行执行/拒绝 + 一行永久允许；按钮回调数据走
-                    // INTERACTION_CREATE → 虚拟文本消息 → 4.5 步短路链。
+                    let server_prefix = mcp_prefixes
+                        .iter()
+                        .filter(|(p, _)| tool.starts_with(p))
+                        .max_by_key(|(p, _)| p.len())
+                        .map(|(p, _)| p.clone());
+                    let text = match &server_prefix {
+                        Some(p) => format!(
+                            "⚠️ 工具 {tool} 需要确认（属于 {p}* 服务器）：\n回复「confirm {token}」执行一次｜「grant {p}」一次允许这台服务器的全部工具｜「cancel」取消（1 小时内有效）"
+                        ),
+                        None => format!(
+                            "⚠️ 工具 {tool} 需要你确认后才会执行：\n回复「confirm {token}」执行，回复「grant {tool}」永久允许，回复「cancel」取消（1 小时内有效）"
+                        ),
+                    };
+                    // 按钮回调数据走 INTERACTION_CREATE → 虚拟文本消息 → 4.5 步短路链。
+                    let mut grant_buttons = vec![serde_json::json!({
+                        "id": "btn_grant",
+                        "render_data": {"label": format!("➕ 永久允许 {tool}"), "visited_label": "已永久允许", "style": 0},
+                        "action": {"type": 2, "permission": {"type": 2}, "data": format!("grant {tool}"), "unsupport_tips": "请回复 grant"}
+                    })];
+                    if let Some(p) = &server_prefix {
+                        grant_buttons.push(serde_json::json!({
+                            "id": "btn_grant_srv",
+                            "render_data": {"label": "➕ 允许整台服务器", "visited_label": "已允许整台", "style": 0},
+                            "action": {"type": 2, "permission": {"type": 2}, "data": format!("grant {p}"), "unsupport_tips": "请回复 grant"}
+                        }));
+                    }
                     let kb = serde_json::json!({
                         "content": {"rows": [
                             {"buttons": [
@@ -309,10 +340,7 @@ impl Runtime {
                                 {"id": "btn_cancel", "render_data": {"label": "⛔ 取消", "visited_label": "已取消", "style": 0},
                                  "action": {"type": 2, "permission": {"type": 2}, "data": "cancel", "unsupport_tips": "请回复 cancel"}}
                             ]},
-                            {"buttons": [
-                                {"id": "btn_grant", "render_data": {"label": format!("➕ 永久允许 {tool}"), "visited_label": "已永久允许", "style": 0},
-                                 "action": {"type": 2, "permission": {"type": 2}, "data": format!("grant {tool}"), "unsupport_tips": "请回复 grant"}}
-                            ]}
+                            {"buttons": grant_buttons}
                         ]}
                     });
                     let _ = send_with_keyboard(&api, &conv, &msg_id, &text, true, Some(&kb)).await;
@@ -583,19 +611,41 @@ impl Runtime {
             }
             // 永久授权：grant <tool>（容忍无空格/多空格，如 grantshell）——
             // 写 grants 表 + 放行当前待确认项
-            let grant_tool = lower
+            // 工具名含下划线；服务器前缀以 `_` 结尾；`grant session <x>` 为会话级授权
+            let grant_raw = lower
                 .strip_prefix("grant ")
                 .or_else(|| lower.strip_prefix("grant"))
-                .map(|s| s.trim_matches(|c: char| !c.is_alphanumeric()))
-                .unwrap_or("");
-            if !grant_tool.is_empty() {
-                let tool = grant_tool;
-                self.grants.grant(&conv_id, &user_openid, tool);
+                .map(|s| s.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '*')))
+                .unwrap_or("")
+                .to_string();
+            let (grant_raw, grant_ttl) = match grant_raw.strip_prefix("session ") {
+                Some(rest) => (rest.trim().to_string(), Some(SESSION_GRANT_TTL_MS)),
+                None => (grant_raw, None),
+            };
+            if !grant_raw.is_empty() {
+                // `grant mcp_gh` → 服务器前缀 `mcp_gh_`（一次覆盖该服务器全部工具）
+                let tool = if grant_raw.starts_with("mcp_")
+                    && !grant_raw.ends_with('_')
+                    && self
+                        .reg
+                        .mcp_server_for_prefix(&format!("{grant_raw}_"))
+                        .is_some()
+                {
+                    format!("{grant_raw}_")
+                } else {
+                    grant_raw
+                };
+                match grant_ttl {
+                    Some(ttl) => self
+                        .grants
+                        .grant_with_ttl(&conv_id, &user_openid, &tool, ttl),
+                    None => self.grants.grant(&conv_id, &user_openid, &tool),
+                }
                 // 顺带放行当前待确认项（同工具时直接执行，不同工具只登记授权）
                 let approved = self
                     .pending
                     .peek(&conv_id, &user_openid, now)
-                    .filter(|(t, _)| t == tool)
+                    .filter(|(t, _)| t == &tool)
                     .and_then(|(_, tok)| self.pending.approve(&conv_id, &user_openid, &tok, now));
                 match approved {
                     Some(p) => {

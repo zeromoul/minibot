@@ -114,33 +114,51 @@ impl ConfirmGrants {
     }
 
     /// 是否已永久授权（命中即免确认）。
+    /// 授权命中判定：精确工具名，或以 `_` 结尾的服务器前缀（`mcp_<server>_`）。
+    /// 过期（`expires_at`>0 且已过）视为未授权。
     pub fn is_granted(&self, conv: &str, user: &str, tool: &str) -> bool {
         self.db
             .lock()
             .query_row(
-                "SELECT 1 FROM grants WHERE conv_id=?1 AND user_id=?2 AND tool=?3",
-                rusqlite::params![conv, user, tool],
+                "SELECT 1 FROM grants WHERE conv_id=?1 AND user_id=?2 \
+                   AND (expires_at=0 OR expires_at>?4) \
+                   AND (tool=?3 OR (substr(tool,-1,1)='_' AND instr(?3, tool)=1)) \
+                 LIMIT 1",
+                rusqlite::params![conv, user, tool, crate::store::db::Db::now_ms()],
                 |_| Ok(()),
             )
             .is_ok()
     }
 
     /// 写入永久授权（重复写无害，UNIQUE 冲突忽略）。
+    /// `tool` 既可以是精确工具名，也可以是服务器前缀 `mcp_<server>_`。
     pub fn grant(&self, conv: &str, user: &str, tool: &str) {
+        self.grant_with_ttl(conv, user, tool, 0);
+    }
+
+    /// 会话级授权：`ttl_ms` 后自动失效（0 = 永久）。
+    pub fn grant_with_ttl(&self, conv: &str, user: &str, tool: &str, ttl_ms: i64) {
+        let now = crate::store::db::Db::now_ms();
+        let expires = if ttl_ms > 0 { now + ttl_ms } else { 0 };
         let _ = self.db.lock().execute(
-            "INSERT OR IGNORE INTO grants(conv_id, user_id, tool, ts) VALUES(?1, ?2, ?3, ?4)",
-            rusqlite::params![conv, user, tool, crate::store::db::Db::now_ms()],
+            "INSERT OR REPLACE INTO grants(conv_id, user_id, tool, ts, expires_at) \
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![conv, user, tool, now, expires],
         );
     }
     /// 该会话+用户的全部已授权工具（用于轮次快照）。
     pub fn granted_tools(&self, conv: &str, user: &str) -> Vec<String> {
         let db = self.db.lock();
-        let Ok(mut stmt) =
-            db.prepare("SELECT tool FROM grants WHERE conv_id=?1 AND user_id=?2 ORDER BY tool")
-        else {
+        let Ok(mut stmt) = db.prepare(
+            "SELECT tool FROM grants WHERE conv_id=?1 AND user_id=?2 \
+                   AND (expires_at=0 OR expires_at>?3) ORDER BY tool",
+        ) else {
             return Vec::new();
         };
-        match stmt.query_map(rusqlite::params![conv, user], |r| r.get::<_, String>(0)) {
+        let now = crate::store::db::Db::now_ms();
+        match stmt.query_map(rusqlite::params![conv, user, now], |r| {
+            r.get::<_, String>(0)
+        }) {
             Ok(iter) => iter.filter_map(Result::ok).collect(),
             Err(_) => Vec::new(),
         }
@@ -332,5 +350,42 @@ mod tests {
         assert!(!g.is_granted("c1", "u1", "write_file"));
         assert!(g.is_granted("c2", "u1", "shell"));
         assert_eq!(g.revoke_all("c1", "u1"), 0);
+    }
+}
+
+#[cfg(test)]
+mod grant_scope_tests {
+    use super::*;
+
+    #[test]
+    fn prefix_grant_covers_server_tools_but_not_others() {
+        let (_p, db) = crate::testutil::tmp_db("grant-prefix");
+        let g = ConfirmGrants::new(db);
+        g.grant("c2c:u", "u1", "mcp_gh_");
+        assert!(g.is_granted("c2c:u", "u1", "mcp_gh_search"));
+        assert!(g.is_granted("c2c:u", "u1", "mcp_gh_delete_repo"));
+        assert!(!g.is_granted("c2c:u", "u1", "mcp_gl_search"));
+        assert!(!g.is_granted("c2c:u", "u1", "mcp_gh")); // 前缀本身不是工具
+        assert!(!g.is_granted("c2c:u", "u1", "shell"));
+    }
+
+    #[test]
+    fn session_grant_expires_after_ttl() {
+        let (_p, db) = crate::testutil::tmp_db("grant-ttl");
+        let g = ConfirmGrants::new(db);
+        g.grant_with_ttl("c2c:u", "u1", "shell", 1); // 1ms 后过期
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(!g.is_granted("c2c:u", "u1", "shell"));
+        // 过期项不再进入轮次快照
+        assert!(g.granted_tools("c2c:u", "u1").is_empty());
+    }
+
+    #[test]
+    fn permanent_grant_never_expires_and_is_snapshot_visible() {
+        let (_p, db) = crate::testutil::tmp_db("grant-perm");
+        let g = ConfirmGrants::new(db);
+        g.grant("c2c:u", "u1", "mcp_gh_");
+        assert_eq!(g.granted_tools("c2c:u", "u1"), vec!["mcp_gh_".to_string()]);
+        assert!(g.is_granted("c2c:u", "u1", "mcp_gh_x"));
     }
 }

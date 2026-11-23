@@ -23,10 +23,29 @@ pub fn open(path: &Path) -> AppResult<Db> {
         conn: Mutex::new(conn),
     };
     db.migrate()?;
+    // 老库补列（CREATE TABLE IF NOT EXISTS 不会加列）
+    let _ = db.alter_add_column("grants", "expires_at", "INTEGER NOT NULL DEFAULT 0");
     Ok(db)
 }
 
 impl Db {
+    /// 缺列才补（重复列错误视为成功）；老库升级用，幂等。
+    pub fn alter_add_column(&self, table: &str, col: &str, decl: &str) -> AppResult<()> {
+        let conn = self.lock();
+        let sql = format!("ALTER TABLE {table} ADD COLUMN {col} {decl}");
+        match conn.execute(&sql, []) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("duplicate column") {
+                    Ok(())
+                } else {
+                    Err(AppError::Db(e))
+                }
+            }
+        }
+    }
+
     pub fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap()
     }
@@ -185,11 +204,17 @@ CREATE TABLE IF NOT EXISTS grants (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   conv_id TEXT NOT NULL,
   user_id TEXT NOT NULL,
+  -- 精确工具名，或服务器前缀 `mcp_<server>_`（前缀授权，覆盖该服务器全部工具）
   tool TEXT NOT NULL,
   ts INTEGER NOT NULL,
+  -- 0 = 永久；>0 = 会话级授权到期时间（ms epoch）
+  expires_at INTEGER NOT NULL DEFAULT 0,
   UNIQUE(conv_id, user_id, tool)
 );
 CREATE INDEX IF NOT EXISTS idx_grants ON grants(conv_id, user_id);
+
+-- 老库补列（CREATE TABLE IF NOT EXISTS 不会加列）：重复列错误可安全忽略。
+-- grants.expires_at 由 open() 里的 alter_add_column 补（见 Db::migrate 尾部）
 
 -- 轮次权限快照：入站消息入队时把当时有效的授权集合钉在 msg_id 上，
 -- 之后 revoke / 新 grant 都不追溯已开始的轮次（历史权限不漂移）。
@@ -244,6 +269,39 @@ CREATE TABLE IF NOT EXISTS context_state (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 老库升级路径：同一列补两次不报错（`duplicate column` 视为已存在）。
+    #[test]
+    fn alter_add_column_is_idempotent() {
+        let p = crate::testutil::tmp_path("alter").with_extension("db");
+        let db = open(&p).unwrap();
+        assert!(
+            db.alter_add_column("grants", "expires_at", "INTEGER NOT NULL DEFAULT 0")
+                .is_ok()
+        );
+        assert!(
+            db.alter_add_column("grants", "expires_at", "INTEGER NOT NULL DEFAULT 0")
+                .is_ok()
+        );
+        // 新列可写可读
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT OR REPLACE INTO grants (conv_id, user_id, tool, expires_at, ts) \
+                 VALUES (?1,?2,?3,?4,?5)",
+                rusqlite::params!["c2c:t", "u", "shell", 99i64, 1i64],
+            )
+            .unwrap();
+            let got: i64 = conn
+                .query_row(
+                    "SELECT expires_at FROM grants WHERE tool='shell'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(got, 99);
+        }
+    }
 
     #[test]
     fn durability_pragmas_are_applied() {
