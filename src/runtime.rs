@@ -1579,7 +1579,13 @@ fn ext_from_url_ctype(url: &str, ctype: &str) -> String {
 }
 
 /// 媒体发送：url 走服务端代下载，路径走本地直传/分片，上传后 msg_type=7 发出。
-async fn send_media(api: &QqApi, conv_id: &str, msg_id: &str, src: &str) -> AppResult<()> {
+/// pub(crate)：`send_file` 工具（builtin.rs）复用同一条上传链路。
+pub(crate) async fn send_media(
+    api: &QqApi,
+    conv_id: &str,
+    msg_id: &str,
+    src: &str,
+) -> AppResult<()> {
     use std::sync::atomic::Ordering;
     let (target, is_group) = if let Some(t) = conv_id.strip_prefix("group:") {
         (t, true)

@@ -769,6 +769,46 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
         }
     );
 
+    // ── send_file：把本地文件/URL 发到当前会话（msg_type=7 媒体消息）──
+    // REPLY_PROTOCOL 引用了 send_file；此前只有 cron/heartbeat 走 send_media，
+    // 直答模型没有任何发附件的入口（提示词悬空引用）。
+    tool!(
+        reg,
+        "send_file",
+        "把文件发给用户：本地路径或 http(s) URL，自动识别 图片/语音/视频/文件（msg_type=7）",
+        SideEffect::Write,
+        Some(60),
+        json!({
+            "type":"object",
+            "required":["path"],
+            "properties":{
+                "path":{"type":"string","description":"本地文件路径（允许目录内的产物，如 sandbox/ 下的输出）或 http(s) URL"}
+            }
+        }),
+        deps = [api = api.clone()],
+        |args| {
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::ParamError("缺少 path 参数".into()))?
+                .to_string();
+            let conv = args
+                .get("conv_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if conv.is_empty() {
+                return Err(AppError::ParamError(
+                    "缺少会话上下文（conv_id 注入失败）".into(),
+                ));
+            }
+            crate::runtime::send_media(&api, &conv, "", &path).await?;
+            Ok(json!({"sent": true, "path": path}))
+        }
+    );
+
     // ── cron 定时任务（nanobot 同款：at/every/cron 三种 schedule，结果回投创建会话）──
     let cron_store = crate::cron::CronStore::new(db.clone());
     let admin_list = cfg.guard.admin_openids.clone();
