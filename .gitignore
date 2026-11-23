@@ -21,3 +21,4 @@ dist/minibot-win*
 # 运行期日志：正常写 <home>/logs；这里兜住历史遗留与手工重定向产物
 /*.log
 /*.log.*
+config.toml.bak-*
