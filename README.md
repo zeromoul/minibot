@@ -125,6 +125,12 @@ minibot config reload     # 让运行中的进程立刻重读（平时 2s 内自
   - 护栏：单轮 ≤5 条、单文件 ≤8000 字、完全重复跳过、疑似凭据（`sk-`/`app_secret`/24 位以上十六进制）拒写、只追加不动既有小节。
   - 版本化：首次写入时对 `<home>` 做 `git init`，每轮演化一次提交，`git -C ~/.minibot log -- SOUL.md` 可审计，`git checkout -- SOUL.md` 单文件回滚。
 
+- **遗忘（自动降权 / 删除）**：Dream 每轮按 `reviewed` 时间戳给规则算年龄。
+  - 未被引用且超过 `memory.persona_forget_days`（默认 90 天）→ 从 `## Learned Rules` 移到 `## Forgotten Rules`，**不再进 system prompt**，也不自动复活（要恢复得手工移回）。
+  - 在 `## Forgotten Rules` 里再超过 `memory.persona_drop_days`（默认 180 天）→ 整条删除。
+  - 「被引用」判据：同内容在 `memories` 表中 `access_count > 0` 或 `last_access_ts` 在降权窗口内 → 刷新 `reviewed` 到今天，永不过期。
+  - 阈值可热改（`persona_forget_days` / `persona_drop_days` 属于热区），改完下一轮 Dream 生效。
+
 自检三行：
 
 ```bash

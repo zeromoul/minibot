@@ -2183,6 +2183,40 @@ async fn dream_digest(
         }
     }
 
+    // 5) 遗忘：reviewed_at 老化（未引用满 N 天降权、降权满 M 天删除）
+    {
+        let forget_days = cfg.memory.persona_forget_days;
+        let drop_days = cfg.memory.persona_drop_days;
+        let cutoff = Db::now_ms() - i64::from(forget_days) * 86_400_000;
+        let db_f = db.clone();
+        let referenced = move |content: &str| -> bool {
+            let conn = db_f.lock();
+            conn.query_row(
+                "SELECT access_count, last_access_ts FROM memories \
+                 WHERE content=?1 AND status='active' LIMIT 1",
+                params![content],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .map(|(n, ts)| n > 0 || ts > cutoff)
+            .unwrap_or(false)
+        };
+        let rep = crate::persona::forget(
+            &crate::service::home(),
+            forget_days,
+            drop_days,
+            &referenced,
+        );
+        if rep.refreshed + rep.demoted + rep.dropped > 0 {
+            tracing::info!(
+                refreshed = rep.refreshed,
+                demoted = rep.demoted,
+                dropped = rep.dropped,
+                committed = rep.committed,
+                "人格遗忘完成"
+            );
+        }
+    }
+
     Ok((added, promoted))
 }
 

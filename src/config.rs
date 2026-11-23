@@ -163,6 +163,12 @@ pub struct MemCfg {
     /// （0 = 禁用）
     #[serde(default = "d_dream_minutes")]
     pub dream_minutes: u64,
+    /// 人格规则 reviewed_at 超过该天数且未被引用 → 降权（移入 Forgotten Rules）
+    #[serde(default = "d_persona_forget")]
+    pub persona_forget_days: u32,
+    /// 降权后仍超过该天数未被引用 → 整条删除
+    #[serde(default = "d_persona_drop")]
+    pub persona_drop_days: u32,
     #[serde(default = "d_dbpath")]
     pub db_path: String,
 }
@@ -177,6 +183,8 @@ impl Default for MemCfg {
             idle_compress_minutes: d_idle_compress_minutes(),
             idle_compress_min_msgs: d_idle_compress_min_msgs(),
             dream_minutes: d_dream_minutes(),
+            persona_forget_days: d_persona_forget(),
+            persona_drop_days: d_persona_drop(),
             forget_half_life_hours: d_half_life(),
             db_path: d_dbpath(),
         }
@@ -396,6 +404,12 @@ fn d_idle_compress_min_msgs() -> usize {
 }
 fn d_dream_minutes() -> u64 {
     360
+}
+fn d_persona_forget() -> u32 {
+    90
+}
+fn d_persona_drop() -> u32 {
+    180
 }
 fn d_summ_ratio() -> f32 {
     0.75
@@ -957,6 +971,21 @@ impl Config {
             issues.push(ConfigIssue::error(
                 "memory.summarize_at_ratio",
                 "必须在 (0, 1] 区间",
+            ));
+        }
+        if self.memory.persona_forget_days == 0 {
+            issues.push(ConfigIssue::error(
+                "memory.persona_forget_days",
+                "为 0（至少 1）",
+            ));
+        }
+        if self.memory.persona_drop_days <= self.memory.persona_forget_days {
+            issues.push(ConfigIssue::error(
+                "memory.persona_drop_days",
+                format!(
+                    "必须大于 persona_forget_days（当前 {} vs {}）",
+                    self.memory.persona_drop_days, self.memory.persona_forget_days
+                ),
             ));
         }
         if self.memory.forget_half_life_hours <= 0.0 {
