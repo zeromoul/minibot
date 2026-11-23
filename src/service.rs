@@ -335,11 +335,9 @@ pub fn pid_alive(pid: u32) -> bool {
     }
     #[cfg(not(windows))]
     {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        // 直接看 /proc：不 fork 外部命令（stop() 每 200ms 轮询一次），
+        // 也避免 `kill -0` 在进程已退出时把 "No such process" 打到 stderr。
+        Path::new(&format!("/proc/{pid}")).exists()
     }
 }
 
@@ -967,6 +965,15 @@ mod tests {
     #[test]
     fn pid_alive_self_is_true() {
         assert!(pid_alive(std::process::id()));
+    }
+
+    /// POSIX 走 /proc：不 fork 外部 kill（轮询 200ms 一次会把
+    /// "kill: sending signal to N failed: No such process" 打到 stderr）
+    #[cfg(not(windows))]
+    #[test]
+    fn pid_alive_reads_procfs_without_forking() {
+        assert!(pid_alive(std::process::id()));
+        assert!(!pid_alive(u32::MAX));
     }
 
     #[test]
