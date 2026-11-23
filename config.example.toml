@@ -140,3 +140,25 @@ sensitive_tools = []                                           # 额外要求二
 #   <home>/skills/                技能目录
 # 想换位置：export MINIBOT_HOME=/data/minibot
 # 上面 media_dir / db_path / heartbeat_file / shell_allow_dirs 留空即落到 home 下。
+
+# ───────────────────────────── 日志 ─────────────────────────────
+# 按模块分流成多个按天（UTC）滚动文件，全部写在 <home>/logs/ 下：
+#   minibot.log.YYYY-MM-DD  未归类模块 + 第三方 crate（main）
+#   qq.log.*                minibot::qq::*（token / api / gateway / bind）
+#   llm.log.*               minibot::llm::*
+#   agent.log.*             runtime / agent / tools / planner / memory
+#   cron.log.*              cron / heartbeat
+#   error.log.*             跨模块 WARN/ERROR（唯一双写流，排障第一跳）
+# split = false 会回到单文件 minibot.log（一行回退，按流级别随之失效）。
+[log]
+split = true
+level = "info"          # 全局级别（RUST_LOG 存在时以其为准）
+error_level = "warn"    # error.log 收录门槛：warn | error
+keep_days = 14          # 每个流最多保留多少个按天文件
+
+[log.streams]           # 按流覆盖级别（可选）
+main = "debug"
+qq = "debug"
+llm = "debug"
+agent = "debug"
+cron = "info"

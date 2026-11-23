@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::logging::Stream;
+
 /// 后台子进程启动标识（logging 据此关闭 console 层，避免与 stdout 重定向重复）。
 pub const BACKGROUND_ENV: &str = "MINIBOT_BACKGROUND";
 /// 由 `minibot start` 拉起的子进程标识（跳过单实例检查，父进程尚未落 state 时也不会误判）。
@@ -144,27 +146,65 @@ pub fn has_live_state() -> bool {
 }
 
 /// 当天的滚动日志文件（`tracing_appender::rolling::daily` 用 UTC 日期命名）。
-fn daily_log_path() -> PathBuf {
-    log_dir().join(format!(
-        "minibot.log.{}",
-        chrono::Utc::now().format("%Y-%m-%d")
-    ))
+/// 某条日志流当天的文件路径（`<home>/logs/<prefix>.<YYYY-MM-DD>`，UTC）。
+fn daily_log_path(stream: Stream) -> PathBuf {
+    crate::logging::log_path(stream, &chrono::Utc::now().format("%Y-%m-%d").to_string())
 }
 
-/// 目录下最新的日志文件（按文件名排序，`YYYY-MM-DD` 天然可比）。
-fn newest_log_file() -> Option<PathBuf> {
+/// 目录下该流最新的日志文件（文件名 `prefix.YYYY-MM-DD` 天然可按字典序比较）。
+fn newest_log_file(stream: Stream) -> Option<PathBuf> {
+    let prefix = format!("{}.", stream.prefix());
     let mut files: Vec<PathBuf> = std::fs::read_dir(log_dir())
         .ok()?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| {
             p.file_name()
-                .map(|n| n.to_string_lossy().starts_with("minibot.log."))
+                .map(|n| n.to_string_lossy().starts_with(&prefix))
                 .unwrap_or(false)
         })
         .collect();
     files.sort();
     files.pop()
+}
+
+/// 读取指定流最近 `lines` 行；`stream=None` 表示把当日各流按时间戳归并。
+fn read_tail_of(stream: Stream, lines: usize) -> Result<String, String> {
+    let Some(path) = newest_log_file(stream) else {
+        return Err(format!(
+            "未找到日志文件（{}/{}．YYYY-MM-DD）",
+            log_dir().display(),
+            stream.prefix()
+        ));
+    };
+    let text =
+        fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let all: Vec<&str> = text.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    Ok(all[start..].join("\n"))
+}
+
+/// 归并当日各流：按行首 ISO 时间戳排序后取最后 `lines` 行。
+fn read_tail_all(lines: usize) -> Result<String, String> {
+    let mut merged: Vec<String> = Vec::new();
+    for stream in Stream::ALL {
+        let Some(path) = newest_log_file(stream) else {
+            continue;
+        };
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        merged.extend(text.lines().map(|l| l.to_string()));
+    }
+    if merged.is_empty() {
+        return Err(format!(
+            "未找到任何日志文件（{}/*.log.YYYY-MM-DD）",
+            log_dir().display()
+        ));
+    }
+    merged.sort();
+    let start = merged.len().saturating_sub(lines);
+    Ok(merged[start..].join("\n"))
 }
 
 /// 绝对化路径并去掉 Windows `\\?\` 前缀与 `.\` 冗余段（供 state/vbs/schtasks 使用）。
@@ -411,7 +451,7 @@ pub fn start_background(config_path: &str) -> Result<StartOutcome, String> {
     let exe = std::env::current_exe().map_err(|e| format!("获取当前可执行文件失败: {e}"))?;
     let exe_text = abs_path(&exe.to_string_lossy());
     let config_abs = abs_path(config_path);
-    let log_path = daily_log_path();
+    let log_path = daily_log_path(Stream::Main);
 
     let command: Vec<String> = vec![
         exe_text.clone(),
@@ -443,7 +483,7 @@ pub fn start_background(config_path: &str) -> Result<StartOutcome, String> {
         std::thread::sleep(Duration::from_millis(200));
     }
     if !pid_alive(pid) {
-        let tail = read_log_tail(20).unwrap_or_default();
+        let tail = read_log_tail(Some(Stream::Main), 20).unwrap_or_default();
         return Err(format!(
             "后台进程启动即退出（pid={pid}）。日志尾部：\n{tail}"
         ));
@@ -527,33 +567,29 @@ pub fn stop(timeout_secs: u64) -> Result<String, String> {
 }
 
 /// 读取日志尾部（`minibot.out.log` 优先，缺失回落按天滚动的 `minibot.log.*`）。
-pub fn read_log_tail(lines: usize) -> Result<String, String> {
-    let Some(path) = newest_log_file() else {
-        return Err(format!(
-            "未找到日志文件（{}/minibot.log.*）",
-            log_dir().display()
-        ));
-    };
-    let text =
-        fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
-    let all: Vec<&str> = text.lines().collect();
-    let start = all.len().saturating_sub(lines);
-    Ok(all[start..].join("\n"))
+pub fn read_log_tail(stream: Option<Stream>, lines: usize) -> Result<String, String> {
+    match stream {
+        Some(s) => read_tail_of(s, lines),
+        None => read_tail_all(lines),
+    }
 }
 
 /// 增量跟随日志：从当前末尾开始打印新增内容，Ctrl-C 退出。
-pub fn follow_logs(lines: usize) -> Result<(), String> {
-    let head = read_log_tail(lines).unwrap_or_default();
+pub fn follow_logs(stream: Option<Stream>, lines: usize) -> Result<(), String> {
+    let (Some(stream), head) = (stream, read_log_tail(stream, lines).unwrap_or_default()) else {
+        return Err("--follow 不支持 --stream all（聚合视图无法增量跟随），请指定具体流".into());
+    };
+    let _ = &head;
     if !head.is_empty() {
         println!("{head}");
     }
-    let mut path = newest_log_file().unwrap_or_else(daily_log_path);
+    let mut path = newest_log_file(stream).unwrap_or_else(|| daily_log_path(stream));
     let mut offset = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     println!("—— 跟随 {} （Ctrl-C 退出）——", path.display());
     loop {
         std::thread::sleep(Duration::from_millis(500));
         // 跨天滚动：文件换了就从头读新文件
-        if let Some(latest) = newest_log_file()
+        if let Some(latest) = newest_log_file(stream)
             && latest != path
         {
             path = latest;
@@ -601,7 +637,7 @@ pub fn status() -> StatusView {
         log_path: state
             .as_ref()
             .map(|s| PathBuf::from(&s.log_path))
-            .unwrap_or_else(daily_log_path),
+            .unwrap_or_else(|| daily_log_path(Stream::Main)),
         state,
         running,
     }

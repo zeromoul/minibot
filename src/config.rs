@@ -23,6 +23,8 @@ pub struct Config {
     pub mcp: Vec<McpServerCfg>,
     #[serde(default)]
     pub guard: GuardCfg,
+    #[serde(default)]
+    pub log: LogCfg,
 }
 
 impl Default for Config {
@@ -231,6 +233,63 @@ impl Default for AgentCfg {
             heartbeat_file: d_hb_file(),
         }
     }
+}
+
+/// 日志分流配置（`[log]`）。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct LogCfg {
+    /// 按模块分流成多文件；`false` 回到单文件 `minibot.log`（一行回退）。
+    #[serde(default = "d_log_split")]
+    pub split: bool,
+    /// 全局级别地板（`RUST_LOG` 存在时以后者为准）。
+    #[serde(default = "d_log_level")]
+    pub level: String,
+    /// `error.log` 收录门槛：warn | error。
+    #[serde(default = "d_log_error_level")]
+    pub error_level: String,
+    /// 每个流最多保留多少个按天文件（映射 `max_log_files`）。
+    #[serde(default = "d_log_keep_days")]
+    pub keep_days: usize,
+    /// 按流覆盖级别：main / qq / llm / agent / cron。
+    #[serde(default = "d_log_streams")]
+    pub streams: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for LogCfg {
+    /// 与「文件里什么都不写」一致：走一遍 serde 默认值，避免裸零值。
+    fn default() -> Self {
+        toml::from_str("").expect("LogCfg 的 serde 默认值必须可构造")
+    }
+}
+
+fn d_log_split() -> bool {
+    true
+}
+
+fn d_log_level() -> String {
+    "info".into()
+}
+
+fn d_log_error_level() -> String {
+    "warn".into()
+}
+
+fn d_log_keep_days() -> usize {
+    14
+}
+
+/// 默认按流级别：本 crate 各模块沿用历史的 `minibot=debug`，cron 只留 info。
+fn d_log_streams() -> std::collections::BTreeMap<String, String> {
+    [
+        ("main", "debug"),
+        ("qq", "debug"),
+        ("llm", "debug"),
+        ("agent", "debug"),
+        ("cron", "info"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -675,6 +734,15 @@ fn apply_env_overrides(cfg: &mut Config, issues: &mut Vec<ConfigIssue>) {
         "MINIBOT_SHELL_ALLOW_FILES",
     );
     set_list(&mut cfg.guard.admin_openids, "MINIBOT_ADMIN_OPENIDS");
+    set_bool(&mut cfg.log.split, "MINIBOT_LOG_SPLIT", "log.split", issues);
+    set_str(&mut cfg.log.level, "MINIBOT_LOG_LEVEL");
+    set_str(&mut cfg.log.error_level, "MINIBOT_LOG_ERROR_LEVEL");
+    set_num(
+        &mut cfg.log.keep_days,
+        "MINIBOT_LOG_KEEP_DAYS",
+        "log.keep_days",
+        issues,
+    );
     set_num(
         &mut cfg.guard.rate_limit_per_min,
         "MINIBOT_RATE_LIMIT",
@@ -687,6 +755,53 @@ impl Config {
     /// 逐字段校验，返回全部问题（错误 + 警告），不再「首个错误即返回」。
     pub fn check(&self) -> Vec<ConfigIssue> {
         let mut issues = Vec::new();
+
+        // 日志分流：级别写法、保留天数、流名白名单
+        if !crate::logging::is_valid_level(&self.log.level) {
+            issues.push(ConfigIssue::error(
+                "log.level",
+                format!(
+                    "写法非法：{:?}（可选 off/error/warn/info/debug/trace）",
+                    self.log.level
+                ),
+            ));
+        }
+        if !matches!(
+            self.log.error_level.trim().to_ascii_lowercase().as_str(),
+            "warn" | "warning" | "error"
+        ) {
+            issues.push(ConfigIssue::error(
+                "log.error_level",
+                "必须是 warn 或 error（error.log 收录门槛）",
+            ));
+        }
+        if self.log.keep_days == 0 || self.log.keep_days > 365 {
+            issues.push(ConfigIssue::error(
+                "log.keep_days",
+                format!("必须在 1..=365 之间：{}", self.log.keep_days),
+            ));
+        }
+        const LOG_STREAMS: [&str; 5] = ["main", "qq", "llm", "agent", "cron"];
+        for (name, level) in &self.log.streams {
+            if !LOG_STREAMS.contains(&name.as_str()) {
+                issues.push(ConfigIssue::error(
+                    format!("log.streams.{name}"),
+                    format!("未知的日志流：{name}（可选 {}）", LOG_STREAMS.join(" / ")),
+                ));
+            }
+            if !crate::logging::is_valid_level(level) {
+                issues.push(ConfigIssue::error(
+                    format!("log.streams.{name}"),
+                    format!("级别写法非法：{level:?}"),
+                ));
+            }
+        }
+        if !self.log.split && !self.log.streams.is_empty() {
+            issues.push(ConfigIssue::warn(
+                "log.streams",
+                "split = false 时按流级别不生效（只写单文件 minibot.log）",
+            ));
+        }
 
         // LLM：运行必需
         if self.llm.api_base.trim().is_empty() {
@@ -1147,6 +1262,47 @@ mod tests {
             .find(|i| i.path == "agent.max_direct_tool_rounds")
             .expect("应给出 warn");
         assert!(!warn.is_error(), "过大只是 warn");
+    }
+
+    #[test]
+    fn log_defaults_and_validation() {
+        let cfg = Config::default();
+        assert!(cfg.log.split);
+        assert_eq!(cfg.log.keep_days, 14);
+        assert_eq!(cfg.log.level, "info");
+        assert_eq!(cfg.log.error_level, "warn");
+        assert_eq!(cfg.log.streams.get("qq").map(String::as_str), Some("debug"));
+
+        let mut bad = Config::default();
+        bad.log.level = "verbose".into();
+        bad.log.error_level = "info".into();
+        bad.log.keep_days = 0;
+        bad.log.streams.insert("network".into(), "debug".into());
+        bad.log.streams.insert("llm".into(), "loud".into());
+        let paths: Vec<String> = bad.check().iter().map(|i| i.path.clone()).collect();
+        for want in [
+            "log.level",
+            "log.error_level",
+            "log.keep_days",
+            "log.streams.network",
+            "log.streams.llm",
+        ] {
+            assert!(paths.iter().any(|p| p == want), "缺少 {want}：{paths:?}");
+        }
+        assert!(bad.check().iter().any(|i| i.is_error()));
+    }
+
+    #[test]
+    fn split_off_warns_about_stream_levels() {
+        let mut cfg = Config::default();
+        cfg.log.split = false;
+        let issues = cfg.check();
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path == "log.streams" && !i.is_error()),
+            "split=false 应提示按流级别不生效"
+        );
     }
 
     #[test]

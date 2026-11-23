@@ -42,6 +42,7 @@ enum Cmd {
     Logs {
         lines: usize,
         follow: bool,
+        stream: Option<String>,
     },
     InstallService {
         config: String,
@@ -90,6 +91,7 @@ impl Cli {
         let mut timeout = service::DEFAULT_STOP_TIMEOUT_SECS;
         let mut lines = 50usize;
         let mut follow = true;
+        let mut stream: Option<String> = None;
         let mut dry_run = false;
         let mut force = false;
         let mut positional: Vec<String> = Vec::new();
@@ -120,6 +122,14 @@ impl Cli {
                         .ok_or("--lines 需要行数")?
                         .parse()
                         .map_err(|_| "--lines 需要整数")?;
+                    i += 2;
+                }
+                "--stream" | "-s" => {
+                    stream = Some(
+                        argv.get(i + 1)
+                            .ok_or("--stream 需要流名（main/qq/llm/agent/cron/error/all）")?
+                            .to_string(),
+                    );
                     i += 2;
                 }
                 "--follow" | "-f" => {
@@ -163,7 +173,11 @@ impl Cli {
             "stop" => Cmd::Stop { timeout },
             "restart" => Cmd::Restart { config, timeout },
             "status" | "ps" => Cmd::Status,
-            "logs" | "log" => Cmd::Logs { lines, follow },
+            "logs" | "log" => Cmd::Logs {
+                lines,
+                follow,
+                stream,
+            },
             "install-service" => Cmd::InstallService {
                 config,
                 name,
@@ -206,7 +220,8 @@ fn print_help() {
          \x20 status              查看后台运行状态\n\
          \x20 stop                优雅停止后台进程（超时后强杀进程树）\n\
          \x20 restart             重启后台进程\n\
-         \x20 logs                查看日志（默认跟随）\n\
+         \x20 logs                查看日志（默认跟随 error 流）\n\
+         \x20   --stream NAME     日志流：main|qq|llm|agent|cron|error|all（默认 error）\n\
          \x20 install-service     安装登录自启（Windows 启动文件夹 / Linux systemd user）\n\
          \x20 uninstall-service   卸载登录自启\n\
          \x20 onboard             交互式配置向导（LLM + QQ 扫码 + 管理员，零手填）\n\
@@ -278,14 +293,32 @@ async fn main() {
         ),
         Cmd::Status => print_status(),
         Cmd::Cleanup => println!("{}", service::cleanup_stale()),
-        Cmd::Logs { lines, follow } => {
+        Cmd::Logs {
+            lines,
+            follow,
+            stream,
+        } => {
+            let parsed = match stream.as_deref() {
+                None => Some(minibot::logging::Stream::Error),
+                Some("all") => None,
+                Some(name) => match minibot::logging::Stream::from_name(name) {
+                    Some(s) => Some(s),
+                    None => {
+                        eprintln!(
+                            "未知的日志流：{name}（可选 {} / all）",
+                            minibot::logging::Stream::all_names().join(" / ")
+                        );
+                        std::process::exit(2);
+                    }
+                },
+            };
             if follow {
-                if let Err(e) = service::follow_logs(lines) {
+                if let Err(e) = service::follow_logs(parsed, lines) {
                     eprintln!("{e}");
                     std::process::exit(1);
                 }
             } else {
-                match service::read_log_tail(lines) {
+                match service::read_log_tail(parsed, lines) {
                     Ok(t) => println!("{t}"),
                     Err(e) => {
                         eprintln!("{e}");
@@ -509,10 +542,6 @@ async fn run_foreground(cfg_path: String) {
         std::process::exit(3);
     }
 
-    // 日志：console + logs/ 按天滚动文件；后台模式下跳过 console（stdout 已被父进程重定向到 out.log）
-    let _log_guard = minibot::logging::init();
-    minibot::logging::install_panic_hook();
-
     // 1) 配置（toml + ${ENV} + env 覆盖 + 逐字段校验）
     //    首次运行（无配置文件）且是交互终端 → 直接进向导，零手填。
     if !Path::new(&cfg_path).exists() && std::io::stdin().is_terminal() && !service::is_background()
@@ -578,6 +607,10 @@ async fn run_foreground(cfg_path: String) {
             }
         }
     }
+    // 日志：console + 按流分流文件（配置就绪后才能用 [log] 段）；后台模式只装文件层
+    let _log_guards = minibot::logging::init(&cfg);
+    minibot::logging::install_panic_hook();
+
     if cfg.llm.api_base.is_empty() || cfg.llm.api_key.is_empty() {
         eprintln!(
             "config.llm.api_base / api_key 为空；bot 将无法生成回复（工具调用与规划同样依赖 LLM）。"

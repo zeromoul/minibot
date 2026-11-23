@@ -49,7 +49,7 @@ minibot config check                       # 体检：逐字段报错，退出�
 ~/.minibot/                     # Windows: %USERPROFILE%\.minibot
 ├── config.toml                 # 配置（minibot onboard 生成）
 ├── minibot.db  (+wal/shm)      # 记忆 / 任务 / 审计 / 成本
-├── logs/minibot.log.YYYY-MM-DD # 滚动日志（UTC 日期）
+├── logs/                      # 分流日志（minibot/qq/llm/agent/cron/error .log.YYYY-MM-DD）
 ├── run/minibot.json|lock|stop  # 后台实例状态、启动锁、停止标志
 ├── sandbox/                    # 附件与 shell 工作目录（默认）
 └── skills/                     # 可选：技能目录
@@ -233,10 +233,30 @@ grep -E "reap_orphans|RESUMED|从未收到心跳 ACK" "$HOME/.minibot/logs/minib
 
 ## 日志排错
 
-- 双写：console + `logs/minibot.log.YYYY-MM-DD`（按天滚动，无 ANSI，带时间/目标/行号；后台模式只写文件）。
-- 级别：`RUST_LOG` 环境变量，默认 `info,minibot=debug`；要看 HTTP 全文用 `RUST_LOG=debug`。
-- 覆盖点：收到消息/路由决策/每分段发送/回复完成（runtime）；QQ `/gateway` 与消息收发请求+响应（qq::api）；LLM 请求/回复/HTTP 失败全文（llm::client）；工具调用耗时与错误（tools::registry）；WS 生命周期（qq::gateway）。
-- 持久化排查数据：`route_log`/`cost_ledger`/`tool_calls`/`audit` 表（`sqlite3 minibot.db "select * from audit order by ts desc limit 20"`）。
+按模块分流成多个按天滚动文件（UTC 日期），全在 `<home>/logs/` 下 —— 排障时不用在几千行里翻一条 runtime 报错。
+
+| 文件 | 收什么 |
+| --- | --- |
+| `minibot.log.YYYY-MM-DD` | 主日志：未归类模块 + 第三方 crate（`service`/`hotcfg`/`store`/`skills`…） |
+| `qq.log.*` | `minibot::qq::*`：token / api / gateway / bind |
+| `llm.log.*` | `minibot::llm::*`：请求、回复、HTTP 失败全文 |
+| `agent.log.*` | `runtime` / `agent` / `tools` / `planner` / `memory`：路由决策、工具耗时、子 Agent |
+| `cron.log.*` | `cron` / `heartbeat` |
+| `error.log.*` | **跨模块 WARN/ERROR**（唯一双写流，排障第一跳） |
+| `minibot.out.log` | 后台子进程 / 自重启助手的 stdout（不变） |
+
+```bash
+minibot logs                       # 默认 error 流（最近 50 行，跟随）
+minibot logs --stream qq -n 200    # QQ 流
+minibot logs --stream agent -f     # 跟子 Agent / 工具
+minibot logs --stream all -n 100   # 按时间戳归并当日各流（不支持 --follow）
+```
+
+- **级别**：`[log] level` 作全局地板（`RUST_LOG` 写成裸级别时以其为准）；`[log.streams]` 按流覆盖，默认 `main/qq/llm/agent=debug`、`cron=info`；`[log].error_level` 决定 `error.log` 门槛（默认 `warn`）。
+- **保留**：`[log].keep_days`（默认 14）映射滚动文件的 `max_log_files`，启动时自动删超期文件。
+- **逃生门**：`[log] split = false` 回到单文件 `minibot.log`，一行配置即可回滚（此时按流级别不生效，`config check` 会给警告）。
+- **后台模式**：只装文件层（stdout 已落 `minibot.out.log`），panic 经 hook 落 `minibot.log` 与 `error.log`。
+- **持久化排查数据**：`route_log`/`cost_ledger`/`tool_calls`/`audit` 表（`sqlite3 <home>/minibot.db "select * from audit order by ts desc limit 20"`）。
 
 ## 设计文档
 
