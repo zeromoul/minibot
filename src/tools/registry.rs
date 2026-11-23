@@ -526,22 +526,7 @@ impl Registry {
                 "latency_ms": t0.elapsed().as_millis() as u64,
                 "data": v
             })),
-            Err(e) => {
-                let code = match &e {
-                    AppError::ParamError(_) => "E_PARAM",
-                    AppError::GuardDeny(_) => "E_GUARD",
-                    AppError::Timeout(_) => "E_TIMEOUT",
-                    AppError::Mcp(_) => "E_MCP",
-                    AppError::BudgetExhausted(_) => "E_BUDGET",
-                    AppError::Cancelled(_) => "E_CANCELLED",
-                    AppError::RateLimited(_) => "E_RATE",
-                    _ => "E_INTERNAL",
-                };
-                Err(AppError::ToolError(format!(
-                    "{{\"code\":\"{code}\",\"tool\":\"{tool}\",\"message\":\"{}\"}}",
-                    e
-                )))
-            }
+            Err(e) => Err(normalize_tool_error(e, tool)),
         }
     }
 }
@@ -551,6 +536,50 @@ pub fn args_hash(args: &Value) -> String {
     let mut h = DefaultHasher::new();
     serde_json::to_string(args).unwrap_or_default().hash(&mut h);
     format!("{:016x}", h.finish())
+}
+
+/// 工具错误规范化（dispatch 第 6 步唯一实现）：路径越界 GuardDeny 原样透传，
+/// 让 RuntimeExecutor.execute 能识别并弹 file_access 确认卡（AWAIT_CONFIRM:file_access）。
+fn normalize_tool_error(e: AppError, tool: &str) -> AppError {
+    if matches!(&e, AppError::GuardDeny(msg) if msg.contains("路径越界")) {
+        return e;
+    }
+    let code = match &e {
+        AppError::ParamError(_) => "E_PARAM",
+        AppError::GuardDeny(_) => "E_GUARD",
+        AppError::Timeout(_) => "E_TIMEOUT",
+        AppError::Mcp(_) => "E_MCP",
+        AppError::BudgetExhausted(_) => "E_BUDGET",
+        AppError::Cancelled(_) => "E_CANCELLED",
+        AppError::RateLimited(_) => "E_RATE",
+        _ => "E_INTERNAL",
+    };
+    AppError::ToolError(format!(
+        "{{\"code\":\"{code}\",\"tool\":\"{tool}\",\"message\":\"{e}\"}}"
+    ))
+}
+
+#[cfg(test)]
+mod error_normalization_tests {
+    use super::*;
+
+    #[test]
+    fn boundary_guard_deny_passes_through_for_confirmation() {
+        let e = AppError::GuardDeny("路径越界（不在允许目录/文件清单内）: /etc/hostname".into());
+        let out = normalize_tool_error(e, "read_file");
+        assert!(
+            matches!(&out, AppError::GuardDeny(msg) if msg.contains("路径越界")),
+            "越界必须保留 GuardDeny，否则 runtime 的 AWAIT_CONFIRM:file_access 分支是死代码"
+        );
+    }
+
+    #[test]
+    fn other_guard_denies_are_normalized_as_before() {
+        let out = normalize_tool_error(AppError::GuardDeny("用户未确认 shell".into()), "shell");
+        assert!(matches!(out, AppError::ToolError(s) if s.contains("E_GUARD")));
+        let out = normalize_tool_error(AppError::ParamError("bad".into()), "read_file");
+        assert!(matches!(out, AppError::ToolError(s) if s.contains("E_PARAM")));
+    }
 }
 
 #[cfg(test)]
