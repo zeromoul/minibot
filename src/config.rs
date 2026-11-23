@@ -251,6 +251,9 @@ pub struct GuardCfg {
     /// 允许 shell 工具执行的目录（受限白名单；绝对路径）
     #[serde(default = "d_shell_dirs")]
     pub shell_allow_dirs: Vec<String>,
+    /// 精确文件授权（只放行该文件本身，绝不升级为其所在目录）。
+    #[serde(default)]
+    pub shell_allow_files: Vec<String>,
     /// 允许使用 shell 等管理员工具的 QQ openid 白名单（空 = 无人可用 shell，安全默认）
     #[serde(default)]
     pub admin_openids: Vec<String>,
@@ -265,6 +268,7 @@ impl Default for GuardCfg {
     fn default() -> Self {
         Self {
             shell_allow_dirs: d_shell_dirs(),
+            shell_allow_files: Vec::new(),
             admin_openids: Vec::new(),
             rate_limit_per_min: d_rate(),
             sensitive_tools: Vec::new(),
@@ -652,6 +656,10 @@ fn apply_env_overrides(cfg: &mut Config, issues: &mut Vec<ConfigIssue>) {
         issues,
     );
 
+    set_list(
+        &mut cfg.guard.shell_allow_files,
+        "MINIBOT_SHELL_ALLOW_FILES",
+    );
     set_list(&mut cfg.guard.admin_openids, "MINIBOT_ADMIN_OPENIDS");
     set_num(
         &mut cfg.guard.rate_limit_per_min,
@@ -884,6 +892,20 @@ impl Config {
                 issues.push(ConfigIssue::error(
                     format!("guard.shell_allow_dirs[{idx}]"),
                     format!("必须是绝对路径：{dir}"),
+                ));
+            }
+        }
+        for (idx, file) in self.guard.shell_allow_files.iter().enumerate() {
+            let path = Path::new(file);
+            if !path.is_absolute() {
+                issues.push(ConfigIssue::error(
+                    format!("guard.shell_allow_files[{idx}]"),
+                    format!("必须是绝对路径：{file}"),
+                ));
+            } else if path.is_dir() {
+                issues.push(ConfigIssue::error(
+                    format!("guard.shell_allow_files[{idx}]"),
+                    format!("精确文件授权不能是目录（应写进 shell_allow_dirs）：{file}"),
                 ));
             }
         }

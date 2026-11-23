@@ -304,9 +304,14 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
     );
 
     // ── 文件四件套（实现见 files.rs 纯函数，此处一行注册）──
-    let fs_roots = FsRoots::from_dirs(
+    let fs_roots = FsRoots::from_policy(
         cfg.guard
             .shell_allow_dirs
+            .iter()
+            .map(PathBuf::from)
+            .collect(),
+        cfg.guard
+            .shell_allow_files
             .iter()
             .map(PathBuf::from)
             .collect(),

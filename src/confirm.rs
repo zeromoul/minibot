@@ -132,6 +132,88 @@ impl ConfirmGrants {
             rusqlite::params![conv, user, tool, crate::store::db::Db::now_ms()],
         );
     }
+    /// 该会话+用户的全部已授权工具（用于轮次快照）。
+    pub fn granted_tools(&self, conv: &str, user: &str) -> Vec<String> {
+        let db = self.db.lock();
+        let Ok(mut stmt) =
+            db.prepare("SELECT tool FROM grants WHERE conv_id=?1 AND user_id=?2 ORDER BY tool")
+        else {
+            return Vec::new();
+        };
+        match stmt.query_map(rusqlite::params![conv, user], |r| r.get::<_, String>(0)) {
+            Ok(iter) => iter.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// 把「此刻的授权集合」快照到 turn_grants（msg_id 主键）。入站消息入队时调用。
+    pub fn snapshot_turn(&self, msg_id: &str, conv: &str, user: &str) -> Vec<String> {
+        if msg_id.is_empty() {
+            return Vec::new();
+        }
+        let tools = self.granted_tools(conv, user);
+        let json = serde_json::to_string(&tools).unwrap_or_else(|_| "[]".into());
+        let _ = self.db.lock().execute(
+            "INSERT OR REPLACE INTO turn_grants(msg_id, conv_id, user_id, tools, ts)
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![msg_id, conv, user, json, crate::store::db::Db::now_ms()],
+        );
+        tools
+    }
+
+    /// 读某轮授权快照：(conv_id, tools)。无快照返回 None（回落实时表）。
+    pub fn turn_snapshot(&self, msg_id: &str) -> Option<(String, Vec<String>)> {
+        if msg_id.is_empty() {
+            return None;
+        }
+        let row = {
+            let db = self.db.lock();
+            db.query_row(
+                "SELECT conv_id, tools FROM turn_grants WHERE msg_id=?1",
+                rusqlite::params![msg_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()
+        };
+        row.map(|(conv, text)| {
+            let tools: Vec<String> = serde_json::from_str(&text).unwrap_or_default();
+            (conv, tools)
+        })
+    }
+
+    /// 该轮是否已授权：有快照且会话匹配就只认快照，否则回落实时 grants 表。
+    /// 于是「事后 revoke」不会让已开始的轮次中途改判，也不追溯历史轮次权限。
+    pub fn is_granted_at(&self, msg_id: &str, conv: &str, user: &str, tool: &str) -> bool {
+        if let Some((snap_conv, tools)) = self.turn_snapshot(msg_id)
+            && snap_conv == conv
+        {
+            return tools.iter().any(|t| t == tool);
+        }
+        self.is_granted(conv, user, tool)
+    }
+
+    /// 撤销该会话+用户的全部永久授权；返回删除条数。
+    pub fn revoke_all(&self, conv: &str, user: &str) -> usize {
+        self.db
+            .lock()
+            .execute(
+                "DELETE FROM grants WHERE conv_id=?1 AND user_id=?2",
+                rusqlite::params![conv, user],
+            )
+            .unwrap_or(0)
+    }
+
+    /// 清理过期轮次快照（跟消息保留期同步）。
+    pub fn prune_turns(&self, before_ms: i64) -> usize {
+        self.db
+            .lock()
+            .execute(
+                "DELETE FROM turn_grants WHERE ts < ?1",
+                rusqlite::params![before_ms],
+            )
+            .unwrap_or(0)
+    }
+
     /// 撤销永久授权；返回是否确实存在过。
     pub fn revoke(&self, conv: &str, user: &str, tool: &str) -> bool {
         self.db
@@ -213,5 +295,42 @@ mod tests {
         assert!(g.revoke("c1", "u1", "shell"));
         assert!(!g.is_granted("c1", "u1", "shell"));
         assert!(!g.revoke("c1", "u1", "shell"));
+    }
+
+    #[test]
+    fn turn_snapshot_pins_permissions_per_message() {
+        let (_path, db) = crate::testutil::tmp_db("grants-snap");
+        let g = ConfirmGrants::new(db);
+        g.grant("c1", "u1", "shell");
+        // 消息 m1 入队时只授了 shell
+        assert_eq!(g.snapshot_turn("m1", "c1", "u1"), vec!["shell".to_string()]);
+        assert!(g.is_granted_at("m1", "c1", "u1", "shell"));
+        assert!(!g.is_granted_at("m1", "c1", "u1", "write_file"));
+
+        // 轮次进行中新增授权：已快照的 m1 不受影响（不追溯），m2 才带新权限
+        g.grant("c1", "u1", "write_file");
+        assert!(!g.is_granted_at("m1", "c1", "u1", "write_file"));
+        g.snapshot_turn("m2", "c1", "u1");
+        assert!(g.is_granted_at("m2", "c1", "u1", "write_file"));
+
+        // 轮次进行中 revoke：快照仍然生效（已开始的轮次不中途改判）
+        g.revoke("c1", "u1", "shell");
+        assert!(g.is_granted_at("m1", "c1", "u1", "shell"));
+        // 无快照的新消息回落实时表 → 已撤销即拒绝
+        assert!(!g.is_granted_at("m3", "c1", "u1", "shell"));
+    }
+
+    #[test]
+    fn revoke_all_clears_every_tool_of_the_pair() {
+        let (_path, db) = crate::testutil::tmp_db("grants-revoke-all");
+        let g = ConfirmGrants::new(db);
+        g.grant("c1", "u1", "shell");
+        g.grant("c1", "u1", "write_file");
+        g.grant("c2", "u1", "shell"); // 别的会话不受影响
+        assert_eq!(g.revoke_all("c1", "u1"), 2);
+        assert!(!g.is_granted("c1", "u1", "shell"));
+        assert!(!g.is_granted("c1", "u1", "write_file"));
+        assert!(g.is_granted("c2", "u1", "shell"));
+        assert_eq!(g.revoke_all("c1", "u1"), 0);
     }
 }

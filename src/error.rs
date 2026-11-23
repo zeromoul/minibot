@@ -4,6 +4,10 @@ use thiserror::Error;
 
 pub type AppResult<T> = Result<T, AppError>;
 
+/// 硬边界说明：权限拒绝不是瞬时故障，换路径/换工具/改参数重试都无效。
+pub const BOUNDARY_NOTE: &str =
+    "（硬边界：不是瞬时故障，换路径、换工具或改参数重试都不会成功，需要管理员在配置里放行）";
+
 #[derive(Debug, Error)]
 pub enum AppError {
     #[error("config: {0}")]
@@ -54,6 +58,11 @@ impl AppError {
 
     pub fn is_recoverable(&self) -> bool {
         !matches!(self, AppError::Fatal(_) | AppError::BudgetExhausted(_))
+    }
+
+    /// 硬边界拒绝：附「换路径/换工具重试无效」说明，避免模型绕行尝试。
+    pub fn boundary(msg: impl std::fmt::Display) -> AppError {
+        AppError::GuardDeny(format!("{msg}{BOUNDARY_NOTE}"))
     }
 
     /// 带消息的数据库错误（保留 #[from] 供 `?` 直接转换 rusqlite::Error）。

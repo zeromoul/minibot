@@ -83,7 +83,18 @@ minibot config reload     # 让运行中的进程立刻重读（平时 2s 内自
 **热重载分区**（改完是否要重启，日志会直接告诉你）：
 
 - 立即生效：`qq.allow_from / ack_message / msg_format / media_dir`、`guard.admin_openids / rate_limit_per_min`、`agent.max_parallel_nodes / heartbeat_minutes`、`memory.*`（除 `db_path`）
-- 需 `minibot restart`：`qq.app_id / app_secret / sandbox / intents / heartbeat_ms`、`llm.*`、`[[mcp]]`、`agent.max_subagents / max_read_concurrency`、`memory.db_path`、`guard.shell_allow_dirs`
+- 需 `minibot restart`：`qq.app_id / app_secret / sandbox / intents / heartbeat_ms`、`llm.*`、`[[mcp]]`、`agent.max_subagents / max_read_concurrency`、`memory.db_path`、`guard.shell_allow_dirs`、`guard.shell_allow_files`
+
+## 权限边界（四条硬规则）
+
+| 规则 | 行为 | 出处 |
+|---|---|---|
+| 精确文件 ≠ 目录 | `guard.shell_allow_files` 只放行文件本身；同名路径变目录、或指向其子路径一律拒绝 | `src/tools/files.rs` `exact_file_allowed` |
+| 权限随消息快照 | 入站消息入队时把当时有效的永久授权钉在 `msg_id`（`turn_grants` 表），之后 `revoke` / 新 `grant` 不追溯本轮 | `src/confirm.rs` `snapshot_turn` / `is_granted_at` |
+| 硬边界不重试 | 越界错误带「换路径、换工具或改参数重试都不会成功」，避免模型绕行 | `src/error.rs` `BOUNDARY_NOTE` |
+| 可撤销 | `revoke <tool>` / `revoke all` / `撤销` 撤销永久授权，回复给出条数 | `src/runtime.rs` 4.5 步 |
+
+轮次快照随消息保留期清理（`msg_retention_days + 1` 天）。
 
 这些值是装配期固化进 TokenManager / LlmClient / Embedder / Registry / Db 的，热换会半新半旧——所以只提示、不硬改。
 

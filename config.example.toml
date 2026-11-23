@@ -85,6 +85,8 @@ heartbeat_minutes = 30         # heartbeat 巡检间隔（分钟，0=禁用）
 
 [guard]
 # shell_allow_dirs = 留空则默认 ["<home>/sandbox"]；自定义时必须是绝对路径
+# shell_allow_files = []                                       # 精确文件授权：只放行该文件本身，不允许变成其所在目录
+#                                                              # 例：["<home>/HEARTBEAT.md"]；写目录会校验失败
 admin_openids = []                                             # 可用 shell / spawn_task 的 QQ openid（扫码绑定自动回填）
 rate_limit_per_min = 20                                        # 每用户每分钟回复上限
 sensitive_tools = []                                           # 额外要求二次确认的工具名
@@ -96,7 +98,7 @@ sensitive_tools = []                                           # 额外要求二
 #   MINIBOT_LLM_EMBED_MODEL / MINIBOT_LLM_PROXY
 #   MINIBOT_DB_PATH
 #   MINIBOT_MAX_SUBAGENTS / MINIBOT_MAX_PARALLEL_NODES / MINIBOT_HEARTBEAT_MINUTES
-#   MINIBOT_ADMIN_OPENIDS（逗号分隔）/ MINIBOT_RATE_LIMIT
+#   MINIBOT_ADMIN_OPENIDS（逗号分隔）/ MINIBOT_SHELL_ALLOW_FILES（逗号分隔）/ MINIBOT_RATE_LIMIT
 #
 # ── 生效时机（热重载，文件改动 2s 内生效）──────────────────────────
 #   立即生效：qq.allow_from/ack_message/msg_format/media_dir、guard.admin_openids/

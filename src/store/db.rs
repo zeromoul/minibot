@@ -191,6 +191,17 @@ CREATE TABLE IF NOT EXISTS grants (
 );
 CREATE INDEX IF NOT EXISTS idx_grants ON grants(conv_id, user_id);
 
+-- 轮次权限快照：入站消息入队时把当时有效的授权集合钉在 msg_id 上，
+-- 之后 revoke / 新 grant 都不追溯已开始的轮次（历史权限不漂移）。
+CREATE TABLE IF NOT EXISTS turn_grants (
+  msg_id TEXT PRIMARY KEY,
+  conv_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  tools TEXT NOT NULL,
+  ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_turn_grants_ts ON turn_grants(ts);
+
 -- 用户级定时任务（nanobot cron 同款；name=heartbeat 为受保护系统任务）
 CREATE TABLE IF NOT EXISTS cron_jobs (
   id TEXT PRIMARY KEY,

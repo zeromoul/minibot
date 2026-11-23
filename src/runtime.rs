@@ -134,9 +134,12 @@ impl ToolExecutor for RuntimeExecutor {
                 .side_effect_of(&tool)
                 .map(|s| s != SideEffect::Read)
                 .unwrap_or(false)
-                && !self
-                    .grants
-                    .is_granted(&ctx.conversation_id, &ctx.user_openid, &tool);
+                && !self.grants.is_granted_at(
+                    &ctx.msg_id,
+                    &ctx.conversation_id,
+                    &ctx.user_openid,
+                    &tool,
+                );
             let hook: Option<ConfirmClosure> = if needs_confirm {
                 let pending = self.pending.clone();
                 let conv = ctx.conversation_id.clone();
@@ -498,6 +501,9 @@ impl Runtime {
         } else {
             ev.msg_id.clone()
         };
+        // 轮次权限快照：把这轮开始时有效的永久授权集合钉在该 msg_id 上，
+        // 之后 revoke / 新 grant 都不追溯本轮（历史权限不漂移）。
+        self.grants.snapshot_turn(&msg_id, &conv_id, &user_openid);
         let trace_id = format!("{conv_id}-{msg_id}");
         let t0 = std::time::Instant::now();
         tracing::info!(
@@ -533,8 +539,11 @@ impl Runtime {
         let lower = content.to_lowercase();
         if lower == "cancel"
             || lower == "取消"
+            || lower == "revoke"
+            || lower == "撤销"
             || lower.starts_with("confirm")
             || lower.starts_with("grant")
+            || lower.starts_with("revoke ")
         {
             let now = Db::now_ms();
             if lower == "cancel" || lower == "取消" {
@@ -549,6 +558,27 @@ impl Runtime {
                     },
                 )
                 .await?;
+                return Ok(());
+            }
+            // 撤销语义：revoke / revoke all / revoke <tool> / 撤销
+            if lower == "revoke" || lower == "撤销" || lower.starts_with("revoke ") {
+                let arg = lower
+                    .strip_prefix("revoke ")
+                    .unwrap_or("")
+                    .trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+                let text = if arg.is_empty() || arg == "all" {
+                    let n = self.grants.revoke_all(&conv_id, &user_openid);
+                    if n == 0 {
+                        "当前没有任何永久授权。".to_string()
+                    } else {
+                        format!("已撤销全部永久授权（{n} 条），之后这类操作都要重新确认。")
+                    }
+                } else if self.grants.revoke(&conv_id, &user_openid, arg) {
+                    format!("已撤销 {arg} 的永久授权，之后该工具要重新确认。")
+                } else {
+                    format!("没有找到 {arg} 的永久授权。")
+                };
+                self.reply(&conv_id, &msg_id, &text).await?;
                 return Ok(());
             }
             // 永久授权：grant <tool>（容忍无空格/多空格，如 grantshell）——
@@ -1833,6 +1863,14 @@ pub async fn maintenance_loop(db: Arc<Db>, hot: Arc<HotCfg>, supervisor: Supervi
                     Ok(n) if n > 0 => info!("终结任务清除: {n} 个"),
                     Ok(_) => {}
                     Err(e) => warn!("purge_tasks 失败: {e}"),
+                }
+                // 轮次权限快照与消息同寿命（多留 1 天余量）
+                let snap_cutoff =
+                    Db::now_ms() - (cfg.memory.msg_retention_days as i64 + 1) * 86_400_000;
+                let pruned = crate::confirm::ConfirmGrants::new(db.clone())
+                    .prune_turns(snap_cutoff);
+                if pruned > 0 {
+                    info!("轮次快照清除: {pruned} 条");
                 }
             }
             _ = idle_tick.tick() => {

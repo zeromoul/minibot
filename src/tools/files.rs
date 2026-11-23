@@ -21,15 +21,41 @@ pub const LIST_MAX_ENTRIES: usize = 500;
 #[derive(Debug, Clone)]
 pub struct FsRoots {
     pub roots: Vec<PathBuf>,
+    /// 精确文件授权：只放行这些文件本身，绝不升级为其所在目录。
+    pub files: Vec<PathBuf>,
 }
 
 impl FsRoots {
     pub fn from_dirs(dirs: Vec<PathBuf>) -> Self {
+        Self::from_policy(dirs, Vec::new())
+    }
+
+    /// 目录根 + 精确文件白名单（精确文件不会变成目录授权）。
+    pub fn from_policy(dirs: Vec<PathBuf>, files: Vec<PathBuf>) -> Self {
         let mut roots = dirs;
         if roots.is_empty() {
             roots.push(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         }
-        Self { roots }
+        Self { roots, files }
+    }
+
+    /// 路径比较键：Windows 大小写不敏感（等价 nanobot 的 os.path.normcase）。
+    fn path_key(p: &Path) -> String {
+        let s = p.to_string_lossy().to_string();
+        if cfg!(windows) { s.to_lowercase() } else { s }
+    }
+
+    /// 是否命中精确文件授权。与 nanobot 同款条款：目录不算、子路径不算。
+    fn exact_file_allowed(&self, canonical: &Path) -> bool {
+        if self.files.is_empty() || canonical.is_dir() {
+            return false;
+        }
+        let key = Self::path_key(canonical);
+        self.files.iter().any(|f| {
+            f.canonicalize()
+                .map(|c| Self::path_key(&c) == key)
+                .unwrap_or(false)
+        })
     }
 
     fn primary(&self) -> &Path {
@@ -63,14 +89,17 @@ impl FsRoots {
         let canonical = probe
             .canonicalize()
             .map_err(|e| AppError::ParamError(format!("路径不可解析 {joined:?}: {e}")))?;
-        let ok = self.roots.iter().any(|r| {
+        let in_root = self.roots.iter().any(|r| {
             r.canonicalize()
                 .map(|cr| canonical.starts_with(&cr))
                 .unwrap_or(false)
         });
-        if !ok {
-            return Err(AppError::GuardDeny(format!(
-                "路径越界（不在允许目录内）: {raw}"
+        // 精确文件授权只对「路径本身」生效：只要还需要新建尾部组件
+        // （说明目标是某个尚不存在的子路径），就不能靠祖先文件的授权放行。
+        let exact = need_create.is_empty() && self.exact_file_allowed(&canonical);
+        if !in_root && !exact {
+            return Err(AppError::boundary(format!(
+                "路径越界（不在允许目录/文件清单内）: {raw}"
             )));
         }
         let mut out = canonical;
@@ -342,6 +371,36 @@ mod tests {
         assert!(roots.resolve(evil.to_str().unwrap()).is_err());
         // 不存在但父目录在 root 内 → 通过（写文件前置校验）
         assert!(roots.resolve("newdir/new.txt").is_ok());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn exact_file_grant_allows_file_but_not_children_or_directory() {
+        let tmp = crate::testutil::tmp_dir("fs-exact");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let root = tmp.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let secret = tmp.join("secret.txt");
+        std::fs::write(&secret, "sv").unwrap();
+
+        // 只授精确文件，root 内路径照旧放行
+        let roots = FsRoots::from_policy(vec![root.clone()], vec![secret.clone()]);
+        assert!(roots.resolve(secret.to_str().unwrap()).is_ok());
+        assert!(roots.resolve(root.join("a.txt").to_str().unwrap()).is_ok());
+
+        // 精确文件授权不得升级成目录：子路径必须被拒
+        let child = secret.join("child.txt");
+        let err = roots.resolve(child.to_str().unwrap()).unwrap_err();
+        assert!(
+            matches!(err, AppError::GuardDeny(ref m) if m.contains("硬边界")),
+            "{err}"
+        );
+
+        // 同名路径变成目录后也不再放行（不因 is_dir 而放宽）
+        std::fs::remove_file(&secret).unwrap();
+        std::fs::create_dir_all(&secret).unwrap();
+        let err = roots.resolve(secret.to_str().unwrap()).unwrap_err();
+        assert!(matches!(err, AppError::GuardDeny(_)), "{err}");
         std::fs::remove_dir_all(&tmp).ok();
     }
 }
