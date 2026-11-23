@@ -18,7 +18,6 @@ pub enum Verdict {
 pub const CIRCUIT_FAIL_WINDOW_SECS: u64 = 600;
 pub const CIRCUIT_FAIL_THRESHOLD: u32 = 5;
 pub const CIRCUIT_COOLDOWN_SECS: u64 = 300;
-pub const LOOP_DETECTED_X: usize = 3;
 pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 
 /// 工具熔断状态表：tool -> (失败计数, 窗口起点, open_until)
@@ -29,8 +28,6 @@ pub struct Guard {
     /// 每用户每分钟回复计数
     rate: Mutex<HashMap<String, (u32, Instant)>>,
     circuit: Mutex<CircuitMap>,
-    /// 循环检测：tool+args_hash -> 计数
-    loop_keys: Mutex<HashMap<String, usize>>,
 }
 
 pub struct InputCheck {
@@ -45,7 +42,6 @@ impl Guard {
         Self {
             rate: Mutex::new(HashMap::new()),
             circuit: Mutex::new(HashMap::new()),
-            loop_keys: Mutex::new(HashMap::new()),
         }
     }
 
@@ -99,8 +95,11 @@ impl Guard {
         }
     }
 
-    /// P4 工具调用二次校验：白名单 + 循环检测 (tool,args_hash)×3 + 熔断。
-    pub fn check_tool_call(&self, tool: &str, allowlist: &[String], args_hash: &str) -> Verdict {
+    /// P4 工具调用二次校验：白名单 + 熔断。
+    /// 循环检测不在这里：planner::LoopDetector 按「同一节点内连续同 tool+args + 观测哈希
+    /// 无进展」判定，节点结束即重置；总预算由 max_direct_tool_rounds 兜底。
+    /// 全局按 args_hash 计数的旧实现既可用路径写法绕过、又跨轮次误伤，已移除。
+    pub fn check_tool_call(&self, tool: &str, allowlist: &[String]) -> Verdict {
         if !allowlist.is_empty() && !allowlist.iter().any(|a| a == tool || a == "*") {
             return Verdict::Deny;
         }
@@ -113,14 +112,6 @@ impl Guard {
             {
                 return Verdict::Escalate;
             }
-        }
-        // 循环检测
-        let key = format!("{tool}:{args_hash}");
-        let mut loops = self.loop_keys.lock().unwrap();
-        let c = loops.entry(key).or_insert(0);
-        *c += 1;
-        if *c >= LOOP_DETECTED_X {
-            return Verdict::Deny;
         }
         Verdict::Allow
     }
@@ -323,16 +314,25 @@ mod tests {
         assert_eq!(g.check_rate("u1", 5), Verdict::Deny);
     }
     #[test]
-    fn test_loop_and_circuit() {
+    fn test_same_tool_many_times_stays_allowed() {
+        // 旧实现第 3 次同参调用会误伤；循环交 planner::LoopDetector 判定
+        let g = Guard::new();
+        let al = vec!["list_dir".to_string()];
+        for _ in 0..20 {
+            assert_eq!(g.check_tool_call("list_dir", &al), Verdict::Allow);
+        }
+    }
+
+    #[test]
+    fn test_allowlist_and_circuit() {
         let g = Guard::new();
         let al = vec!["shell".to_string()];
-        assert_eq!(g.check_tool_call("shell", &al, "h1"), Verdict::Allow);
-        assert_eq!(g.check_tool_call("shell", &al, "h1"), Verdict::Allow);
-        assert_eq!(g.check_tool_call("shell", &al, "h1"), Verdict::Deny);
+        assert_eq!(g.check_tool_call("shell", &al), Verdict::Allow);
+        assert_eq!(g.check_tool_call("read_file", &al), Verdict::Deny);
         for _ in 0..5 {
             g.tool_result("shell", false);
         }
-        assert_eq!(g.check_tool_call("shell", &al, "h2"), Verdict::Escalate);
+        assert_eq!(g.check_tool_call("shell", &al), Verdict::Escalate);
     }
     #[test]
     fn test_http() {

@@ -190,7 +190,7 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_trace ON audit(trace_id);
 
--- 工具调用预算与循环检测
+-- 工具调用审计（args_hash 仅审计，循环判定在 planner）
 CREATE TABLE IF NOT EXISTS tool_calls (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts INTEGER NOT NULL, conv_id TEXT, agent_id TEXT,

@@ -28,7 +28,7 @@ Planner 层同层并发：DAG 中依赖全部就绪的节点一批 ≤`MAX_PARAL
 - **schema 即契约**：`ToolDef.input_schema` 是 JSON Schema 子集，同时用于
   (a) LLM function 定义（`to_llm_function()`）、(b) dispatch 前参数校验、(c) MCP inputSchema 原样透传。
   一份 schema 三处消费，杜绝 LLM 参数漂移进执行层。
-- **守卫前置**：guard.check_tool_call 在任何执行前拒绝（白名单/熔断 Open/同一 (tool,args_hash)×3 循环），
+- **守卫前置**：guard.check_tool_call 在任何执行前拒绝（白名单/熔断 Open）；循环判定在 planner::LoopDetector（连续同 tool+args 且观测无进展，节点结束重置），非 guard 全局计数，
   熔断阈值复用 guard 常量（5 失败/10min → Open 300s，measured from src/guard/mod.rs）。
 - **写钩子（已接线）**：非 Read 工具执行前过 `confirm_hook: Option<ConfirmHook>`；
   IM 场景完整链路已落地——dispatch 确认钩子在 `src/confirm.rs::PendingConfirms` 注册

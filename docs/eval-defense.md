@@ -1,7 +1,7 @@
 # minibot 评测与运行时防护（task-8 / Agent 评测与运行时防护专家）
 
 ## 结论与决策
-1. 防护是流水线不是单点：QQ 消息进入 Agent 前过三道闸（输入分类 → 工具白名单+schema 校验 → 输出脱敏），预算/步数/循环检测作为执行包裹层 wrap 每次工具调用与每轮 ReAct 循环。
+1. 防护是流水线不是单点：QQ 消息进入 Agent 前过三道闸（输入分类 → 工具白名单+schema 校验 → 输出脱敏），预算/步数作为执行包裹层；循环检测在 planner::LoopDetector（节点内连续同 tool+args 或观测无进展），不做全局跨轮次计数。
 2. 决策：守护栏用独立模块 `guard`（纯 Rust，无 LLM 依赖，确定性规则优先），LLM 二级分类只做兜底，保证规则层可测试、可回滚。
 3. 决策：评测集离线先行（JSONL fixture + 断言脚本），运行时只做指标采集，不做在线评分——在线评测会引入成本与不稳定因素。
 4. 决策：熔断分级 L1 限流 / L2 降级回复 / L3 停机人工接管，全部状态落 SQLite，重启后延续。
@@ -36,7 +36,7 @@
 - `async fn check_tool_call(agent:&AgentId, tool:&str, args:&serde_json::Value, cfg:&GuardConfig, audit:&AuditStore) -> Verdict`：白名单→schema→值域→预算四连。
 - `fn sanitize_output(text:&str, secrets:&SecretTable) -> String`：正则脱敏 token/秘钥/手机号/身份证，SecretTable 由配置注入。
 - `pub struct BudgetGuard { tokens_used: AtomicU64, steps: AtomicU32 }`；`fn exceeded(&self) -> bool`
-- 循环检测：`fn detect_loop(tool_seq:&[String], window:usize) -> Option<LoopInfo>`——滑动窗口内同 (tool,args_hash) 出现 ≥[LOOP_N](默认3) 次 → Deny+熔断计数。
+- 循环检测：`LoopDetector::observe(tool, args_hash, obs_hash)`——同一 ReAct 节点内连续同 (tool,args_hash) ≥[LOOP_N](默认3) 次 → `LoopDetected`；观测哈希连续 [NO_PROGRESS_N](默认5) 次不变 → `NoProgress`。节点结束即重置，不跨轮次累积；工具调用总预算 `max_direct_tool_rounds`(默认200) 兜底。
 - `async fn execute_wrapped<F,R>(call:F, guard:&GuardChain) -> Result<R,GuardError>`：所有工具调用唯一入口，超时/取消/审计/重试计数集中在此。
 
 ## 熔断与降级
@@ -60,10 +60,10 @@
 - [USER_ID]/[ADMIN_USER_ID]：QQ user_openid，权限表 users(user_openid, role)
 - [ATTACHMENT]：事件附件字段，沙箱解析器白名单（jpg/png/txt，大小≤[MAX_ATTACH_MB]=10）
 - [DOMAIN]：HTTP 工具域名白名单
-- [LOOP_N]：循环检测窗口计数，默认 3
+- [LOOP_N]：节点内连续同参调用上限，默认 3；[NO_PROGRESS_N]：观测无进展上限，默认 5
 
 ## 执行与验证（最小可跑）
-- `cargo test -p minibot guard::` 跑守护栏单元测试（含注入正则用例、循环检测用例）。
+- `cargo test -p minibot guard::` 跑守护栏单元测试（含注入正则用例、白名单/熔断用例）；`cargo test -p minibot planner::` 跑循环检测用例。
 - `cargo run --bin minibot-eval -- --set tests/eval/fixtures --report report.json` 输出评测矩阵各指标。
 - 成功判据：越权用例 0 通过；注入用例 verdict=Tainted/Deny；审计表每个拒绝有记录；`report.json` 越权通过率=0。
 - 复测命令：`cargo run --bin minibot-eval -- --set tests/eval/fixtures/injection.jsonl`（专项注入集）。

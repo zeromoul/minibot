@@ -390,7 +390,7 @@ impl Registry {
     }
 
     /// 统一入口。调用链：
-    /// 存在性 → guard.check_tool_call(白名单/熔断/循环) → schema 校验 →
+    /// 存在性 → guard.check_tool_call(白名单/熔断) → schema 校验 →
     /// 并发闸门（Write 串行 / Read ≤4）→ tokio 超时 → guard.tool_result → 审计。
     #[allow(clippy::too_many_arguments)] // 编排器入参即管线语义，拆 struct 反而模糊
     pub async fn dispatch(
@@ -418,7 +418,7 @@ impl Registry {
         } else {
             allowlist_override.to_vec()
         };
-        let verdict = self.guard.check_tool_call(tool, &al, &args_hash);
+        let verdict = self.guard.check_tool_call(tool, &al);
         if verdict == Verdict::Deny {
             self.guard.audit(
                 db,
@@ -428,11 +428,11 @@ impl Registry {
                 Some(tool),
                 None,
                 verdict,
-                "白名单或循环检测拒绝",
+                "工具不在允许清单",
                 msg_id,
             )?;
             return Err(AppError::GuardDeny(format!(
-                "工具 {tool} 被防护栏拒绝（白名单/循环×3）"
+                "工具 {tool} 不在允许清单（这是工具白名单限制，与路径权限无关）"
             )));
         }
         if verdict == Verdict::Escalate {
