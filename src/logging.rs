@@ -35,8 +35,7 @@ use std::time::{Duration, Instant};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use tracing::level_filters::LevelFilter;
-use tracing_appender::non_blocking::WorkerGuard;
-use tracing_appender::rolling::{Builder, Rotation};
+use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
 use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::layer::{Context, Filter};
@@ -114,11 +113,6 @@ impl Stream {
             "error" | "err" => Some(Stream::Error),
             _ => None,
         }
-    }
-
-    /// 由文件名前缀反查流（用于 gzip 归档扫描）。
-    pub fn from_prefix(prefix: &str) -> Option<Stream> {
-        Stream::ALL.into_iter().find(|s| s.prefix() == prefix)
     }
 }
 
@@ -346,16 +340,68 @@ impl<S: tracing::Subscriber> Filter<S> for DedupFilter {
     }
 }
 
-fn build(
-    stream: Stream,
-    keep_days: usize,
-) -> Option<tracing_appender::rolling::RollingFileAppender> {
-    Builder::new()
-        .rotation(Rotation::DAILY)
-        .filename_prefix(stream.prefix())
-        .max_log_files(keep_days.max(1))
-        .build(crate::service::log_dir())
-        .ok()
+/// 按天目录写入器：`logs/<YYYY-MM-DD>/<prefix>`，跨零点自动换目录。
+///
+/// `tracing_appender::rolling` 只能做到「同目录多文件」，做不到「一天一个目录」，
+/// 所以这里自己管文件句柄：每次写前比一次 UTC 日期，变了就重开文件（`append` 模式）。
+pub struct DateDirWriter {
+    root: PathBuf,
+    prefix: &'static str,
+    date: String,
+    file: Option<std::fs::File>,
+}
+
+impl DateDirWriter {
+    pub fn new(stream: Stream) -> Self {
+        Self::at(crate::service::log_dir(), stream)
+    }
+
+    /// 指定根目录（测试用；生产走 `log_dir()`）。
+    pub fn at(root: PathBuf, stream: Stream) -> Self {
+        Self {
+            root,
+            prefix: stream.prefix(),
+            date: String::new(),
+            file: None,
+        }
+    }
+
+    fn ensure(&mut self) -> std::io::Result<()> {
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        if self.date == today && self.file.is_some() {
+            return Ok(());
+        }
+        let dir = self.root.join(&today);
+        std::fs::create_dir_all(&dir)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(self.prefix))?;
+        self.date = today;
+        self.file = Some(file);
+        Ok(())
+    }
+}
+
+impl Write for DateDirWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.ensure()?;
+        match self.file.as_mut() {
+            Some(f) => f.write_all(buf).map(|_| buf.len()),
+            None => Ok(buf.len()),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.file.as_mut() {
+            Some(f) => f.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+fn build(stream: Stream) -> Option<(NonBlocking, WorkerGuard)> {
+    Some(tracing_appender::non_blocking(DateDirWriter::new(stream)))
 }
 
 /// 初始化全局 subscriber。返回的 guard 必须存活到进程退出。
@@ -373,10 +419,9 @@ pub fn init(cfg: &crate::config::Config) -> Vec<WorkerGuard> {
                       rt: Arc<LogRuntime>,
                       layers: &mut Vec<Box<dyn Layer<Registry> + Send + Sync>>,
                       guards: &mut Vec<WorkerGuard>| {
-        let Some(appender) = build(stream, cfg.log.keep_days) else {
+        let Some((writer, guard)) = build(stream) else {
             return;
         };
-        let (writer, guard) = tracing_appender::non_blocking(appender);
         guards.push(guard);
         layers.push(
             fmt::layer()
@@ -508,73 +553,77 @@ pub fn compress_old_logs(cfg: &crate::config::Config) -> GzStats {
     )
 }
 
-/// 可测的核心：给定目录、保留天数、归档阈值与"今天"。
+/// 可测的核心：给定日志根目录、保留天数、归档阈值与"今天"。
+///
+/// 目录布局是 `logs/<YYYY-MM-DD>/<prefix>`，所以归档单位是**日期目录**：
+/// 超 `keep_days` 的目录整个删掉；超 `gz_after_days` 的目录逐文件压成 `.gz`（保留目录）。
 pub fn compress_in(
-    dir: &Path,
+    root: &Path,
     keep_days: usize,
     gz_after_days: u64,
     today: chrono::NaiveDate,
 ) -> GzStats {
     let mut stats = GzStats::default();
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = std::fs::read_dir(root) else {
         return stats;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
-            continue;
-        };
-        if path.is_dir() {
+        let dir = entry.path();
+        if !dir.is_dir() {
             continue;
         }
-        let Some((stream, date)) = parse_log_name(&name) else {
+        let Some(name) = dir.file_name().map(|n| n.to_string_lossy().to_string()) else {
+            continue;
+        };
+        let Ok(date) = chrono::NaiveDate::parse_from_str(&name, "%Y-%m-%d") else {
             continue;
         };
         let age = (today - date).num_days();
         if age < 0 {
             continue;
         }
-        // 1) 超过 keep_days 的一律删除（.gz 与未压缩都算）
+        // 1) 整个日期目录超期 → 一次删掉
         if age >= keep_days as i64 {
-            if std::fs::remove_file(&path).is_ok() {
+            if std::fs::remove_dir_all(&dir).is_ok() {
                 stats.removed += 1;
             }
             continue;
         }
-        // 2) 超过 gz_after_days 的未压缩文件归档
-        if gz_after_days > 0 && age >= gz_after_days as i64 && !name.ends_with(".gz") {
-            let gz_path = path.with_file_name(format!("{name}.gz"));
-            match gzip_file(&path, &gz_path) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&path);
-                    stats.compressed += 1;
+        // 2) 目录到了归档年龄 → 里面的未压缩文件逐个压
+        if gz_after_days > 0 && age >= gz_after_days as i64 {
+            let Ok(files) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for f in files.flatten() {
+                let path = f.path();
+                if !path.is_file() {
+                    continue;
                 }
-                Err(e) => {
-                    stats.failed += 1;
-                    tracing::warn!(
-                        target: "minibot::logging",
-                        "压缩 {} 失败：{e}",
-                        path.display()
-                    );
+                let Some(fname) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
+                    continue;
+                };
+                if fname.ends_with(".gz") {
+                    continue;
+                }
+                let gz = path.with_file_name(format!("{fname}.gz"));
+                match gzip_file(&path, &gz) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&path);
+                        stats.compressed += 1;
+                    }
+                    Err(e) => {
+                        stats.failed += 1;
+                        tracing::warn!(
+                            target: "minibot::logging",
+                            "压缩 {} 失败：{e}",
+                            path.display()
+                        );
+                    }
                 }
             }
-            let _ = stream;
         }
     }
     stats
-}
-
-/// `qq.log.2026-11-23[.gz]` → (流, 日期)。
-fn parse_log_name(name: &str) -> Option<(Stream, chrono::NaiveDate)> {
-    let (rest, gz) = match name.strip_suffix(".gz") {
-        Some(r) => (r, true),
-        None => (name, false),
-    };
-    let _ = gz;
-    let (prefix, date) = rest.rsplit_once('.')?;
-    let stream = Stream::from_prefix(prefix)?;
-    let date = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
-    Some((stream, date))
 }
 
 fn gzip_file(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -610,9 +659,9 @@ pub fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// 日志文件绝对路径（`<home>/logs/<prefix>.<date>`），供 CLI 与测试复用。
+/// 日志文件绝对路径（`<home>/logs/<YYYY-MM-DD>/<prefix>`），供 CLI 与测试复用。
 pub fn log_path(stream: Stream, date: &str) -> PathBuf {
-    crate::service::log_dir().join(format!("{}.{}", stream.prefix(), date))
+    crate::service::log_dir().join(date).join(stream.prefix())
 }
 
 #[cfg(test)]
@@ -643,8 +692,6 @@ mod tests {
         assert_eq!(Stream::Main.prefix(), "minibot.log");
         assert_eq!(Stream::Error.prefix(), "error.log");
         assert_eq!(Stream::all_names().len(), 6);
-        assert_eq!(Stream::from_prefix("qq.log"), Some(Stream::Qq));
-        assert_eq!(Stream::from_prefix("nope.log"), None);
     }
 
     #[test]
@@ -679,46 +726,55 @@ mod tests {
     }
 
     #[test]
-    fn log_names_parse_for_archiving() {
-        let (stream, date) = parse_log_name("qq.log.2026-11-20").unwrap();
-        assert_eq!(stream, Stream::Qq);
-        assert_eq!(date.to_string(), "2026-11-20");
-        let (stream, _) = parse_log_name("error.log.2026-11-20.gz").unwrap();
-        assert_eq!(stream, Stream::Error);
-        assert!(parse_log_name("README.md").is_none());
-        assert!(parse_log_name("unknown.log.2026-11-20").is_none());
+    fn writer_puts_entries_in_a_date_directory() {
+        let root = crate::testutil::tmp_dir("logdir");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut w = DateDirWriter::at(root.clone(), Stream::Qq);
+        w.write_all(b"hello\n").unwrap();
+        w.flush().unwrap();
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let path = root.join(&today).join(Stream::Qq.prefix());
+        assert!(path.is_file(), "应落在 {} 下", path.display());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\n");
+        // 同一个写入器继续写：不重开文件、内容追加
+        w.write_all(b"world\n").unwrap();
+        w.flush().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\nworld\n");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn old_logs_are_gzipped_then_pruned() {
-        let dir = crate::testutil::tmp_dir("logzip");
-        std::fs::create_dir_all(&dir).unwrap();
+    fn date_directories_are_gzipped_then_pruned() {
+        let root = crate::testutil::tmp_dir("logzip");
+        std::fs::create_dir_all(&root).unwrap();
         let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 23).unwrap();
-        let write = |name: &str, body: &str| {
+        let make = |day: &str, name: &str, body: &str| {
+            let dir = root.join(day);
+            std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join(name), body).unwrap();
         };
-        write("qq.log.2026-11-22", "old-but-kept\n"); // age 1：留着
-        write("qq.log.2026-11-10", "archive-me\n"); // age 13：压缩
-        write("llm.log.2026-11-01", "too-old\n"); // age 22：删除
-        write("error.log.2026-11-05.gz", "already\n"); // 已压缩但超期：删除
-        write("README.md", "not-a-log\n"); // 无关文件不动
+        make("2026-11-22", "qq.log", "kept\n"); // age 1：留着
+        make("2026-11-10", "qq.log", "archive-me\n"); // age 13：压缩
+        make("2026-11-10", "agent.log", "archive-me-too\n"); // 同目录都要压
+        make("2026-11-01", "llm.log", "too-old\n"); // age 22：整目录删
+        std::fs::create_dir_all(root.join("not-a-date")).unwrap();
+        std::fs::write(root.join("not-a-date").join("x.log"), "keep\n").unwrap();
 
-        let stats = compress_in(&dir, 14, 7, today);
-        assert_eq!(stats.compressed, 1, "{stats:?}");
-        assert_eq!(stats.removed, 2, "{stats:?}");
-        assert!(dir.join("qq.log.2026-11-22").exists());
-        assert!(!dir.join("qq.log.2026-11-10").exists());
-        assert!(dir.join("qq.log.2026-11-10.gz").exists());
-        assert!(!dir.join("llm.log.2026-11-01").exists());
-        assert!(!dir.join("error.log.2026-11-05.gz").exists());
-        assert!(dir.join("README.md").exists());
+        let stats = compress_in(&root, 14, 7, today);
+        assert_eq!(stats.compressed, 2, "{stats:?}");
+        assert_eq!(stats.removed, 1, "{stats:?}");
+        assert!(root.join("2026-11-22").join("qq.log").exists());
+        assert!(!root.join("2026-11-10").join("qq.log").exists());
+        assert!(root.join("2026-11-10").join("qq.log.gz").exists());
+        assert!(root.join("2026-11-10").join("agent.log.gz").exists());
+        assert!(!root.join("2026-11-01").exists());
+        assert!(root.join("not-a-date").join("x.log").exists());
 
-        // 解压内容必须与原文一致
-        let gz = std::fs::read(dir.join("qq.log.2026-11-10.gz")).unwrap();
+        let gz = std::fs::read(root.join("2026-11-10").join("qq.log.gz")).unwrap();
         let mut out = String::new();
         std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&gz[..]), &mut out)
             .unwrap();
         assert_eq!(out, "archive-me\n");
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -151,28 +151,31 @@ fn daily_log_path(stream: Stream) -> PathBuf {
     crate::logging::log_path(stream, &chrono::Utc::now().format("%Y-%m-%d").to_string())
 }
 
-/// 目录下该流最新的日志文件（文件名 `prefix.YYYY-MM-DD` 天然可按字典序比较）。
+/// 该流最新的日志文件：按日期目录倒序找第一个存在的 `logs/<YYYY-MM-DD>/<prefix>`。
+///
+/// 目录名是零填充的 ISO 日期，字典序比较即时间序；跨零点时新目录一出现就自然切过去。
 fn newest_log_file(stream: Stream) -> Option<PathBuf> {
-    let prefix = format!("{}.", stream.prefix());
-    let mut files: Vec<PathBuf> = std::fs::read_dir(log_dir())
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(log_dir())
         .ok()?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .map(|n| n.to_string_lossy().starts_with(&prefix))
-                .unwrap_or(false)
-        })
+        .filter(|p| p.is_dir())
         .collect();
-    files.sort();
-    files.pop()
+    dirs.sort();
+    for dir in dirs.iter().rev() {
+        let candidate = dir.join(stream.prefix());
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// 读取指定流最近 `lines` 行；`stream=None` 表示把当日各流按时间戳归并。
 fn read_tail_of(stream: Stream, lines: usize) -> Result<String, String> {
     let Some(path) = newest_log_file(stream) else {
         return Err(format!(
-            "未找到日志文件（{}/{}．YYYY-MM-DD）",
+            "未找到日志文件（{}/YYYY-MM-DD/{}）",
             log_dir().display(),
             stream.prefix()
         ));
@@ -198,7 +201,7 @@ fn read_tail_all(lines: usize) -> Result<String, String> {
     }
     if merged.is_empty() {
         return Err(format!(
-            "未找到任何日志文件（{}/*.log.YYYY-MM-DD）",
+            "未找到任何日志文件（{}/YYYY-MM-DD/<prefix>）",
             log_dir().display()
         ));
     }

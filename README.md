@@ -49,7 +49,7 @@ minibot config check                       # 体检：逐字段报错，退出�
 ~/.minibot/                     # Windows: %USERPROFILE%\.minibot
 ├── config.toml                 # 配置（minibot onboard 生成）
 ├── minibot.db  (+wal/shm)      # 记忆 / 任务 / 审计 / 成本
-├── logs/                      # 分流日志（minibot/qq/llm/agent/cron/error .log.YYYY-MM-DD）
+├── logs/YYYY-MM-DD/          # 一天一个目录，内含 minibot/qq/llm/agent/cron/error.log
 ├── run/minibot.json|lock|stop  # 后台实例状态、启动锁、停止标志
 ├── sandbox/                    # 附件与 shell 工作目录（默认）
 └── skills/                     # 可选：技能目录
@@ -129,7 +129,7 @@ cargo build --release
 
 - **Windows**：生成 `run/minibot-launch.vbs`（`sh.Run ..., 0, False` 隐藏窗口拉起 `minibot start`），并复制一份到当前用户的「启动」文件夹 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\<name>.vbs`——**不需要管理员权限**（`schtasks /SC ONLOGON` 会因拒绝访问失败）。登录即自动启动，重复触发幂等（`start` 发现已有实例直接返回）；卸载删自启副本 + 留档脚本 + 残留同名计划任务。
 - **Linux**：写 `~/.config/systemd/user/minibot.service`（`After=network-online.target`、`Restart=on-failure`、`RestartSec=5`），随后 `daemon-reload`→`enable`→`restart`。
-- **机制**：`run/minibot.json` 记录 `pid/started_at/exe/config/command/log_path`（原子写，兼防 PID 复用误杀）；`run/minibot.lock` 用 `create_new` 抢占，持有者已死自动回收；后台子进程 `Windows=CREATE_NO_WINDOW|CREATE_NEW_PROCESS_GROUP`、`POSIX=process_group(0)`，标准流指向 NUL（日志由 tracing 自己写 `logs/minibot.log.YYYY-MM-DD`，panic 由 hook 落同一文件）。
+- **机制**：`run/minibot.json` 记录 `pid/started_at/exe/config/command/log_path`（原子写，兼防 PID 复用误杀）；`run/minibot.lock` 用 `create_new` 抢占，持有者已死自动回收；后台子进程 `Windows=CREATE_NO_WINDOW|CREATE_NEW_PROCESS_GROUP`、`POSIX=process_group(0)`，标准流指向 NUL（日志由 tracing 自己写 `logs/<YYYY-MM-DD>/minibot.log`，panic 由 hook 落同一文件）。
 - **单实例**：后台实例在跑时前台 `run` 会直接拒绝（退出码 3），避免双实例抢同一条 WS 与同一份数据库；自启脚本走 `start`，同样是幂等的。
 - **验证过的实机路径**：`start`（pid 落盘）→ 前台重复启动 exit 3 → `restart`（新 pid）→ `stop` 1.3s 优雅退出并清理 state → `wscript <启动文件夹副本>` 拉起且 status 可见 → 再次 `wscript` 仍单实例 → `uninstall-service` 清干净。
 
@@ -228,22 +228,22 @@ cargo test --lib --release && cargo build --release
 ```bash
 python -c "import sqlite3;print(sqlite3.connect(r'$HOME/.minibot/minibot.db').execute('PRAGMA integrity_check').fetchone()[0])"   # 期望 ok
 minibot status                                                                                                                    # 期望 pid + 配置/日志路径
-grep -E "reap_orphans|RESUMED|从未收到心跳 ACK" "$HOME/.minibot/logs/minibot.log.$(date -u +%F)" | tail -5
+grep -E "reap_orphans|RESUMED|从未收到心跳 ACK" "$HOME/.minibot/logs/$(date -u +%F)/minibot.log" | tail -5
 ```
 
 ## 日志排错
 
-按模块分流成多个按天滚动文件（UTC 日期），全在 `<home>/logs/` 下 —— 排障时不用在几千行里翻一条 runtime 报错。
+按模块分流成多个文件，**一天一个目录**（UTC 日期）：`<home>/logs/<YYYY-MM-DD>/<流>.log`。一天一个目录的好处是排障只翻当天、清理整目录删、归档整目录压。
 
-| 文件 | 收什么 |
+| 文件（在 `logs/2026-11-23/` 下） | 收什么 |
 | --- | --- |
-| `minibot.log.YYYY-MM-DD` | 主日志：未归类模块 + 第三方 crate（`service`/`hotcfg`/`store`/`skills`…） |
-| `qq.log.*` | `minibot::qq::*`：token / api / gateway / bind |
-| `llm.log.*` | `minibot::llm::*`：请求、回复、HTTP 失败全文 |
-| `agent.log.*` | `runtime` / `agent` / `tools` / `planner` / `memory`：路由决策、工具耗时、子 Agent |
-| `cron.log.*` | `cron` / `heartbeat` |
-| `error.log.*` | **跨模块 WARN/ERROR**（唯一双写流，排障第一跳） |
-| `minibot.out.log` | 后台子进程 / 自重启助手的 stdout（不变） |
+| `minibot.log` | 主日志：未归类模块 + 第三方 crate（`service`/`hotcfg`/`store`/`skills`…） |
+| `qq.log` | `minibot::qq::*`：token / api / gateway / bind |
+| `llm.log` | `minibot::llm::*`：请求、回复、HTTP 失败全文 |
+| `agent.log` | `runtime` / `agent` / `tools` / `planner` / `memory`：路由决策、工具耗时、子 Agent |
+| `cron.log` | `cron` / `heartbeat` |
+| `error.log` | **跨模块 WARN/ERROR**（唯一双写流，排障第一跳） |
+| `minibot.out.log` | 后台子进程 / 自重启助手的 stdout（在 `logs/` 根，不按天） |
 
 ```bash
 minibot logs                       # 默认 error 流（最近 50 行，跟随）
@@ -253,7 +253,7 @@ minibot logs --stream all -n 100   # 按时间戳归并当日各流（不支持 
 ```
 
 - **级别**：`[log] level` 作全局地板（`RUST_LOG` 写成裸级别时以其为准）；`[log.streams]` 按流覆盖，默认 `main/qq/llm/agent=debug`、`cron=info`；`[log].error_level` 决定 `error.log` 门槛（默认 `warn`）。
-- **保留与归档**：`[log].keep_days`（默认 14）映射滚动文件的 `max_log_files`；`[log].gz_after_days`（默认 3）天后未压缩的按天文件每小时自动压成 `.gz`（读历史：`gzip -dc <home>/logs/qq.log.2026-11-10.gz | less`）。
+- **保留与归档**：`[log].keep_days`（默认 14）天后整个日期目录被删；`[log].gz_after_days`（默认 3）天后目录内的文件逐个压成 `.log.gz`（目录保留，读历史：`gzip -dc <home>/logs/2026-11-10/qq.log.gz | less`）。归档由后台任务每小时扫一次。
 - **告警折叠**：`[log].dedupe_window_secs`（默认 60，0=关闭）内同一 `target + 级别` 的 WARN/ERROR 只写首条，其余计数；每 30s 由 `minibot::dedup` 在主日志里汇总一条「折叠了 N 条」。心跳/重连这类噪声不再刷屏，且 `error.log` 与各流各自一致折叠。
 - **级别可热改**：改 `[log].level` / `[log.streams].<流>` 或折叠窗口，2s 内生效（不用重启）——热重载日志里会写「配置已热重载：立即生效 [log.streams.qq]」。
 - **没改级别却看不到某行**：先看该流的级别（`[log.streams]` 默认 main/qq/llm/agent=debug、cron=info），再看是否被折叠（`minibot logs --stream main | grep dedup`）。
