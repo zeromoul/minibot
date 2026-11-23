@@ -241,7 +241,9 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
         reg,
         "shell",
         "在本机执行一条 shell 命令并返回结构化输出（exit/stdout/stderr 分离；cwd 可选，必须取自允许目录；仅限管理员授权流程使用）",
-        SideEffect::Irreversible,
+        // Write（而非 Irreversible）：管理员点过「永久允许 shell」后不再重复审批；
+        // Irreversible 会无视 grants 表导致每次都弹确认卡片。
+        SideEffect::Write,
         Some(SHELL_TIMEOUT_SECS),
         json!({
             "type":"object",
