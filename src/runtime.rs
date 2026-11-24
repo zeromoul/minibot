@@ -17,15 +17,16 @@ use crate::agent::{
 };
 use crate::config::Config;
 use crate::confirm::{ConfirmGrants, PendingConfirms};
-use crate::context::budget::estimate_tokens;
 use crate::context::compress::Compression;
 use crate::context::embedder::Embedder;
 use crate::context::store::MemoryStore;
 use crate::error::{AppError, AppResult};
 use crate::guard::Verdict;
 use crate::hotcfg::HotCfg;
+use crate::llm::bridge::RuntimeLlm;
 use crate::llm::client::{LlmClient, RouteKind};
-use crate::planner::{LlmBridge, Planner, TerminationReason, ToolCtx, ToolExecutor};
+use crate::llm::prompts::BUDGET_EXHAUSTED_FINALIZE_PROMPT;
+use crate::planner::{Planner, TerminationReason, ToolCtx, ToolExecutor};
 use crate::qq::api::QqApi;
 use crate::qq::gateway::QqEvent;
 use crate::store::db::Db;
@@ -36,12 +37,6 @@ const WINDOW_TOKEN_BUDGET: usize = 4000;
 
 /// `grant session <工具|前缀>` 的默认有效期：1 小时（过期自动失效，无需 revoke）。
 const SESSION_GRANT_TTL_MS: i64 = 60 * 60 * 1000;
-/// 直答工具预算耗尽时的收尾提示（nanobot `BUDGET_EXHAUSTED_FINALIZATION_PROMPT` 同款）。
-/// 关键：这次请求不带工具（tools=[]），物理上不允许模型再"请求工具"，只能基于已有证据作答。
-const BUDGET_EXHAUSTED_FINALIZE_PROMPT: &str = "本轮工具调用预算已用尽。仅根据以上对话与工具结果，\
-给出简洁的最终答复；不要调用或请求工具；除非上面的证据明确显示任务已完成，否则不要声称已完成；\
-说明已经做了什么、还剩什么、下一步建议。";
-
 // ─────────────────────────────────────────────────────────────────────────────
 // planner 适配层：ToolExecutor / LlmBridge
 // ─────────────────────────────────────────────────────────────────────────────
@@ -192,49 +187,6 @@ impl ToolExecutor for RuntimeExecutor {
 
     fn list_tools(&self) -> Vec<String> {
         self.reg.list().iter().map(|d| d.name.clone()).collect()
-    }
-}
-
-struct RuntimeLlm {
-    llm: Arc<LlmClient>,
-    db: Arc<Db>,
-    conv_id: String,
-    trace_id: String,
-}
-
-impl LlmBridge for RuntimeLlm {
-    fn complete(
-        &self,
-        kind: &str,
-        prompt: &str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<(String, u64)>> + Send + '_>>
-    {
-        let kind = kind.to_string();
-        let prompt = prompt.to_string();
-        Box::pin(async move {
-            let rk = match kind.as_str() {
-                "plan" => RouteKind::Plan,
-                "summarize" => RouteKind::Summarize,
-                "tool" => RouteKind::ToolCall,
-                "qa" => RouteKind::Qa,
-                _ => RouteKind::Chitchat,
-            };
-            let msgs = vec![json!({"role": "user", "content": prompt})];
-            let text = self
-                .llm
-                .complete(
-                    rk,
-                    &msgs,
-                    kind == "plan",
-                    &self.conv_id,
-                    &self.trace_id,
-                    &self.db,
-                )
-                .await?;
-            // tokens 估算（chars/3），planner 只用于预算消耗计数
-            let tok = (estimate_tokens(&prompt) + estimate_tokens(&text)) as u64;
-            Ok((text, tok))
-        })
     }
 }
 
@@ -868,7 +820,13 @@ impl Runtime {
         } else {
             format!("{content}[图片×{}]", images.len())
         };
-        self.append_short_term(&conv_id, "user", &log_content, &msg_id)?;
+        crate::context::shortterm::append_short_term(
+            &self.db,
+            &conv_id,
+            "user",
+            &log_content,
+            &msg_id,
+        )?;
         let _ = Compression::new(&self.db)
             .maybe_compress(&conv_id, self.cfg().memory.short_max_msgs, Some(&self.llm))
             .await;
@@ -912,28 +870,13 @@ impl Runtime {
         //    单聊长文本走流式打字机），媒体由模型在回合中经 send_file 工具主动发送。
         //    reply 保留宽容解析：模型若仍输出旧 JSON 协议也能正确渲染。
         self.reply(&conv_id, &msg_id, &answer).await?;
-        self.append_short_term(&conv_id, "assistant", &answer, "")?;
+        crate::context::shortterm::append_short_term(&self.db, &conv_id, "assistant", &answer, "")?;
         tracing::info!(
             conv = %conv_id, trace_id = %trace_id,
             total_ms = t0.elapsed().as_millis() as u64,
             answer = %crate::logging::truncate(&answer, 200),
             "回复完成"
         );
-        Ok(())
-    }
-
-    fn append_short_term(
-        &self,
-        conv_id: &str,
-        role: &str,
-        content: &str,
-        msg_id: &str,
-    ) -> AppResult<()> {
-        self.db.lock().execute(
-            "INSERT INTO short_term_log(conv_id, role, content, msg_id, ts) VALUES(?1,?2,?3,?4,?5)",
-            rusqlite::params![conv_id, role, content, msg_id, Db::now_ms()],
-        )
-        .map_err(AppError::db)?;
         Ok(())
     }
 
@@ -1139,7 +1082,7 @@ impl Runtime {
                     "content": crate::logging::truncate(&text, 4000)
                 }));
             }
-            trim_tool_history(&mut msgs, prompt_budget_chars);
+            crate::llm::history::trim_tool_history(&mut msgs, prompt_budget_chars);
         }
         // 预算耗尽：不是硬失败，而是转入一次「无工具收尾」请求
         // （nanobot agent/runner.py:1336 _try_finalize_after_max_iterations 同款语义）。
@@ -1361,7 +1304,8 @@ impl Runtime {
                 Ok(_) => info!(conv = %conv_id, "已发送中断回执"),
                 Err(e) => warn!("中断回执发送失败({conv_id}): {e}"),
             }
-            let _ = self.append_short_term(
+            let _ = crate::context::shortterm::append_short_term(
+                &self.db,
                 &conv_id,
                 "assistant",
                 "（系统：上次处理被中断，已提示用户重发）",
@@ -1480,8 +1424,20 @@ impl Runtime {
                 crate::persona::PersonaKind::Main,
             )
             .await?;
-        self.append_short_term(&job.conv_id, "user", &job.message, &msg_id)?;
-        self.append_short_term(&job.conv_id, "assistant", &answer, "")?;
+        crate::context::shortterm::append_short_term(
+            &self.db,
+            &job.conv_id,
+            "user",
+            &job.message,
+            &msg_id,
+        )?;
+        crate::context::shortterm::append_short_term(
+            &self.db,
+            &job.conv_id,
+            "assistant",
+            &answer,
+            "",
+        )?;
         // 主动发送：msg_id 传空 = 不走被动窗口（受平台频控约束）
         self.deliver(&job.conv_id, "", &answer).await?;
         tracing::info!(job = %job.name, conv = %job.conv_id, answer = %crate::logging::truncate(&answer, 200), "cron 任务完成");
@@ -1544,8 +1500,14 @@ impl Runtime {
         } else {
             tracing::debug!(reason = %crate::logging::truncate(&reply, 120), "heartbeat 判定无需通知");
         }
-        self.append_short_term("cron:heartbeat", "assistant", &reply, "")
-            .ok();
+        crate::context::shortterm::append_short_term(
+            &self.db,
+            "cron:heartbeat",
+            "assistant",
+            &reply,
+            "",
+        )
+        .ok();
         Ok(())
     }
 
@@ -1719,113 +1681,5 @@ impl Runtime {
             }
         }
         Ok(())
-    }
-}
-
-/// 工具循环历史预算：超限时从最旧处整组丢弃「assistant(tool_calls)+紧随的全部 tool 结果」，
-/// 永远保留 msgs[0]（system）与 msgs[1]（首条 user）。整组丢弃是硬要求——只删 tool 结果或
-/// 只删 assistant 都会让上游报 400（tool 消息必须回应前一条 assistant 的 tool_calls）。
-fn trim_tool_history(msgs: &mut Vec<serde_json::Value>, budget_chars: usize) {
-    fn total(msgs: &[serde_json::Value]) -> usize {
-        msgs.iter().map(|m| m.to_string().len()).sum()
-    }
-    let mut dropped = 0usize;
-    while msgs.len() > 3 && total(msgs) > budget_chars {
-        let start = 2;
-        let mut end = start + 1;
-        let has_calls = msgs[start]
-            .get("tool_calls")
-            .map(|t| !t.is_null())
-            .unwrap_or(false);
-        if has_calls {
-            while end < msgs.len() && msgs[end].get("role").and_then(|r| r.as_str()) == Some("tool")
-            {
-                end += 1;
-            }
-        }
-        msgs.drain(start..end);
-        dropped += 1;
-    }
-    if dropped > 0 {
-        tracing::warn!(
-            dropped,
-            budget_chars,
-            kept_chars = total(msgs),
-            "工具循环历史超出提示词预算，已丢弃最旧的工具轮组"
-        );
-    }
-}
-
-#[cfg(test)]
-mod trim_tool_history_tests {
-    use super::trim_tool_history;
-    use serde_json::json;
-
-    fn msgs_fixture() -> Vec<serde_json::Value> {
-        vec![
-            json!({"role": "system", "content": "S"}),
-            json!({"role": "user", "content": "U"}),
-            json!({"role": "assistant", "content": null,
-                   "tool_calls": [{"id": "a1", "type": "function", "function": {"name": "shell", "arguments": "{}"}}]}),
-            json!({"role": "tool", "tool_call_id": "a1", "content": "x".repeat(500)}),
-            json!({"role": "assistant", "content": null,
-                   "tool_calls": [{"id": "a2", "type": "function", "function": {"name": "shell", "arguments": "{}"}}]}),
-            json!({"role": "tool", "tool_call_id": "a2", "content": "y".repeat(500)}),
-            json!({"role": "assistant", "content": "done"}),
-        ]
-    }
-
-    fn assert_pairs_intact(msgs: &[serde_json::Value]) {
-        let mut open: Vec<String> = Vec::new();
-        for m in msgs {
-            let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("");
-            if role == "tool" {
-                let id = m.get("tool_call_id").and_then(|i| i.as_str()).unwrap_or("");
-                let pos = open.iter().position(|x| x == id).expect("孤儿 tool 消息");
-                open.remove(pos);
-                continue;
-            }
-            assert!(
-                open.is_empty(),
-                "assistant tool_calls 未被回应完就进入下一条非 tool 消息"
-            );
-            open.clear();
-            if role == "assistant"
-                && let Some(calls) = m.get("tool_calls").and_then(|c| c.as_array())
-            {
-                for c in calls {
-                    if let Some(id) = c.get("id").and_then(|i| i.as_str()) {
-                        open.push(id.to_string());
-                    }
-                }
-            }
-        }
-        assert!(open.is_empty(), "末尾仍有未被回应的 tool_calls");
-    }
-
-    #[test]
-    fn under_budget_is_untouched() {
-        let mut m = msgs_fixture();
-        let before = m.clone();
-        trim_tool_history(&mut m, 100_000);
-        assert_eq!(m, before);
-    }
-
-    #[test]
-    fn over_budget_drops_oldest_group_keeping_pairs() {
-        let mut m = msgs_fixture();
-        trim_tool_history(&mut m, 900);
-        assert_eq!(m[0]["role"], "system");
-        assert_eq!(m[1]["role"], "user");
-        assert!(m.len() < msgs_fixture().len());
-        assert_pairs_intact(&m);
-    }
-
-    #[test]
-    fn never_drops_below_system_and_first_user() {
-        let mut m = msgs_fixture();
-        trim_tool_history(&mut m, 1);
-        assert_eq!(m.len(), 3, "只剩 system + 首条 user + 一条有效组");
-        assert_pairs_intact(&m);
     }
 }

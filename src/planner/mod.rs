@@ -43,17 +43,7 @@ pub trait ToolExecutor: Send + Sync {
     fn list_tools(&self) -> Vec<String>;
 }
 
-/// planner 视角的 LLM 口：complete(kind, prompt) -> (text, tokens_used)。
-pub trait LlmBridge: Send + Sync {
-    #[allow(clippy::type_complexity)] // trait 方法签名即 BoxFuture 形态
-    fn complete(
-        &self,
-        kind: &str,
-        prompt: &str,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(String, u64), AppError>> + Send + '_>,
-    >;
-}
+pub use crate::llm::bridge::LlmBridge;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum NodeStatus {
