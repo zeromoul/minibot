@@ -228,42 +228,16 @@ impl LlmClient {
         router.bad_until = Some(Instant::now() + Duration::from_millis(BAD_COOLDOWN_MS));
     }
 
-    /// 非流式补全（群被动窗口 60min，整段返回后按 1200 字符分段）。
-    pub async fn complete(
+    /// 发送 chat/completions：网络失败重试 1 次（连接抖动/IPv6 假死常见）、
+    /// HTTP 非 2xx 报错带 body、解析失败报错；返回解析后的响应体与原始响应文本（供空回复留痕）。
+    async fn post_chat(
         &self,
+        req: &ChatReq<'_>,
         kind: RouteKind,
-        messages: &[serde_json::Value],
-        json_mode: bool,
         conv_id: &str,
         trace_id: &str,
-        db: &Db,
-    ) -> AppResult<String> {
-        if !self.available() {
-            return Err(AppError::LlmHttp(
-                "LLM 未配置（api_base/api_key 为空）".into(),
-            ));
-        }
-        let tier = self.pick_tier(kind);
-        let model = tier.model(&self.cfg).to_string();
-        let req = ChatReq {
-            model: &model,
-            messages,
-            max_tokens: self.cfg.max_tokens,
-            temperature: self.cfg.temperature,
-            response_format: if json_mode {
-                serde_json::json!({"type":"json_object"})
-            } else {
-                serde_json::Value::Null
-            },
-            tools: serde_json::Value::Null,
-        };
-        let start = Instant::now();
-        tracing::debug!(
-            model, kind = ?kind, tier = ?tier, msgs = messages.len(),
-            prompt_chars = messages.iter().map(|m| m.to_string().len()).sum::<usize>(),
-            json_mode, conv_id, trace_id, "LLM 请求发出"
-        );
-        // 网络失败重试 1 次（连接抖动/IPv6 假死常见）；错误日志带完整源链便于定位
+        model: &str,
+    ) -> AppResult<(ChatResp, String)> {
         let mut resp = None;
         for attempt in 1..=2u32 {
             match self
@@ -273,7 +247,7 @@ impl LlmClient {
                     self.cfg.api_base.trim_end_matches('/')
                 ))
                 .bearer_auth(&self.cfg.api_key)
-                .json(&req)
+                .json(req)
                 .send()
                 .await
             {
@@ -314,20 +288,101 @@ impl LlmClient {
             self.mark_bad();
             return Err(AppError::LlmHttp(format!("chat/completions HTTP {status}")));
         }
-        let body: ChatResp = resp.json().await.map_err(|e| {
+        let raw = resp.text().await.unwrap_or_default();
+        let body: ChatResp = serde_json::from_str(&raw).map_err(|e| {
             tracing::error!(model, conv_id, trace_id, error = %e, "chat/completions 响应解析失败");
             self.mark_bad();
             AppError::LlmBadResponse(format!("{e}"))
         })?;
+        Ok((body, raw))
+    }
+
+    /// 请求一次；若响应为「空」（由调用方谓词判定）则自动重试 1 次；
+    /// 重试仍空则把响应原文留痕进 llm 流 ERROR 并报错。上游偶发 200+空 content
+    /// （上下文过长/内部截断），重试通常能拿到正常回复。
+    async fn chat_with_empty_retry(
+        &self,
+        req: &ChatReq<'_>,
+        kind: RouteKind,
+        conv_id: &str,
+        trace_id: &str,
+        model: &str,
+        is_empty: impl Fn(&ChatResp) -> bool,
+    ) -> AppResult<ChatResp> {
+        let mut retried = false;
+        loop {
+            let (b, raw) = self.post_chat(req, kind, conv_id, trace_id, model).await?;
+            if !is_empty(&b) {
+                return Ok(b);
+            }
+            if !retried {
+                retried = true;
+                tracing::error!(
+                    model, kind = ?kind, conv_id, trace_id,
+                    usage = ?b.usage,
+                    finish_reason = ?b.choices.first().and_then(|c| c.finish_reason.clone()),
+                    "LLM 空回复，自动重试 1 次"
+                );
+                continue;
+            }
+            tracing::error!(
+                model, kind = ?kind, conv_id, trace_id,
+                body = %crate::logging::truncate(&raw, 600),
+                "LLM 空回复（重试后仍空），响应原文已留痕"
+            );
+            self.mark_bad();
+            return Err(AppError::LlmBadResponse("空回复（重试后仍空）".into()));
+        }
+    }
+
+    /// 非流式补全（群被动窗口 60min，整段返回后按 1200 字符分段）。
+    pub async fn complete(
+        &self,
+        kind: RouteKind,
+        messages: &[serde_json::Value],
+        json_mode: bool,
+        conv_id: &str,
+        trace_id: &str,
+        db: &Db,
+    ) -> AppResult<String> {
+        if !self.available() {
+            return Err(AppError::LlmHttp(
+                "LLM 未配置（api_base/api_key 为空）".into(),
+            ));
+        }
+        let tier = self.pick_tier(kind);
+        let model = tier.model(&self.cfg).to_string();
+        let req = ChatReq {
+            model: &model,
+            messages,
+            max_tokens: self.cfg.max_tokens,
+            temperature: self.cfg.temperature,
+            response_format: if json_mode {
+                serde_json::json!({"type":"json_object"})
+            } else {
+                serde_json::Value::Null
+            },
+            tools: serde_json::Value::Null,
+        };
+        let start = Instant::now();
+        tracing::debug!(
+            model, kind = ?kind, tier = ?tier, msgs = messages.len(),
+            prompt_chars = messages.iter().map(|m| m.to_string().len()).sum::<usize>(),
+            json_mode, conv_id, trace_id, "LLM 请求发出"
+        );
+        let body = self
+            .chat_with_empty_retry(&req, kind, conv_id, trace_id, &model, |b| {
+                b.choices
+                    .first()
+                    .map(|c| c.message.content.is_empty())
+                    .unwrap_or(true)
+            })
+            .await?;
         let content = body
             .choices
             .first()
             .map(|c| c.message.content.clone())
             .unwrap_or_default();
-        if content.is_empty() {
-            self.mark_bad();
-            return Err(AppError::LlmBadResponse("空回复".into()));
-        }
         let latency = start.elapsed().as_millis() as i64;
         let (pt, ct, estimated) = match &body.usage {
             Some(u) => (u.prompt_tokens as i64, u.completion_tokens as i64, 0),
@@ -396,49 +451,22 @@ impl LlmClient {
             model, kind = ?kind, tier = ?tier, msgs = messages.len(), tools = tools.len(),
             conv_id, trace_id, "LLM 工具循环请求"
         );
-        let mut resp = None;
-        for attempt in 1..=2u32 {
-            match self
-                .http
-                .post(format!(
-                    "{}/chat/completions",
-                    self.cfg.api_base.trim_end_matches('/')
-                ))
-                .bearer_auth(&self.cfg.api_key)
-                .json(&req)
-                .send()
-                .await
-            {
-                Ok(r) => {
-                    resp = Some(r);
-                    break;
-                }
-                Err(e) => {
-                    if attempt == 2 {
-                        self.mark_bad();
-                        return Err(AppError::LlmHttp(format!("{e}")));
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(800)).await;
-        }
-        let resp = resp.expect("retry loop ensures Some");
-        let status = resp.status();
-        if !status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
-            tracing::error!(
-                model, kind = ?kind, conv_id, trace_id, %status,
-                body = %crate::logging::truncate(&body_text, 600),
-                "chat/completions HTTP 失败"
-            );
-            self.mark_bad();
-            return Err(AppError::LlmHttp(format!("chat/completions HTTP {status}")));
-        }
-        let body: ChatResp = resp.json().await.map_err(|e| {
-            tracing::error!(model, conv_id, trace_id, error = %e, "chat/completions 响应解析失败");
-            self.mark_bad();
-            AppError::LlmBadResponse(format!("{e}"))
-        })?;
+        let body = self
+            .chat_with_empty_retry(&req, kind, conv_id, trace_id, &model, |b| {
+                let empty = b
+                    .choices
+                    .first()
+                    .map(|c| c.message.content.trim().is_empty())
+                    .unwrap_or(true);
+                let no_calls = b
+                    .choices
+                    .first()
+                    .and_then(|c| c.message.tool_calls.as_ref())
+                    .map(|t| t.is_empty())
+                    .unwrap_or(true);
+                empty && no_calls
+            })
+            .await?;
         let msg = body.choices.first().map(|c| &c.message);
         let content = msg.map(|m| m.content.clone()).unwrap_or_default();
         let tool_calls: Vec<ToolCallOut> = msg
@@ -462,10 +490,6 @@ impl LlmClient {
                     .collect()
             })
             .unwrap_or_default();
-        if content.trim().is_empty() && tool_calls.is_empty() {
-            self.mark_bad();
-            return Err(AppError::LlmBadResponse("空回复".into()));
-        }
         let latency = start.elapsed().as_millis() as i64;
         let (pt, ct, estimated) = match &body.usage {
             Some(u) => (u.prompt_tokens as i64, u.completion_tokens as i64, 0),
