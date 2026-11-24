@@ -25,25 +25,41 @@ use super::{
     tool_parts,
 };
 
+/// Responses 协议的供应商能力位。默认是 OpenAI 官方形态；有差异的供应商在自己的
+/// 文件里（见 `xfyun.rs`）声明一份常量交给这里。
+#[derive(Clone, Copy)]
+pub(crate) struct ResponsesQuirks {
+    /// 端点默认地址（`[llm].api_base` 为空时用它）
+    pub base: Option<&'static str>,
+    /// 是否接受图片分片
+    pub images: bool,
+    /// `reasoning` 是否只认 `effort`（不发 `summary`、不发 `include`）
+    pub plain_reasoning: bool,
+    /// 是否用 HTTP 200 + 顶层 `code` 表达业务错误
+    pub business_code: bool,
+}
+
+/// OpenAI 官方形态。
+pub(crate) const GENERIC: ResponsesQuirks = ResponsesQuirks {
+    base: Some("https://api.openai.com/v1"),
+    images: true,
+    plain_reasoning: false,
+    business_code: false,
+};
+
 pub struct Responses {
-    /// 供应商名（同一套 responses 协议下的差异：讯飞星火的 base 与 reasoning 形态）
-    vendor: String,
+    quirks: ResponsesQuirks,
 }
 
 impl Responses {
-    pub fn new(vendor: &str) -> Self {
-        Self {
-            vendor: vendor.to_string(),
-        }
-    }
-    fn xfyun(&self) -> bool {
-        super::is_xfyun(&self.vendor)
+    pub(crate) fn new(quirks: ResponsesQuirks) -> Self {
+        Self { quirks }
     }
 }
 
 impl Default for Responses {
     fn default() -> Self {
-        Self::new("")
+        Self::new(GENERIC)
     }
 }
 
@@ -53,9 +69,8 @@ impl Provider for Responses {
     }
 
     fn caps(&self) -> Caps {
-        let xf = self.xfyun();
         Caps {
-            images: !xf,
+            images: self.quirks.images,
             json_mode: true,
             tools: true,
             reasoning: true,
@@ -63,11 +78,7 @@ impl Provider for Responses {
     }
 
     fn default_base(&self) -> Option<&'static str> {
-        if self.xfyun() {
-            // 讯飞星火 MaaS：responses 在 /v1（chat 在 /v2）
-            return Some("https://maas-api.cn-huabei-1.xf-yun.com/v1");
-        }
-        Some("https://api.openai.com/v1")
+        self.quirks.base
     }
 
     fn prepare(&self, cfg: &LlmCfg, req: &ChannelRequest) -> AppResult<Prepared> {
@@ -103,8 +114,8 @@ impl Provider for Responses {
         }
         if let Some(r) = req.reasoning {
             // 只有推理模型认这个字段；给了就等于要求上游思考，非推理模型会 400
-            if self.xfyun() {
-                // 星火：reasoning 只认 effort（none/low/medium/high/max），无 summary/include
+            if self.quirks.plain_reasoning {
+                // 只认 effort（星火：none/low/medium/high/max），无 summary、无 include
                 body["reasoning"] = json!({"effort": r.effort()});
             } else {
                 body["reasoning"] = json!({"effort": r.effort(), "summary": "auto"});
@@ -125,6 +136,17 @@ impl Provider for Responses {
     fn parse(&self, raw: &str) -> AppResult<ChatResp> {
         let v: Value = serde_json::from_str(raw)
             .map_err(|e| AppError::LlmBadResponse(format!("响应解析失败：{e}")))?;
+        // 部分网关（讯飞星火）用 HTTP 200 + 顶层 code 表达业务错误
+        if self.quirks.business_code
+            && let Some(code) = v.get("code").and_then(Value::as_i64)
+            && code != 0
+        {
+            let msg = v
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("未知错误");
+            return Err(AppError::LlmHttp(format!("业务错误 {code}：{msg}")));
+        }
         if let Some(err) = v.get("error") {
             let msg = err["message"]
                 .as_str()
@@ -439,32 +461,6 @@ mod tests {
         r.reasoning = Some(Reasoning::Off);
         let body = Responses::default().prepare(&cfg(), &r).unwrap().body;
         assert_eq!(body["reasoning"]["effort"], json!("none"));
-    }
-
-    #[test]
-    fn xfyun_defaults_to_its_own_base_and_plain_reasoning() {
-        let mut c = cfg();
-        c.provider = "xfyun".into();
-        c.api_base.clear();
-        let mut r = req(vec![json!({"role": "user", "content": "hi"})]);
-        r.model = "spark-x2.6".into();
-        r.reasoning = Some(Reasoning::Medium);
-        let p = Responses::new("xfyun").prepare(&c, &r).unwrap();
-        assert_eq!(
-            p.url,
-            "https://maas-api.cn-huabei-1.xf-yun.com/v1/responses"
-        );
-        let b = &p.body;
-        assert_eq!(b["reasoning"]["effort"], json!("medium"));
-        assert!(
-            b["reasoning"].get("summary").is_none(),
-            "星火没有 summary 字段"
-        );
-        assert!(
-            b.get("include").is_none(),
-            "星火不支持 encrypted_content 回放"
-        );
-        assert!(!Responses::new("xfyun").caps().images);
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub mod anthropic;
 pub mod gemini;
 pub mod openai;
 pub mod responses;
+pub mod xfyun;
 
 /// 未配置 `[llm].provider` 时的默认供应商（OpenAI 兼容族，覆盖 DeepSeek / Moonshot /
 /// 智谱 / 通义 / OpenRouter / Ollama / vLLM / LM Studio 等绝大多数网关）。
@@ -482,19 +483,28 @@ pub(crate) fn resolve_chain(
         }
     }
     if out.is_empty() {
-        out.push(Box::new(openai::OpenAi::new(vendor)));
+        let quirks = if is_xfyun(vendor) {
+            xfyun::CHAT
+        } else {
+            openai::GENERIC
+        };
+        out.push(Box::new(openai::OpenAi::new(quirks)));
     }
     out
 }
 
 /// 按协议名取适配器；别名已归一（大小写不敏感）。空串 = chat。
 pub(crate) fn for_protocol(name: &str, vendor: &str) -> Option<Box<dyn Provider>> {
+    // 有专属怪癖的供应商在自己的文件里实现协议（供应商 × 协议组合）
+    if is_xfyun(vendor) {
+        return xfyun::for_protocol(name);
+    }
     match name.trim().to_ascii_lowercase().as_str() {
         "" | "chat" | "openai" | "openai-chat" | "completions" | "chat-completions" => {
-            Some(Box::new(openai::OpenAi::new(vendor)))
+            Some(Box::new(openai::OpenAi::new(openai::GENERIC)))
         }
         "responses" | "openai-responses" | "oai-responses" | "responses-api" => {
-            Some(Box::new(responses::Responses::new(vendor)))
+            Some(Box::new(responses::Responses::new(responses::GENERIC)))
         }
         "anthropic" | "messages" | "claude" => Some(Box::new(anthropic::Anthropic)),
         "gemini" | "generatecontent" | "google" | "vertex" => Some(Box::new(gemini::Gemini)),

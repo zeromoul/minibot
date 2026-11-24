@@ -14,25 +14,44 @@ use super::{
     thinking_style, wire_effort,
 };
 
+/// 通用 chat 协议的供应商能力位（怪癖开关）。默认全开（OpenAI 官方/DeepSeek 等）；
+/// 有专属行为的供应商在自己的文件里（见 `xfyun.rs`）声明一份常量交给这里。
+#[derive(Clone, Copy)]
+pub(crate) struct ChatQuirks {
+    /// 端点默认地址（`[llm].api_base` 为空时用它；None = 必须显式给网关）
+    pub base: Option<&'static str>,
+    /// 是否接受 `temperature`
+    pub temperature: bool,
+    /// 是否接受 `response_format`
+    pub json_mode: bool,
+    /// 是否接受图片分片
+    pub images: bool,
+    /// 是否用 HTTP 200 + 顶层 `code` 表达业务错误
+    pub business_code: bool,
+}
+
+/// 「无怪癖」供应商的默认能力位（OpenAI 官方 / DeepSeek / Moonshot / 通义 …）。
+pub(crate) const GENERIC: ChatQuirks = ChatQuirks {
+    base: None,
+    temperature: true,
+    json_mode: true,
+    images: true,
+    business_code: false,
+};
+
 pub struct OpenAi {
-    /// 供应商名（同一套 chat 协议下，少数供应商有专属怪癖：讯飞星火）
-    vendor: String,
+    quirks: ChatQuirks,
 }
 
 impl OpenAi {
-    pub fn new(vendor: &str) -> Self {
-        Self {
-            vendor: vendor.to_string(),
-        }
-    }
-    fn xfyun(&self) -> bool {
-        super::is_xfyun(&self.vendor)
+    pub(crate) fn new(quirks: ChatQuirks) -> Self {
+        Self { quirks }
     }
 }
 
 impl Default for OpenAi {
     fn default() -> Self {
-        Self::new("")
+        Self::new(GENERIC)
     }
 }
 
@@ -42,22 +61,16 @@ impl Provider for OpenAi {
     }
 
     fn caps(&self) -> Caps {
-        // 讯飞星火：content 只支持 text 分片（不收图片），chat 端点也没有 response_format
-        let xf = self.xfyun();
         Caps {
-            images: !xf,
-            json_mode: !xf,
+            images: self.quirks.images,
+            json_mode: self.quirks.json_mode,
             tools: true,
             reasoning: true,
         }
     }
 
     fn default_base(&self) -> Option<&'static str> {
-        if self.xfyun() {
-            // 讯飞星火 MaaS：chat 在 /v2（responses 在 /v1）
-            return Some("https://maas-api.cn-huabei-1.xf-yun.com/v2");
-        }
-        None
+        self.quirks.base
     }
 
     fn prepare(&self, cfg: &LlmCfg, req: &ChannelRequest) -> AppResult<Prepared> {
@@ -74,7 +87,6 @@ impl Provider for OpenAi {
         } else {
             cfg.api_base.trim_end_matches('/').to_string()
         };
-        let xf = self.xfyun();
         let mut body = json!({
             "model": req.model,
             "messages": req.messages,
@@ -85,10 +97,10 @@ impl Provider for OpenAi {
         } else {
             body["max_tokens"] = json!(req.max_tokens);
         }
-        if !xf {
+        if self.quirks.temperature {
             body["temperature"] = json!(req.temperature);
         }
-        if req.json_mode && !xf {
+        if req.json_mode && self.quirks.json_mode {
             body["response_format"] = json!({"type": "json_object"});
         }
         if !req.tools.is_empty() {
@@ -134,7 +146,8 @@ impl Provider for OpenAi {
         let v: Value = serde_json::from_str(raw)
             .map_err(|e| AppError::LlmBadResponse(format!("响应解析失败：{e}")))?;
         // 部分网关（讯飞星火）用 HTTP 200 + 顶层 code 表达业务错误
-        if let Some(code) = v.get("code").and_then(Value::as_i64)
+        if self.quirks.business_code
+            && let Some(code) = v.get("code").and_then(Value::as_i64)
             && code != 0
         {
             let msg = v
@@ -271,53 +284,6 @@ mod tests {
         c.provider = "dashscope".into();
         let body2 = OpenAi::default().prepare(&c, &q).unwrap().body;
         assert_eq!(body2["reasoning_effort"], json!("minimum"));
-    }
-
-    #[test]
-    fn xfyun_chat_drops_temperature_and_uses_max_completion_tokens() {
-        let mut c = cfg();
-        c.provider = "xfyun".into();
-        c.api_base = "https://maas-api.cn-huabei-1.xf-yun.com/v2".into();
-        let mut r = req(Vec::new(), true);
-        r.model = "spark-x2.6".into();
-        r.reasoning = Some(Reasoning::High);
-        let p = OpenAi::new("xfyun").prepare(&c, &r).unwrap();
-        assert_eq!(
-            p.url,
-            "https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions"
-        );
-        let b = &p.body;
-        assert_eq!(
-            b["max_completion_tokens"],
-            json!(64),
-            "星火只认 max_completion_tokens"
-        );
-        assert!(b.get("max_tokens").is_none());
-        assert!(b.get("temperature").is_none(), "温度固定 1，不该显式传");
-        assert_eq!(b["thinking"]["type"], json!("enabled"));
-        assert!(
-            b.get("reasoning_effort").is_none(),
-            "星火只认 thinking.type，不认 reasoning_effort"
-        );
-        assert!(
-            b.get("response_format").is_none(),
-            "chat 端点没有 response_format，JSON 靠提示词约束"
-        );
-    }
-
-    #[test]
-    fn xfyun_caps_disable_images_and_json_mode() {
-        let caps = OpenAi::new("xfyun").caps();
-        assert!(!caps.images, "content 只支持 text 分片");
-        assert!(!caps.json_mode);
-        assert!(OpenAi::default().caps().images, "其它供应商不受影响");
-    }
-
-    #[test]
-    fn business_error_code_is_reported() {
-        let raw = r#"{"code":10013,"message":"invalid api key","id":"x"}"#;
-        let e = OpenAi::default().parse(raw).unwrap_err().to_string();
-        assert!(e.contains("10013") && e.contains("invalid api key"), "{e}");
     }
 
     #[test]
