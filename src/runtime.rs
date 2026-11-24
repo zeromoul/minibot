@@ -2224,9 +2224,6 @@ mod reply_json_tests {
     }
 }
 
-/// 查出「最后一条用户消息之后没有任何助手回复」的会话（断电/强杀留下的半截对话）。
-/// 纯函数：cutoff 之前的历史不算，limit 限制打扰面，按时间倒序。
-
 #[cfg(test)]
 mod outbound_flag_tests {
     use super::*;

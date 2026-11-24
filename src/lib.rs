@@ -6,6 +6,7 @@ pub mod config;
 pub mod confirm;
 pub mod context;
 pub mod cron;
+pub mod dream;
 pub mod error;
 pub mod guard;
 pub mod hotcfg;

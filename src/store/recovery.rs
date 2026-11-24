@@ -7,6 +7,8 @@ use std::sync::Arc;
 use crate::error::AppError;
 use crate::store::db::Db;
 
+/// 查出「最后一条用户消息之后没有任何助手回复」的会话（断电/强杀留下的半截对话）。
+/// 纯函数：cutoff 之前的历史不算，limit 限制打扰面，按时间倒序。
 pub fn unanswered_user_messages(
     db: &Arc<Db>,
     cutoff_ms: i64,

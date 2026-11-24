@@ -5,16 +5,19 @@
 
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use tracing::{info, warn};
 
 use crate::agent::Supervisor;
 use crate::config::Config;
+use crate::context::compress::Compression;
 use crate::context::store::MemoryStore;
 use crate::error::{AppError, AppResult};
 use crate::hotcfg::HotCfg;
 use crate::llm::client::{LlmClient, RouteKind};
 use crate::store::db::Db;
+use rusqlite::params;
+use std::time::Duration;
 
 /// 周期维护：Supervisor 孤儿回收 30s 一次；长期记忆遗忘扫描 10min 一次。
 pub async fn maintenance_loop(db: Arc<Db>, hot: Arc<HotCfg>, supervisor: Supervisor) {
