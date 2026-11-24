@@ -37,7 +37,15 @@ ack_message = "⏳ 处理中…"
 # media_dir = "<home>/sandbox/attachments"
 
 [llm]
+# 供应商适配器：openai（OpenAI 兼容族，默认）/ anthropic / gemini
+#   openai    → 覆盖 DeepSeek、Moonshot、智谱、通义、OpenRouter、Ollama、vLLM、LM Studio、xAI、Groq…
+#   anthropic → Claude Messages API（api_base 留空即官方地址；api_version 留空即 2023-06-01）
+#   gemini    → Google generateContent（api_base 留空即官方地址，模型名进 URL 路径）
+provider = "openai"
+# Anthropic 专用：anthropic-version 头；其他供应商忽略
+api_version = ""
 # OpenAI 兼容接口（DeepSeek / 通义 / 本地 Ollama / 自建网关均可）
+# provider = "anthropic" / "gemini" 时可留空，走该供应商官方默认地址
 api_base = "https://api.deepseek.com/v1"
 # 建议用环境变量占位，别把 key 写进文件：api_key = "${DEEPSEEK_API_KEY}"
 api_key = "${DEEPSEEK_API_KEY}"

@@ -95,6 +95,12 @@ pub struct LlmCfg {
     pub api_base: String,
     #[serde(default)]
     pub api_key: String,
+    /// 供应商适配器：openai（OpenAI 兼容族，默认）/ anthropic / gemini
+    #[serde(default = "d_provider")]
+    pub provider: String,
+    /// Anthropic `anthropic-version` 头；留空用内置默认（2023-06-01）
+    #[serde(default)]
+    pub api_version: String,
     #[serde(default = "d_model")]
     pub model: String,
     #[serde(default = "d_small_model")]
@@ -124,6 +130,8 @@ impl Default for LlmCfg {
         Self {
             api_base: String::new(),
             api_key: String::new(),
+            provider: d_provider(),
+            api_version: String::new(),
             model: d_model(),
             small_model: d_small_model(),
             embed_model: String::new(),
@@ -442,6 +450,9 @@ fn d_temp() -> f32 {
 
 fn d_max_prompt_chars() -> usize {
     80_000
+}
+fn d_provider() -> String {
+    crate::llm::provider::DEFAULT_PROVIDER.to_string()
 }
 fn d_short_max() -> usize {
     24
@@ -775,6 +786,8 @@ fn apply_env_overrides(cfg: &mut Config, issues: &mut Vec<ConfigIssue>) {
 
     set_str(&mut cfg.llm.api_base, "MINIBOT_LLM_API_BASE");
     set_str(&mut cfg.llm.api_key, "MINIBOT_LLM_API_KEY");
+    set_str(&mut cfg.llm.provider, "MINIBOT_LLM_PROVIDER");
+    set_str(&mut cfg.llm.api_version, "MINIBOT_LLM_API_VERSION");
     set_str(&mut cfg.llm.model, "MINIBOT_LLM_MODEL");
     set_str(&mut cfg.llm.small_model, "MINIBOT_LLM_SMALL_MODEL");
     set_str(&mut cfg.llm.embed_model, "MINIBOT_LLM_EMBED_MODEL");
@@ -967,11 +980,26 @@ impl Config {
         }
 
         // LLM：运行必需
-        if self.llm.api_base.trim().is_empty() {
+        let family = crate::llm::provider::for_name(&self.llm.provider);
+        if family.is_none() {
             issues.push(ConfigIssue::error(
-                "llm.api_base",
-                "为空；填 OpenAI 兼容地址（如 https://api.deepseek.com/v1），或跑 `minibot onboard`",
+                "llm.provider",
+                format!(
+                    "不认识：{}（可选 {}）",
+                    self.llm.provider,
+                    crate::llm::provider::NAMES.join(" / ")
+                ),
             ));
+        }
+        // 只有 OpenAI 兼容族必须显式给网关地址；anthropic / gemini 留空即官方默认地址
+        let needs_base = family.map(|p| p.name() == "openai").unwrap_or(true);
+        if self.llm.api_base.trim().is_empty() {
+            if needs_base {
+                issues.push(ConfigIssue::error(
+                    "llm.api_base",
+                    "为空；openai 兼容族必须给网关地址（如 https://api.deepseek.com/v1），或改用 provider = \"anthropic\" / \"gemini\"",
+                ));
+            }
         } else if !(self.llm.api_base.starts_with("http://")
             || self.llm.api_base.starts_with("https://"))
         {

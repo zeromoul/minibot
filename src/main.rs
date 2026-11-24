@@ -410,8 +410,13 @@ fn config_cmd(action: ConfigAct, config: &str) {
                     }
                 }
                 println!(
-                    "   LLM: {} / {}    QQ: {}    DB: {}",
-                    cfg.llm.api_base,
+                    "   LLM: {} @ {} / {}    QQ: {}    DB: {}",
+                    cfg.llm.provider,
+                    if cfg.llm.api_base.is_empty() {
+                        "（供应商默认地址）"
+                    } else {
+                        &cfg.llm.api_base
+                    },
                     cfg.llm.model,
                     if cfg.qq.app_id.is_empty() {
                         "（待扫码）"

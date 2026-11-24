@@ -1,0 +1,264 @@
+//! 供应商适配层：把「一个请求」抽象成 URL + 鉴权头 + 供应商自有 body，
+//! 把「一个响应」归一化回内部的 OpenAI 形态（`ChatResp`）。
+//!
+//! 内部一切上层代码（runtime / planner / dream / tools）只认 `ChatResp` 与
+//! OpenAI 风格的 `messages`（role: system|user|assistant|tool），新增一家供应商
+//! 只需要实现本文件的 `Provider` trait 并在 `for_name` 注册，别处无需改动。
+
+use serde_json::Value;
+
+use crate::config::LlmCfg;
+use crate::error::{AppError, AppResult};
+use crate::llm::client::ChatResp;
+
+pub mod anthropic;
+pub mod gemini;
+pub mod openai;
+
+/// 未配置 `[llm].provider` 时的默认供应商（OpenAI 兼容族，覆盖 DeepSeek / Moonshot /
+/// 智谱 / 通义 / OpenRouter / Ollama / vLLM / LM Studio 等绝大多数网关）。
+pub const DEFAULT_PROVIDER: &str = "openai";
+
+/// 一个待发送的请求（已归一化到内部形态：messages 是 OpenAI 风格的角色序列）。
+#[derive(Debug, Clone)]
+pub struct ChannelRequest {
+    pub model: String,
+    pub messages: Vec<Value>,
+    pub max_tokens: u32,
+    pub temperature: f32,
+    /// 要求严格 JSON 输出（直答结果协议 / planner 节点解析用）。
+    pub json_mode: bool,
+    /// OpenAI function-calling 形态的工具定义；空 = 不带工具。
+    pub tools: Vec<Value>,
+}
+
+/// 供应商准备好的出站请求：URL、鉴权头、供应商自有 body。
+#[derive(Debug)]
+pub struct Prepared {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Value,
+}
+
+/// 供应商能力位：上层据此决定「要不要降级重试」，不据此改变业务逻辑。
+#[derive(Debug, Clone, Copy)]
+pub struct Caps {
+    /// 是否接受内联图片（data URI / base64 分片）。
+    pub images: bool,
+    /// 是否支持强制 JSON 输出（否则由提示词兜底）。
+    pub json_mode: bool,
+    /// 是否支持工具调用。
+    pub tools: bool,
+}
+
+/// 供应商适配器。实现方只需做三件事：拼 URL/鉴权、翻译请求体、归一化响应。
+pub(crate) trait Provider: Send + Sync {
+    /// 供应商标识（配置里写的就是它）。
+    fn name(&self) -> &'static str;
+    fn caps(&self) -> Caps;
+    /// 构造出站请求。`cfg.api_base` 为空时实现方应回落到该供应商的官方默认地址。
+    fn prepare(&self, cfg: &LlmCfg, req: &ChannelRequest) -> AppResult<Prepared>;
+    /// 把供应商响应体解析成内部 `ChatResp`（choices[0] 必须存在，content 可为空串）。
+    fn parse(&self, raw: &str) -> AppResult<ChatResp>;
+}
+
+/// 支持的供应商名（`config check` 与 CLI 提示共用）。
+pub const NAMES: &[&str] = &["openai", "anthropic", "gemini"];
+
+/// 按名字取适配器；别名已在内部归一（大小写不敏感）。
+pub(crate) fn for_name(name: &str) -> Option<Box<dyn Provider>> {
+    let n = name.trim().to_ascii_lowercase();
+    match n.as_str() {
+        "" | "openai" | "openai-compatible" | "compatible" | "deepseek" | "moonshot" | "kimi"
+        | "qwen" | "dashscope" | "zhipu" | "glm" | "openrouter" | "ollama" | "vllm"
+        | "lmstudio" | "xai" | "groq" | "together" | "fireworks" | "siliconflow" => {
+            Some(Box::new(openai::OpenAi))
+        }
+        "anthropic" | "claude" => Some(Box::new(anthropic::Anthropic)),
+        "gemini" | "google" | "vertex" => Some(Box::new(gemini::Gemini)),
+        _ => None,
+    }
+}
+
+/// 取适配器；未知名字给可操作的报错（列出可选值）。空串 = 默认供应商。
+pub(crate) fn resolve(name: &str) -> AppResult<Box<dyn Provider>> {
+    for_name(name).ok_or_else(|| {
+        AppError::ParamError(format!(
+            "[llm].provider 不认识：{name}（可选 {}）",
+            NAMES.join(" / ")
+        ))
+    })
+}
+
+// ───────────────── 共用小工具（供三家实现复用）─────────────────
+
+/// 从 messages 里挑出系统提示（system 角色可能多条，按顺序合并）。
+pub(crate) fn split_system(messages: &[Value]) -> (String, Vec<Value>) {
+    let mut sys = String::new();
+    let mut rest = Vec::with_capacity(messages.len());
+    for m in messages {
+        if m["role"].as_str() == Some("system") {
+            let text = content_text(&m["content"]);
+            if !text.is_empty() {
+                if !sys.is_empty() {
+                    sys.push_str("\n\n");
+                }
+                sys.push_str(&text);
+            }
+        } else {
+            rest.push(m.clone());
+        }
+    }
+    (sys, rest)
+}
+
+/// content 可能是字符串，也可能是 OpenAI 分片数组（text / image_url）。
+pub(crate) fn content_text(content: &Value) -> String {
+    if let Some(s) = content.as_str() {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    if let Some(arr) = content.as_array() {
+        for part in arr {
+            if let Some(t) = part["text"].as_str() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(t);
+            }
+        }
+    }
+    out
+}
+
+/// 拆 `data:image/png;base64,xxxx` → (mime, base64)。
+pub(crate) fn split_data_uri(uri: &str) -> Option<(String, String)> {
+    let rest = uri.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    let mime = meta.split(';').next().unwrap_or("image/png");
+    if meta.contains("base64") {
+        Some((mime.to_string(), data.to_string()))
+    } else {
+        None
+    }
+}
+
+/// 把 messages 里所有图片分片摘掉（换成一句说明文本），用于「上游不支持图片」降级。
+pub(crate) fn strip_images_on_messages(messages: &mut [Value]) {
+    for m in messages.iter_mut() {
+        let Some(arr) = m["content"].as_array_mut() else {
+            continue;
+        };
+        let mut kept: Vec<Value> = Vec::with_capacity(arr.len());
+        let mut dropped = 0usize;
+        for part in arr.drain(..) {
+            if part["type"].as_str() == Some("image_url") {
+                dropped += 1;
+            } else {
+                kept.push(part);
+            }
+        }
+        if dropped > 0 {
+            kept.push(serde_json::json!({
+                "type": "text",
+                "text": format!("（图片×{dropped} 已省略：当前模型不支持图片输入）")
+            }));
+        }
+        m["content"] = Value::Array(kept);
+    }
+}
+
+/// messages 里是否含图片分片。
+pub(crate) fn messages_have_images(messages: &[Value]) -> bool {
+    messages.iter().any(|m| {
+        m["content"]
+            .as_array()
+            .map(|arr| arr.iter().any(|p| p["type"].as_str() == Some("image_url")))
+            .unwrap_or(false)
+    })
+}
+
+/// 归一化 finish_reason：各家取值不同，上层只关心 stop / length / tool_calls。
+pub(crate) fn map_finish_reason(raw: &str) -> String {
+    match raw {
+        "" => String::new(),
+        "end_turn" | "end" | "STOP" | "stop" | "complete" | "finished" => "stop".into(),
+        "max_tokens" | "MAX_TOKENS" | "length" => "length".into(),
+        "tool_use" | "tool_calls" | "function_call" => "tool_calls".into(),
+        other => other.to_string(),
+    }
+}
+
+/// 从工具定义（OpenAI `{type:function,function:{name,description,parameters}}`）取三要素。
+pub(crate) fn tool_parts(t: &Value) -> Option<(String, String, Value)> {
+    let f = if t["function"].is_object() {
+        &t["function"]
+    } else {
+        t
+    };
+    let name = f["name"].as_str()?.to_string();
+    let desc = f["description"].as_str().unwrap_or("").to_string();
+    let params = f
+        .get("parameters")
+        .or_else(|| f.get("input_schema"))
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
+    Some((name, desc, params))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn aliases_map_to_expected_families() {
+        assert_eq!(for_name("DeepSeek").unwrap().name(), "openai");
+        assert_eq!(for_name("openai-compatible").unwrap().name(), "openai");
+        assert_eq!(for_name("Claude").unwrap().name(), "anthropic");
+        assert_eq!(for_name("gemini").unwrap().name(), "gemini");
+        assert!(for_name("nope").is_none());
+    }
+
+    #[test]
+    fn system_messages_are_collected_in_order() {
+        let msgs = vec![
+            json!({"role": "system", "content": "A"}),
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "system", "content": "B"}),
+        ];
+        let (sys, rest) = split_system(&msgs);
+        assert_eq!(sys, "A\n\nB");
+        assert_eq!(rest.len(), 1);
+    }
+
+    #[test]
+    fn images_are_stripped_with_a_note() {
+        let mut msgs = vec![json!({"role": "user", "content": [
+            {"type": "text", "text": "看图"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+        ]})];
+        assert!(messages_have_images(&msgs));
+        strip_images_on_messages(&mut msgs);
+        assert!(!messages_have_images(&msgs));
+        let txt = msgs[0]["content"].to_string();
+        assert!(txt.contains("图片×1 已省略"), "{txt}");
+    }
+
+    #[test]
+    fn data_uri_is_split_into_mime_and_payload() {
+        let (mime, data) = split_data_uri("data:image/jpeg;base64,QUJD").unwrap();
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(data, "QUJD");
+        assert!(split_data_uri("https://x/y.png").is_none());
+    }
+
+    #[test]
+    fn unknown_provider_lists_choices() {
+        let e = match resolve("bogus") {
+            Ok(_) => panic!("bogus 不该解析成功"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("openai / anthropic / gemini"), "{e}");
+    }
+}

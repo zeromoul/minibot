@@ -272,6 +272,29 @@ requires:
 | `skill_save` 工具 | 模型自己写技能（`name` + `description` + `body` + `always`），落 `<skills>/<name>/SKILL.md`（原子写）。admin-only，走确认链 |
 | Dream 演化 | 对话里归纳出 `kind=skill` 的条目 → 追加进 `<skills>/learned/SKILL.md`（去重、每次 ≤5 条） |
 
+## 模型供应商（换一家只填一行）
+
+`[llm].provider` 决定走哪套协议；业务代码（planner / 工具循环 / 记忆 / cron）完全不感知供应商。
+
+| provider | 协议 | 端点 | 鉴权 | 图片 | json_mode | 工具 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `openai`（默认） | OpenAI Chat Completions | `{api_base}/chat/completions` | `Authorization: Bearer` | ✅ | ✅ `response_format` | ✅ |
+| `anthropic` | Claude Messages | `{api_base\|官方}/messages` | `x-api-key` + `anthropic-version` | ✅ | ⚠️ 走 system 指令 | ✅ `input_schema` |
+| `gemini` | Google generateContent | `{api_base\|官方}/models/{model}:generateContent` | `x-goog-api-key` | ✅ `inlineData` | ✅ `responseMimeType` | ✅ `functionDeclarations` |
+
+`openai` 一个适配器覆盖 DeepSeek / Moonshot / 智谱 / 通义 / OpenRouter / Ollama / vLLM / LM Studio / xAI / Groq / Together / Fireworks / SiliconFlow——写别名（如 `provider = "deepseek"`）会归一成 `openai`。
+
+```toml
+[llm]
+provider = "anthropic"        # 留空或 "openai" = OpenAI 兼容族
+api_base = ""                 # anthropic/gemini 留空即官方地址；openai 族必填
+api_key  = "${ANTHROPIC_API_KEY}"
+api_version = ""              # 仅 anthropic：留空 = 2023-06-01
+model = "claude-sonnet-4-6"
+```
+
+新增一家供应商：在 `src/llm/provider/` 加一个文件，实现 `Provider`（`name` / `caps` / `prepare` / `parse`），在 `mod.rs` 的 `NAMES` 与 `for_name` 各加一行，其余不动。
+
 ## 直答工具预算（max_direct_tool_rounds）
 
 直答路径可以多轮调用工具（查时间、读文件、跑命令、搜网页……）。预算由

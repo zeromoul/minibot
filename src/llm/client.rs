@@ -5,6 +5,7 @@
 //! - 回复分段：≤1200 字符切成 2~3 段，配合 msg_seq 递增（QQ 侧发送节流 ≥1s 由 session 层执行）
 use crate::config::LlmCfg;
 use crate::error::{AppError, AppResult};
+use crate::llm::provider::{self, ChannelRequest};
 use crate::store::db::Db;
 use reqwest::Client;
 use rusqlite::params;
@@ -61,6 +62,8 @@ struct RouterState {
 
 pub struct LlmClient {
     http: Client,
+    /// 供应商适配器（openai / anthropic / gemini …），由 [llm].provider 决定
+    provider: Box<dyn crate::llm::provider::Provider>,
     cfg: LlmCfg,
     router: Mutex<RouterState>,
     cost_today_usd: AtomicU64, // f64 * 1e6 存整数
@@ -78,41 +81,41 @@ fn today() -> String {
 }
 
 #[derive(Debug, Deserialize)]
-struct ChatResp {
+pub(crate) struct ChatResp {
     #[serde(default)]
-    choices: Vec<Choice>,
+    pub(crate) choices: Vec<Choice>,
     #[serde(default)]
-    usage: Option<Usage>,
+    pub(crate) usage: Option<Usage>,
 }
 
 #[derive(Debug, Deserialize)]
-struct Choice {
-    message: Message,
+pub(crate) struct Choice {
+    pub(crate) message: Message,
     #[serde(default)]
-    finish_reason: Option<String>,
+    pub(crate) finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-struct Message {
+pub(crate) struct Message {
     #[serde(default)]
-    content: String,
+    pub(crate) content: String,
     #[serde(default)]
-    tool_calls: Option<Vec<RawToolCall>>,
+    pub(crate) tool_calls: Option<Vec<RawToolCall>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct RawToolCall {
+pub(crate) struct RawToolCall {
     #[serde(default)]
-    id: Option<String>,
+    pub(crate) id: Option<String>,
     #[serde(default)]
-    function: Option<RawFnCall>,
+    pub(crate) function: Option<RawFnCall>,
 }
 
 #[derive(Debug, Deserialize)]
-struct RawFnCall {
-    name: String,
+pub(crate) struct RawFnCall {
+    pub(crate) name: String,
     #[serde(default)]
-    arguments: String,
+    pub(crate) arguments: String,
 }
 
 /// 直答工具循环的单个工具调用（OpenAI function-calling 形态）。
@@ -133,21 +136,9 @@ pub struct LlmOut {
 }
 
 #[derive(Debug, Deserialize)]
-struct Usage {
-    prompt_tokens: u64,
-    completion_tokens: u64,
-}
-
-#[derive(Debug, Serialize)]
-struct ChatReq<'a> {
-    model: &'a str,
-    messages: &'a [serde_json::Value],
-    max_tokens: u32,
-    temperature: f32,
-    #[serde(skip_serializing_if = "serde_json::Value::is_null")]
-    response_format: serde_json::Value,
-    #[serde(skip_serializing_if = "serde_json::Value::is_null")]
-    tools: serde_json::Value,
+pub(crate) struct Usage {
+    pub(crate) prompt_tokens: u64,
+    pub(crate) completion_tokens: u64,
 }
 
 /// 请求指纹：角色序列（连续同类压缩成 xN）+ 字符规模 + 图片/工具数量。
@@ -195,45 +186,6 @@ fn request_shape(req: &serde_json::Value) -> String {
     )
 }
 
-/// 请求里是否含图片分片。
-fn request_has_images(req: &serde_json::Value) -> bool {
-    req.get("messages")
-        .map(|m| m.to_string().contains("\"image_url\""))
-        .unwrap_or(false)
-}
-
-/// 把 user 消息 content 数组里的 image_url 分片剥成一行文字占位，其它结构不动。
-fn strip_images(req: &serde_json::Value) -> serde_json::Value {
-    let mut out = req.clone();
-    if let Some(msgs) = out.get_mut("messages").and_then(|m| m.as_array_mut()) {
-        for m in msgs.iter_mut() {
-            let is_parts = m.get("content").map(|c| c.is_array()).unwrap_or(false);
-            if !is_parts {
-                continue;
-            }
-            if let Some(parts) = m.get_mut("content").and_then(|c| c.as_array_mut()) {
-                let mut kept: Vec<serde_json::Value> = Vec::new();
-                let mut dropped = 0usize;
-                for p in parts.iter() {
-                    if p.get("type").and_then(|t| t.as_str()) == Some("image_url") {
-                        dropped += 1;
-                        continue;
-                    }
-                    kept.push(p.clone());
-                }
-                if dropped > 0 {
-                    kept.push(serde_json::json!({
-                        "type": "text",
-                        "text": format!("（图片×{dropped} 已省略：当前模型不支持图片输入）")
-                    }));
-                }
-                *parts = kept;
-            }
-        }
-    }
-    out
-}
-
 impl LlmClient {
     pub fn new(cfg: &LlmCfg) -> Self {
         let mut b = Client::builder()
@@ -252,8 +204,23 @@ impl LlmClient {
                 Err(e) => tracing::warn!(proxy = %cfg.proxy, "代理地址无效（{e}），直连"),
             }
         }
+        let provider = match provider::resolve(&cfg.provider) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    provider = %cfg.provider, err = %e,
+                    "供应商名无效，回落 openai 兼容族（请修 [llm].provider）"
+                );
+                Box::new(provider::openai::OpenAi)
+            }
+        };
+        tracing::info!(
+            provider = provider.name(), model = %cfg.model, small_model = %cfg.small_model,
+            "LLM 供应商适配器就绪"
+        );
         Self {
             http: b.build().expect("reqwest"),
+            provider,
             cfg: cfg.clone(),
             router: Mutex::new(RouterState {
                 bad_until: None,
@@ -317,28 +284,33 @@ impl LlmClient {
     /// （部分模型/网关不支持多模态，是 400 最常见原因之一）；返回响应体与原始文本。
     async fn post_chat(
         &self,
-        req: &serde_json::Value,
+        req: &ChannelRequest,
         kind: RouteKind,
         conv_id: &str,
         trace_id: &str,
         model: &str,
     ) -> AppResult<(ChatResp, String)> {
-        let mut payload = req.clone();
+        let mut req = req.clone();
+        // 供应商不支持图片时先摘图，避免明知会 400 还发一次
+        if !self.provider.caps().images && provider::messages_have_images(&req.messages) {
+            provider::strip_images_on_messages(&mut req.messages);
+            tracing::warn!(
+                model,
+                provider = self.provider.name(),
+                "供应商不支持图片，已剥离后发送"
+            );
+        }
         let mut stripped_images = false;
         loop {
+            let prepared = self.provider.prepare(&self.cfg, &req)?;
+            let payload = prepared.body;
             let mut resp = None;
             for attempt in 1..=2u32 {
-                match self
-                    .http
-                    .post(format!(
-                        "{}/chat/completions",
-                        self.cfg.api_base.trim_end_matches('/')
-                    ))
-                    .bearer_auth(&self.cfg.api_key)
-                    .json(&payload)
-                    .send()
-                    .await
-                {
+                let mut rb = self.http.post(&prepared.url);
+                for (k, v) in &prepared.headers {
+                    rb = rb.header(k.as_str(), v.as_str());
+                }
+                match rb.json(&payload).send().await {
                     Ok(r) => {
                         resp = Some(r);
                         break;
@@ -368,19 +340,22 @@ impl LlmClient {
             let status = resp.status();
             let raw = resp.text().await.unwrap_or_default();
             if status.is_success() {
-                let body: ChatResp = serde_json::from_str(&raw).map_err(|e| {
-                    tracing::error!(model, conv_id, trace_id, error = %e, "chat/completions 响应解析失败");
+                let body: ChatResp = self.provider.parse(&raw).map_err(|e| {
+                    tracing::error!(model, conv_id, trace_id, error = %e, "LLM 响应解析失败");
                     self.mark_bad();
                     AppError::LlmBadResponse(format!("{e}"))
                 })?;
                 return Ok((body, raw));
             }
-            if status.as_u16() == 400 && !stripped_images && request_has_images(&payload) {
+            if status.as_u16() == 400
+                && !stripped_images
+                && provider::messages_have_images(&req.messages)
+            {
                 stripped_images = true;
-                payload = strip_images(&payload);
+                provider::strip_images_on_messages(&mut req.messages);
                 tracing::warn!(
-                    model, kind = ?kind, conv_id, trace_id,
-                    "chat/completions 400 且请求含图片，剥离图片后重试一次"
+                    model, kind = ?kind, conv_id, trace_id, provider = self.provider.name(),
+                    "HTTP 400 且请求含图片，剥离图片后重试一次"
                 );
                 continue;
             }
@@ -388,10 +363,13 @@ impl LlmClient {
                 model, kind = ?kind, conv_id, trace_id, %status,
                 shape = %request_shape(&payload),
                 body = %crate::logging::truncate(&raw, 600),
-                "chat/completions HTTP 失败"
+                "LLM HTTP 失败"
             );
             self.mark_bad();
-            return Err(AppError::LlmHttp(format!("chat/completions HTTP {status}")));
+            return Err(AppError::LlmHttp(format!(
+                "{} HTTP {status}",
+                self.provider.name()
+            )));
         }
     }
 
@@ -400,7 +378,7 @@ impl LlmClient {
     /// （上下文过长/内部截断），重试通常能拿到正常回复。
     async fn chat_with_empty_retry(
         &self,
-        req: &serde_json::Value,
+        req: &ChannelRequest,
         kind: RouteKind,
         conv_id: &str,
         trace_id: &str,
@@ -450,21 +428,28 @@ impl LlmClient {
         }
         let tier = self.pick_tier(kind);
         let model = tier.model(&self.cfg).to_string();
-        let req = serde_json::to_value(&ChatReq {
-            model: &model,
-            messages,
+        let req = ChannelRequest {
+            model: model.clone(),
+            messages: messages.to_vec(),
             max_tokens: self.cfg.max_tokens,
             temperature: self.cfg.temperature,
-            response_format: if json_mode {
-                serde_json::json!({"type":"json_object"})
-            } else {
-                serde_json::Value::Null
-            },
-            tools: serde_json::Value::Null,
-        })
-        .unwrap_or(serde_json::Value::Null);
+            json_mode,
+            tools: Vec::new(),
+        };
+        let mut req = req;
+        if req.json_mode && !self.provider.caps().json_mode {
+            // 供应商没有 response_format：在最后一条 user 消息尾部补一句硬要求
+            if let Some(last) = req.messages.last_mut() {
+                let hint = "\n\n（只输出一个 JSON 对象，不要解释文字，不要代码块围栏。）";
+                if let Some(s) = last["content"].as_str() {
+                    last["content"] = serde_json::json!(format!("{s}{hint}"));
+                }
+            }
+            req.json_mode = false;
+        }
         let start = Instant::now();
         tracing::debug!(
+            provider = self.provider.name(),
             model, kind = ?kind, tier = ?tier, msgs = messages.len(),
             prompt_chars = messages.iter().map(|m| m.to_string().len()).sum::<usize>(),
             json_mode, conv_id, trace_id, "LLM 请求发出"
@@ -533,21 +518,24 @@ impl LlmClient {
         }
         let tier = self.pick_tier(kind);
         let model = tier.model(&self.cfg).to_string();
-        let req = serde_json::to_value(&ChatReq {
-            model: &model,
-            messages,
+        if !tools.is_empty() && !self.provider.caps().tools {
+            return Err(AppError::ParamError(format!(
+                "供应商 {} 不支持工具调用，但本轮请求带 {} 个工具",
+                self.provider.name(),
+                tools.len()
+            )));
+        }
+        let req = ChannelRequest {
+            model: model.clone(),
+            messages: messages.to_vec(),
             max_tokens: self.cfg.max_tokens,
             temperature: self.cfg.temperature,
-            response_format: serde_json::Value::Null,
-            tools: if tools.is_empty() {
-                serde_json::Value::Null
-            } else {
-                serde_json::json!(tools)
-            },
-        })
-        .unwrap_or(serde_json::Value::Null);
+            json_mode: false,
+            tools: tools.to_vec(),
+        };
         let start = Instant::now();
         tracing::debug!(
+            provider = self.provider.name(),
             model, kind = ?kind, tier = ?tier, msgs = messages.len(), tools = tools.len(),
             conv_id, trace_id, "LLM 工具循环请求"
         );
@@ -638,27 +626,32 @@ impl LlmClient {
         if !self.available() {
             return Err("LLM 未配置".into());
         }
-        let messages = vec![serde_json::json!({"role": "user", "content": prompt})];
-        let req = ChatReq {
-            model: &self.cfg.small_model,
-            messages: &messages,
+        let req = ChannelRequest {
+            model: self.cfg.small_model.clone(),
+            messages: vec![serde_json::json!({"role": "user", "content": prompt})],
             max_tokens: 1024,
             temperature: self.cfg.temperature,
-            response_format: serde_json::Value::Null,
-            tools: serde_json::Value::Null,
+            json_mode: false,
+            tools: Vec::new(),
         };
-        let resp = self
-            .http
-            .post(format!(
-                "{}/chat/completions",
-                self.cfg.api_base.trim_end_matches('/')
-            ))
-            .bearer_auth(&self.cfg.api_key)
-            .json(&req)
+        let prepared = self
+            .provider
+            .prepare(&self.cfg, &req)
+            .map_err(|e| e.to_string())?;
+        let mut rb = self.http.post(&prepared.url);
+        for (k, v) in &prepared.headers {
+            rb = rb.header(k.as_str(), v.as_str());
+        }
+        let resp = rb
+            .json(&prepared.body)
             .send()
             .await
             .map_err(|e| format!("{e}"))?;
-        let body: ChatResp = resp.json().await.map_err(|e| format!("{e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("{} HTTP {}", self.provider.name(), resp.status()));
+        }
+        let raw = resp.text().await.map_err(|e| format!("{e}"))?;
+        let body = self.provider.parse(&raw).map_err(|e| e.to_string())?;
         Ok(body
             .choices
             .first()
@@ -726,21 +719,5 @@ mod request_shape_tests {
         assert!(shape.contains("msgs=2"), "{shape}");
         assert!(shape.contains("images=1"), "{shape}");
         assert!(shape.contains("roles=[system,user]"), "{shape}");
-    }
-
-    #[test]
-    fn strip_images_replaces_with_placeholder_text() {
-        let out = strip_images(&req_with_image());
-        assert!(!request_has_images(&out));
-        let txt = out.to_string();
-        assert!(txt.contains("图片×1 已省略"), "{txt}");
-        assert!(txt.contains("看图"));
-    }
-
-    #[test]
-    fn requests_without_images_are_untouched() {
-        let plain = serde_json::json!({"messages": [{"role": "user", "content": "hi"}]});
-        assert!(!request_has_images(&plain));
-        assert_eq!(strip_images(&plain), plain);
     }
 }
