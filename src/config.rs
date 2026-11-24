@@ -113,8 +113,13 @@ pub struct LlmCfg {
     /// 思考强度：留空 = 不发任何思考参数（供应商默认）；off / low / medium / high，
     /// 或纯数字 = 思考预算 tokens（anthropic budget_tokens / gemini thinkingBudget）。
     /// chat 发 `reasoning_effort`，responses 发 `reasoning.effort`。
+    /// 可用档位随协议不同（见 README「思考强度」表），`config check` 会校验。
     #[serde(default)]
     pub reasoning: String,
+    /// 小模型（摘要 / 记忆蒸馏 / 意图分类）的思考强度；留空 = 跟 `reasoning` 一致。
+    /// 摘要类调用不需要深度思考，给 small_model 降档能省一大截预算。
+    #[serde(default)]
+    pub reasoning_small: String,
     #[serde(default = "d_model")]
     pub model: String,
     #[serde(default = "d_small_model")]
@@ -165,6 +170,7 @@ impl Default for LlmCfg {
             protocol_fallback: Vec::new(),
             api_version: String::new(),
             reasoning: String::new(),
+            reasoning_small: String::new(),
             model: d_model(),
             small_model: d_small_model(),
             embed_model: String::new(),
@@ -827,6 +833,7 @@ fn apply_env_overrides(cfg: &mut Config, issues: &mut Vec<ConfigIssue>) {
     );
     set_str(&mut cfg.llm.api_version, "MINIBOT_LLM_API_VERSION");
     set_str(&mut cfg.llm.reasoning, "MINIBOT_LLM_REASONING");
+    set_str(&mut cfg.llm.reasoning_small, "MINIBOT_LLM_REASONING_SMALL");
     set_str(&mut cfg.llm.model, "MINIBOT_LLM_MODEL");
     set_str(&mut cfg.llm.small_model, "MINIBOT_LLM_SMALL_MODEL");
     set_str(&mut cfg.llm.embed_model, "MINIBOT_LLM_EMBED_MODEL");
@@ -1078,10 +1085,24 @@ impl Config {
             }
         }
         // 思考强度：空/档位/数字，其他值直接报错（否则请求会被上游 400）
-        if let Err(crate::error::AppError::ParamError(msg)) =
-            crate::llm::provider::parse_reasoning(&self.llm.reasoning)
-        {
-            issues.push(ConfigIssue::error("llm.reasoning", msg));
+        let protocol = resolved_protocol(&self.llm);
+        for (field, raw) in [
+            ("llm.reasoning", self.llm.reasoning.as_str()),
+            ("llm.reasoning_small", self.llm.reasoning_small.as_str()),
+        ] {
+            match crate::llm::provider::parse_reasoning(raw) {
+                Err(crate::error::AppError::ParamError(msg)) => {
+                    issues.push(ConfigIssue::error(field, msg))
+                }
+                Err(_) => {}
+                Ok(Some(r)) => {
+                    // 词表按协议收窄：anthropic 不认 xhigh、chat 不认 adaptive
+                    if let Some(msg) = crate::llm::provider::check_reasoning(protocol, r) {
+                        issues.push(ConfigIssue::error(field, msg));
+                    }
+                }
+                Ok(None) => {}
+            }
         }
         // 有官方默认端点的协议（responses / anthropic / gemini）可留空 api_base
         let needs_base = family.map(|p| p.default_base().is_none()).unwrap_or(true);

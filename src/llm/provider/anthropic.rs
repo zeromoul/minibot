@@ -15,8 +15,9 @@ use crate::error::{AppError, AppResult};
 use crate::llm::client::{ChatResp, Choice, Message, RawFnCall, RawToolCall, Usage};
 
 use super::{
-    Caps, ChannelRequest, Prepared, Provider, content_text, map_finish_reason, split_data_uri,
-    split_system, tool_parts,
+    Caps, ChannelRequest, Prepared, Provider, Reasoning, claude_adaptive_only,
+    claude_sampling_deprecated, claude_thinking_disable_supported, content_text, map_finish_reason,
+    split_data_uri, split_system, tool_parts,
 };
 
 /// Claude 官方默认地址（`api_base` 留空时回落）。
@@ -85,13 +86,30 @@ impl Provider for Anthropic {
         }
         if let Some(r) = req.reasoning {
             let budget = r.budget_tokens();
-            if budget == 0 {
+            let adaptive_only = claude_adaptive_only(&req.model);
+            if !r.is_on() && claude_thinking_disable_supported(&req.model) {
+                // 新版本 Claude 默认就思考，不显式关等于没关
                 body["thinking"] = json!({"type": "disabled"});
-            } else {
+            } else if adaptive_only && r.is_on() {
+                // 新模型删掉了手动预算：改成「让模型自己决定 + effort」
+                body["thinking"] = json!({"type": "adaptive"});
+                body["output_config"] = json!({"effort": r.effort()});
+            } else if matches!(r, Reasoning::Adaptive) {
+                // 老模型不认 adaptive，折成 medium 预算
+                body["thinking"] = json!({"type": "enabled", "budget_tokens": 4096});
+                body["max_tokens"] = json!(req.max_tokens.max(4096 + 4096));
+                body["temperature"] = json!(1.0);
+            } else if r.is_on() {
                 // 开思考时 anthropic 要求 temperature = 1，且 max_tokens 必须大于 budget
                 body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+                body["max_tokens"] = json!(req.max_tokens.max(budget + 4096));
                 body["temperature"] = json!(1.0);
-                body["max_tokens"] = json!(req.max_tokens.max(budget + 1024));
+            }
+            if adaptive_only || claude_sampling_deprecated(&req.model) {
+                // 这些版本不许发 sampling 参数
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("temperature");
+                }
             }
         }
         let base = if cfg.api_base.trim().is_empty() {
@@ -390,7 +408,7 @@ mod tests {
         assert_eq!(body["thinking"]["type"], json!("enabled"));
         assert_eq!(body["thinking"]["budget_tokens"], json!(4096));
         assert_eq!(body["temperature"], json!(1.0));
-        assert_eq!(body["max_tokens"], json!(4096 + 1024));
+        assert_eq!(body["max_tokens"], json!(4096 + 4096));
     }
 
     #[test]
@@ -403,8 +421,28 @@ mod tests {
         let mut r2 = req(false, Vec::new());
         r2.reasoning = Some(Reasoning::Off);
         let body2 = Anthropic.prepare(&cfg(), &r2).unwrap().body;
-        assert_eq!(body2["thinking"]["type"], json!("disabled"));
+        assert!(
+            body2.get("thinking").is_none(),
+            "老版本不主动发 disabled（默认就不思考）"
+        );
         let t = body2["temperature"].as_f64().unwrap();
         assert!((t - 0.2).abs() < 1e-6, "关思考后温度回到原值：{t}");
+    }
+
+    #[test]
+    fn new_claude_gets_explicit_disable_and_adaptive_thinking() {
+        let mut off = req(false, Vec::new());
+        off.model = "claude-opus-5-0".into();
+        off.reasoning = Some(Reasoning::Off);
+        let b = Anthropic.prepare(&cfg(), &off).unwrap().body;
+        assert_eq!(b["thinking"]["type"], json!("disabled"));
+
+        let mut on = req(false, Vec::new());
+        on.model = "claude-opus-4-7".into();
+        on.reasoning = Some(Reasoning::High);
+        let b2 = Anthropic.prepare(&cfg(), &on).unwrap().body;
+        assert_eq!(b2["thinking"]["type"], json!("adaptive"));
+        assert_eq!(b2["output_config"]["effort"], json!("high"));
+        assert!(b2.get("temperature").is_none(), "adaptive 版本不许发温度");
     }
 }

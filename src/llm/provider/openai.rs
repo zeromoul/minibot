@@ -9,7 +9,10 @@ use crate::config::LlmCfg;
 use crate::error::{AppError, AppResult};
 use crate::llm::client::ChatResp;
 
-use super::{Caps, ChannelRequest, Prepared, Provider};
+use super::{
+    Caps, ChannelRequest, Prepared, Provider, native_only_reasoning, supports_temperature,
+    thinking_style, wire_effort,
+};
 
 pub struct OpenAi;
 
@@ -48,9 +51,26 @@ impl Provider for OpenAi {
             body["tool_choice"] = json!("auto");
         }
         if let Some(r) = req.reasoning {
-            // OpenAI 系推理模型（o 系 / gpt-5）不接受自定义温度
-            body["reasoning_effort"] = json!(r.effort());
-            if let Some(obj) = body.as_object_mut() {
+            // 原生思考开关：Kimi / GLM / MiMo / Qwen3.5+ 只有它能真的关掉思考
+            let style = thinking_style(&req.model);
+            match style {
+                Some("enable_thinking") => body["enable_thinking"] = json!(r.is_on()),
+                Some(_) => {
+                    body["thinking"] =
+                        json!({"type": if r.is_on() { "enabled" } else { "disabled" }})
+                }
+                None => {}
+            }
+            // 原生开关与 reasoning_effort 同时发会被拒（Kimi 如此），二选一
+            if !native_only_reasoning(&req.model)
+                && let Some(word) = wire_effort(&cfg.provider, r)
+            {
+                body["reasoning_effort"] = json!(word);
+            }
+            // 推理模型的温度由服务端接管（o 系 / gpt-5 / gpt-6 关思考时除外 / Kimi K3）
+            if !supports_temperature(&req.model, Some(r))
+                && let Some(obj) = body.as_object_mut()
+            {
                 obj.remove("temperature");
             }
         }
@@ -139,15 +159,56 @@ mod tests {
         assert_eq!(r.usage.unwrap().prompt_tokens, 3);
     }
     #[test]
-    fn reasoning_effort_is_sent_and_temperature_dropped() {
+    fn reasoning_effort_is_sent_and_non_reasoning_model_keeps_temperature() {
         let mut r = req(Vec::new(), false);
         r.reasoning = Some(Reasoning::Medium);
         let body = OpenAi.prepare(&cfg(), &r).unwrap().body;
         assert_eq!(body["reasoning_effort"], json!("medium"));
+        let t = body["temperature"].as_f64().unwrap();
+        assert!((t - 0.3).abs() < 1e-6, "deepseek 接受温度：{t}");
+    }
+
+    #[test]
+    fn reasoning_model_drops_temperature() {
+        let mut r = req(Vec::new(), false);
+        r.model = "gpt-5.1".into();
+        r.reasoning = Some(Reasoning::High);
+        let body = OpenAi.prepare(&cfg(), &r).unwrap().body;
+        assert_eq!(body["reasoning_effort"], json!("high"));
+        assert!(body.get("temperature").is_none(), "gpt-5 不接受温度");
+    }
+
+    #[test]
+    fn off_sends_no_effort_for_plain_models_but_native_disable_for_kimi() {
+        let mut r = req(Vec::new(), false);
+        r.reasoning = Some(Reasoning::Off);
+        let body = OpenAi.prepare(&cfg(), &r).unwrap().body;
+        assert!(body.get("reasoning_effort").is_none(), "off 不发 effort");
+
+        let mut k = req(Vec::new(), false);
+        k.model = "kimi-k2.6".into();
+        k.reasoning = Some(Reasoning::High);
+        let kb = OpenAi.prepare(&cfg(), &k).unwrap().body;
+        assert_eq!(kb["thinking"]["type"], json!("enabled"));
         assert!(
-            body.get("temperature").is_none(),
-            "推理模型不接受自定义温度"
+            kb.get("reasoning_effort").is_none(),
+            "Kimi 同时收两者会被拒"
         );
+    }
+
+    #[test]
+    fn qwen_uses_enable_thinking_and_dashscope_minimal_alias() {
+        let mut q = req(Vec::new(), false);
+        q.model = "qwen3.6-max".into();
+        q.reasoning = Some(Reasoning::Minimal);
+        let body = OpenAi.prepare(&cfg(), &q).unwrap().body;
+        assert_eq!(body["enable_thinking"], json!(true));
+        assert_eq!(body["reasoning_effort"], json!("minimal"));
+
+        let mut c = cfg();
+        c.provider = "dashscope".into();
+        let body2 = OpenAi.prepare(&c, &q).unwrap().body;
+        assert_eq!(body2["reasoning_effort"], json!("minimum"));
     }
 
     #[test]

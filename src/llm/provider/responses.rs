@@ -79,6 +79,8 @@ impl Provider for Responses {
         if let Some(r) = req.reasoning {
             // 只有推理模型认这个字段；给了就等于要求上游思考，非推理模型会 400
             body["reasoning"] = json!({"effort": r.effort(), "summary": "auto"});
+            // 下一轮要用思考内容回放时，需要显式声明加密内容回传
+            body["include"] = json!(["reasoning.encrypted_content"]);
         }
         Ok(Prepared {
             url: format!("{base}/responses"),
@@ -407,6 +409,15 @@ mod tests {
         let mut r = req(vec![json!({"role": "user", "content": "hi"})]);
         r.reasoning = Some(Reasoning::Off);
         let body = Responses.prepare(&cfg(), &r).unwrap().body;
-        assert_eq!(body["reasoning"]["effort"], json!("minimal"));
+        assert_eq!(body["reasoning"]["effort"], json!("none"));
+    }
+
+    #[test]
+    fn reasoning_asks_for_encrypted_content_in_replay() {
+        let mut r = req(vec![json!({"role": "user", "content": "hi"})]);
+        r.reasoning = Some(Reasoning::XHigh);
+        let body = Responses.prepare(&cfg(), &r).unwrap().body;
+        assert_eq!(body["reasoning"]["effort"], json!("xhigh"));
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
     }
 }

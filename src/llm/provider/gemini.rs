@@ -14,8 +14,8 @@ use crate::error::{AppError, AppResult};
 use crate::llm::client::{ChatResp, Choice, Message, RawFnCall, RawToolCall, Usage};
 
 use super::{
-    Caps, ChannelRequest, Prepared, Provider, content_text, map_finish_reason, split_data_uri,
-    split_system, tool_parts,
+    Caps, ChannelRequest, Prepared, Provider, Reasoning, content_text, map_finish_reason,
+    split_data_uri, split_system, tool_parts,
 };
 
 const DEFAULT_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
@@ -56,8 +56,11 @@ impl Provider for Gemini {
             generation["responseMimeType"] = json!("application/json");
         }
         if let Some(r) = req.reasoning {
-            generation["thinkingConfig"] =
-                json!({"thinkingBudget": r.budget_tokens(), "includeThoughts": false});
+            // Adaptive = 不传 thinkingConfig，把「想多久」交给服务端
+            if !matches!(r, Reasoning::Adaptive) {
+                generation["thinkingConfig"] =
+                    json!({"thinkingBudget": r.budget_tokens(), "includeThoughts": false});
+            }
         }
         let mut body = json!({"contents": contents, "generationConfig": generation});
         if !system.is_empty() {
@@ -354,6 +357,17 @@ mod tests {
         assert_eq!(
             body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
             json!(0)
+        );
+    }
+
+    #[test]
+    fn adaptive_leaves_thinking_config_absent() {
+        let mut r = req(false, Vec::new());
+        r.reasoning = Some(Reasoning::Adaptive);
+        let body = Gemini.prepare(&cfg(), &r).unwrap().body;
+        assert!(
+            body["generationConfig"].get("thinkingConfig").is_none(),
+            "动态思考不显式给预算"
         );
     }
 }

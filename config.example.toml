@@ -48,9 +48,18 @@ ack_message = "⏳ 处理中…"
 #   anthropic → Claude Messages API（api_base 留空即官方地址；api_version 留空即 2023-06-01）
 # 思考强度：留空 = 不发任何思考参数（供应商默认）；off / low / medium / high，
 # 或纯数字 = 思考预算 tokens（anthropic budget_tokens / gemini thinkingBudget）。
-# chat 协议发 reasoning_effort，responses 协议发 reasoning.effort（推理模型专用）。
+# 思考强度。留空 = 不发任何思考参数（供应商默认行为）。
+# 档位：off / low / medium / high / xhigh / max / adaptive（各协议可用档位不同，config check 会拦）
+# 数字：思考预算 tokens（anthropic budget_tokens / gemini thinkingBudget 精确生效）
+# chat 发 reasoning_effort，responses 发 reasoning.effort，anthropic 发 thinking，gemini 发 thinkingConfig。
+# 模型特例（自动处理）：Kimi/GLM/小米 MiMo 走原生 thinking 开关、Qwen3.5+ 走 enable_thinking；
+# gpt-5 / o1 / o3 / o4 / Kimi K3 不收自定义 temperature；Claude 4.7+ / 5.0+ 走 adaptive。
 # 环境变量：MINIBOT_LLM_REASONING
 reasoning = ""
+# 小模型（摘要 / 记忆蒸馏 / 意图分类）的思考强度；留空 = 跟 reasoning 一致。
+# 摘要类调用不需要深度思考，给 small_model 降档能省一大截预算，例如：
+# reasoning_small = "off"
+reasoning_small = ""
 
 #   gemini    → Google generateContent（api_base 留空即官方地址，模型名进 URL 路径）
 provider = "openai"

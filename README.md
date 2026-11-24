@@ -320,31 +320,58 @@ protocol_fallback = ["chat"]   # 网关只认 Chat Completions 时的逃生门
 
 新增一种**协议**才需要动代码：在 `src/llm/provider/` 加一个文件实现 `Provider`（`name` / `caps` / `default_base` / `prepare` / `parse`），在 `mod.rs` 的 `PROTOCOLS` 与 `for_protocol` 各加一行。新增一家**供应商**只填配置。
 
-## 思考强度（[llm].reasoning）
+## 思考强度（[llm].reasoning / reasoning_small）
 
 不同供应商把「想多久」叫不同名字。minibot 统一成一个字段，适配器负责翻译：
 
 ```toml
 [llm]
-reasoning = ""      # 留空 = 不发任何思考参数，完全交给供应商默认
-# reasoning = "low"       # 档位：off / low / medium / high
-# reasoning = "8192"      # 也可以直接给预算 tokens（anthropic / gemini 精确生效）
+reasoning = ""            # 留空 = 不发任何思考参数，交给供应商默认
+# reasoning = "high"      # 档位（各协议可用档位见下表）
+# reasoning = "8192"      # 直接给预算 tokens（anthropic / gemini 精确生效）
+reasoning_small = ""      # 小模型档（摘要 / 蒸馏 / 分类）；留空 = 跟 reasoning
+# reasoning_small = "off" # 常见推荐：小模型别思考
 ```
 
-| 取值 | 各协议落到哪 | 说明 |
-| --- | --- | --- |
-| `""`（留空） | 什么都不发 | 默认值。老配置、非推理模型、便宜模型都靠它 |
-| `off` | chat/responses → `effort=minimal`；anthropic → `thinking:disabled`；gemini → `thinkingBudget=0` | 要求「别思考」，各家最低档 |
-| `low` / `medium` / `high` | chat → `reasoning_effort`；responses → `reasoning.effort`；anthropic → `budget_tokens` 1024/4096/16384；gemini → `thinkingBudget` 同 | 档位映射表 |
-| 纯数字 `N` | anthropic → `budget_tokens=N`；gemini → `thinkingBudget=N`；chat/responses → `high` | 精确控预算时用 |
+**可用档位随协议收窄**（不在表里的值 `config check` 直接报错，不会等上游 400）：
 
-三条硬规则（适配器内部已处理，不用你操心）：
+| 协议 | 可用档位 |
+| --- | --- |
+| `chat`（openai 兼容族） | `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`（具体字面量按供应商重映射，见下） |
+| `responses` | `off` / `minimal` / `low` / `medium` / `high` / `xhigh` |
+| `anthropic` | `off` / `low` / `medium` / `high` / `adaptive` |
+| `gemini` | `off` / `low` / `medium` / `high` |
+| 任意协议 | 纯数字 = 预算 tokens（100 以内会当档位，上限 100000） |
 
-1. **chat 协议给了思考强度就删掉 `temperature`** —— o 系 / gpt-5 收到自定义温度会 400。
-2. **anthropic 开思考时 `temperature` 强制 `1`，并把 `max_tokens` 抬到 `budget + 1024`** —— 否则上游直接拒。
-3. **responses 协议本来就不发 `temperature`**，思考写进 `reasoning: {effort, summary:"auto"}`。
+**各协议落到哪**：
 
-`minibot config check` 会校验这个字段：写成 `"thinking"` 这类不认识的值直接报错（`llm.reasoning`），不会等到请求被上游 400。
+| 取值 | chat | responses | anthropic | gemini |
+| --- | --- | --- | --- | --- |
+| 留空 | 不发 | 不发 | 不发 | 不发 |
+| `off` | 不发 `reasoning_effort`（原生开关模型发 disabled） | `effort:"none"` | 新 Claude → `thinking:disabled`；老模型不发 | `thinkingBudget:0` |
+| `low` / `medium` / `high` | `reasoning_effort` | `reasoning.effort` | `budget_tokens` 1024 / 4096 / 16384 | `thinkingBudget` 同值 |
+| `xhigh` / `max` | `reasoning_effort` | `reasoning.effort` | — | — |
+| `adaptive` | 按 `high` 发 | 按 `high` 发 | `thinking:adaptive` + `output_config.effort` | 不写 thinkingConfig（模型自决） |
+| 数字 `N` | `high` | `high` | `budget_tokens:N` | `thinkingBudget:N` |
+
+**模型特例（适配器自动处理，不用配）**：
+
+1. **原生思考开关**：Kimi（`kimi*` / `moonshot*`）、GLM（`glm-4.6+`）、小米（`mimo*`）用
+   `{"thinking":{"type":"enabled|disabled"}}`；Qwen3.5/3.6/3.7 用 `{"enable_thinking":bool}`。
+   这两类模型**不再额外发 `reasoning_effort`**——同时发会被上游拒。
+2. **温度**：`gpt-5*` / `o1` / `o3` / `o4` / `kimi-k3` 不收自定义 `temperature`（自动删）；
+   `gpt-6` 只在 `off` 时才允许温度。其它模型保留原温度。
+3. **供应商词表别名**：DashScope（`dashscope` / `qwen` / `aliyun`）把 `minimal` 发成
+   `minimum`（它不认 `minimal`，会 400）；DeepSeek 把 `minimal` 发成 `low`。
+4. **Anthropic 版本分档**：`opus ≥ 4.7`、`sonnet/fable/mythos ≥ 5.0` 走 `thinking:adaptive`
+   + `output_config.effort`（这些模型删掉了手动预算）；`opus/sonnet ≥ 5.0` 支持显式
+   `thinking:disabled`；其余模型用 `budget_tokens`，并把 `max_tokens` 抬到 `budget + 4096`、
+   `temperature` 强制 `1`。
+5. **responses 回放**：带思考时自动加 `include: ["reasoning.encrypted_content"]`，
+   多轮工具调用可复用思考内容。
+
+`minibot config check` 会校验两个字段：不认识的值报 `llm.reasoning`，协议不支持的档位报
+「协议 chat 不接受档位 adaptive（可选 …）」。
 
 ## 直答工具预算（max_direct_tool_rounds）
 

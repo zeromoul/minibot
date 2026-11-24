@@ -33,11 +33,19 @@ pub const DEFAULT_PROTOCOL: &str = "chat";
 /// 思考强度（`[llm].reasoning`）。`None` = 不发任何思考参数，交给供应商默认。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reasoning {
-    /// 关掉思考（chat/responses → 最低档；anthropic → 不带 thinking；gemini → budget 0）
+    /// 关掉思考（chat → 不发 reasoning_effort，原生开关发 disabled；anthropic → 版本允许时显式 disabled）
     Off,
+    /// 极低档（OpenAI 语义词；DashScope 需转成 `minimum`，DeepSeek 视同 low）
+    Minimal,
     Low,
     Medium,
     High,
+    /// 超高（gpt-5 系 / responses 支持）
+    XHigh,
+    /// 最高档
+    Max,
+    /// 把「想多久」交给模型（anthropic adaptive / gemini 动态思考）
+    Adaptive,
     /// 直接给预算 tokens（anthropic / gemini 用得上；OpenAI 系按量级折成档位）
     Budget(u32),
 }
@@ -46,23 +54,187 @@ impl Reasoning {
     /// OpenAI 风格 effort 字面量（chat 的 `reasoning_effort` / responses 的 `reasoning.effort`）
     pub fn effort(self) -> &'static str {
         match self {
-            Reasoning::Off => "minimal",
+            Reasoning::Off => "none",
+            Reasoning::Minimal => "minimal",
             Reasoning::Low => "low",
             Reasoning::Medium => "medium",
-            Reasoning::High | Reasoning::Budget(_) => "high",
+            Reasoning::High => "high",
+            Reasoning::XHigh => "xhigh",
+            Reasoning::Max | Reasoning::Budget(_) => "max",
+            Reasoning::Adaptive => "high",
+        }
+    }
+
+    /// 是否是「要思考」的档位（Off 之外都算）。
+    pub fn is_on(self) -> bool {
+        !matches!(self, Reasoning::Off)
+    }
+
+    /// 配置里写的那个词（校验用；与 wire 字面量分开——adaptive 的 wire 会退化成 high）
+    pub fn word(self) -> &'static str {
+        match self {
+            Reasoning::Off => "off",
+            Reasoning::Minimal => "minimal",
+            Reasoning::Low => "low",
+            Reasoning::Medium => "medium",
+            Reasoning::High => "high",
+            Reasoning::XHigh => "xhigh",
+            Reasoning::Max => "max",
+            Reasoning::Adaptive => "adaptive",
+            Reasoning::Budget(_) => "budget",
         }
     }
 
     /// 思考预算 tokens（anthropic `thinking.budget_tokens` / gemini `thinkingBudget`）
     pub fn budget_tokens(self) -> u32 {
         match self {
-            Reasoning::Off => 0,
+            Reasoning::Off | Reasoning::Adaptive => 0,
+            Reasoning::Minimal => 512,
             Reasoning::Low => 1024,
             Reasoning::Medium => 4096,
             Reasoning::High => 16384,
+            Reasoning::XHigh => 24576,
+            Reasoning::Max => 32768,
             Reasoning::Budget(n) => n,
         }
     }
+}
+
+/// 某个协议接受的档位词表（`config check` 据此提示；与 OpenAI/Anthropic 官方取值对齐）。
+pub fn effort_values(protocol: &str) -> &'static [&'static str] {
+    match protocol {
+        "anthropic" => &["off", "low", "medium", "high", "adaptive"],
+        "responses" => &["off", "minimal", "low", "medium", "high", "xhigh"],
+        "gemini" => &["off", "low", "medium", "high"],
+        // chat 是供应商无关的宽松集合：具体字面量交给 wire_effort 重映射
+        _ => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+    }
+}
+
+/// 校验「协议 + 档位」组合是否成立；不成立返回人话原因（`config check` 用）。
+pub fn check_reasoning(protocol: &str, r: Reasoning) -> Option<String> {
+    let word = match r {
+        Reasoning::Off => return None,
+        Reasoning::Budget(_) => return None,
+        // 用配置词而非 wire 字面量：adaptive 的 wire 是 high，但 chat 协议本就不认它
+        other => other.word(),
+    };
+    let allowed = effort_values(protocol);
+    if allowed.contains(&word) {
+        return None;
+    }
+    Some(format!(
+        "协议 {protocol} 不接受档位 {word}（可选 {}，或直接写预算 tokens 数）",
+        allowed.join(" / ")
+    ))
+}
+
+/// chat 协议的 `reasoning_effort` 实际字面量：按供应商做别名重映射。
+///
+/// 照 nanobot `openai_compat_provider.py:900-935` 的实测差异：
+/// DashScope 认 `minimum` 不认 `minimal`（会 400）；DeepSeek 没有 minimal，视同 low；
+/// `off` 一律不发（原生开关另走 `thinking` / `enable_thinking`）。
+pub fn wire_effort(vendor: &str, r: Reasoning) -> Option<&'static str> {
+    let v = vendor.trim().to_ascii_lowercase();
+    match r {
+        Reasoning::Off => None,
+        Reasoning::Minimal if matches!(v.as_str(), "dashscope" | "qwen" | "aliyun") => {
+            Some("minimum")
+        }
+        Reasoning::Minimal if v == "deepseek" => Some("low"),
+        other => Some(other.effort()),
+    }
+}
+
+/// 原生思考开关形态（照 nanobot `_MODEL_THINKING_STYLES`，2026-11 的模型型号）。
+pub fn thinking_style(model: &str) -> Option<&'static str> {
+    let m = model.trim().to_ascii_lowercase();
+    if m.contains("kimi") || m.contains("moonshot") || m.contains("mimo") {
+        return Some("thinking_type");
+    }
+    if m.starts_with("glm-4.6")
+        || m.starts_with("glm-4.7")
+        || m.starts_with("glm-5")
+        || m.contains("-glm-4.6")
+        || m.contains("-glm-5")
+    {
+        return Some("thinking_type");
+    }
+    if m.contains("qwen3.5") || m.contains("qwen3.6") || m.contains("qwen3.7") {
+        return Some("enable_thinking");
+    }
+    None
+}
+
+/// 原生开关与 `reasoning_effort` 互斥的模型（Kimi 同时给两个会被拒）。
+pub fn native_only_reasoning(model: &str) -> bool {
+    matches!(thinking_style(model), Some("thinking_type"))
+}
+
+/// 这些模型的温度由服务端接管或直接拒收（照 nanobot `_supports_temperature`）。
+pub fn supports_temperature(model: &str, r: Option<Reasoning>) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    if m.contains("kimi-k3") {
+        return false;
+    }
+    if m.contains("gpt-6") {
+        return matches!(r, Some(Reasoning::Off)) || r.is_none();
+    }
+    !(m.contains("gpt-5") || m.contains("o1") || m.contains("o3") || m.contains("o4"))
+}
+
+/// Claude 模型版本 `(major, minor)`，形如 `claude-opus-4-7` / `claude-sonnet-5`。
+pub fn claude_version(model: &str) -> Option<(u32, u32)> {
+    let m = model.trim().to_ascii_lowercase();
+    let family = ["opus", "sonnet", "haiku", "fable", "mythos"]
+        .iter()
+        .find(|f| m.contains(*f))?;
+    let rest = &m[m.find(family)? + family.len()..];
+    let digits: String = rest
+        .trim_start_matches(['-', '_', '.', '@'])
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '.')
+        .collect();
+    let mut parts = digits
+        .split(['-', '.'])
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse::<u32>().unwrap_or(0));
+    let major = parts.next()?;
+    let minor = parts.next().unwrap_or(0);
+    Some((major, minor))
+}
+
+fn version_at_least(model: &str, table: &[(&str, (u32, u32))]) -> bool {
+    let Some((major, minor)) = claude_version(model) else {
+        return false;
+    };
+    let m = model.trim().to_ascii_lowercase();
+    table
+        .iter()
+        .any(|(family, min)| m.contains(family) && (major, minor) >= *min)
+}
+
+/// 只能用 adaptive thinking（手动 budget 会被拒）的 Claude 版本：opus ≥ 4.7、sonnet/fable/mythos ≥ 5.0。
+pub fn claude_adaptive_only(model: &str) -> bool {
+    version_at_least(
+        model,
+        &[
+            ("opus", (4, 7)),
+            ("sonnet", (5, 0)),
+            ("fable", (5, 0)),
+            ("mythos", (5, 0)),
+        ],
+    )
+}
+
+/// 默认就思考、必须显式 `{"type":"disabled"}` 才关得掉的 Claude 版本：opus ≥ 5.0、sonnet ≥ 5.0。
+pub fn claude_thinking_disable_supported(model: &str) -> bool {
+    version_at_least(model, &[("opus", (5, 0)), ("sonnet", (5, 0))])
+}
+
+/// 抽样参数已废弃（不许发 temperature）的 Claude 型号。
+pub fn claude_sampling_deprecated(model: &str) -> bool {
+    model.trim().to_ascii_lowercase().contains("mythos-preview")
 }
 
 /// 解析 `[llm].reasoning`：空串 → `Ok(None)`；off/low/medium/high → 档位；纯数字 → 预算 tokens。
@@ -73,14 +245,18 @@ pub fn parse_reasoning(raw: &str) -> AppResult<Option<Reasoning>> {
     }
     let r = match s.as_str() {
         "off" | "none" | "disable" | "disabled" | "0" => Reasoning::Off,
-        "low" | "minimal" => Reasoning::Low,
+        "minimal" | "minimum" => Reasoning::Minimal,
+        "low" => Reasoning::Low,
         "medium" | "mid" => Reasoning::Medium,
-        "high" | "max" => Reasoning::High,
+        "high" => Reasoning::High,
+        "xhigh" | "x-high" | "extra-high" => Reasoning::XHigh,
+        "max" | "maximum" | "ultra" => Reasoning::Max,
+        "adaptive" | "auto" => Reasoning::Adaptive,
         other => match other.parse::<u32>() {
             Ok(n) => Reasoning::Budget(n.min(100_000)),
             Err(_) => {
                 return Err(AppError::ParamError(format!(
-                    "[llm].reasoning 不认识：{raw}（可选 off / low / medium / high，或思考预算 tokens 数）"
+                    "[llm].reasoning 不认识：{raw}（可选 off / minimal / low / medium / high / xhigh / max / adaptive，或思考预算 tokens 数）"
                 )));
             }
         },
@@ -569,7 +745,64 @@ mod tests {
     fn effort_and_budget_projections_are_consistent() {
         assert_eq!(Reasoning::Off.budget_tokens(), 0);
         assert_eq!(Reasoning::Low.budget_tokens(), 1024);
-        assert_eq!(Reasoning::Budget(777).effort(), "high");
-        assert_eq!(Reasoning::Off.effort(), "minimal");
+        assert_eq!(Reasoning::Budget(777).effort(), "max");
+        assert_eq!(Reasoning::Off.effort(), "none");
+        assert_eq!(Reasoning::Minimal.budget_tokens(), 512);
+        assert_eq!(Reasoning::XHigh.effort(), "xhigh");
+        assert_eq!(Reasoning::Adaptive.budget_tokens(), 0);
+    }
+
+    #[test]
+    fn effort_values_are_per_protocol_and_validated() {
+        // chat 是供应商无关的宽松集合，收窄靠 wire_effort 的重映射
+        assert!(effort_values("chat").contains(&"xhigh"));
+        assert!(!effort_values("chat").contains(&"adaptive"));
+        assert!(effort_values("responses").contains(&"xhigh"));
+        assert!(effort_values("anthropic").contains(&"adaptive"));
+        assert!(check_reasoning("chat", Reasoning::High).is_none());
+        let bad = check_reasoning("anthropic", Reasoning::XHigh).unwrap();
+        assert!(bad.contains("不接受档位 xhigh"), "{bad}");
+        // adaptive 的 wire 是 high，但配置词必须按协议校验
+        assert!(check_reasoning("chat", Reasoning::Adaptive).is_some());
+        assert!(check_reasoning("anthropic", Reasoning::Adaptive).is_none());
+        // 预算数字任何协议都收
+        assert!(check_reasoning("anthropic", Reasoning::Budget(2048)).is_none());
+    }
+
+    #[test]
+    fn vendor_specific_wire_effort_and_temperature_rules() {
+        assert_eq!(
+            wire_effort("dashscope", Reasoning::Minimal),
+            Some("minimum")
+        );
+        assert_eq!(wire_effort("deepseek", Reasoning::Minimal), Some("low"));
+        assert_eq!(wire_effort("openai", Reasoning::Minimal), Some("minimal"));
+        assert_eq!(wire_effort("openai", Reasoning::Off), None);
+
+        assert_eq!(thinking_style("qwen3.6-max"), Some("enable_thinking"));
+        assert_eq!(thinking_style("kimi-k2.6"), Some("thinking_type"));
+        assert_eq!(thinking_style("glm-5-air"), Some("thinking_type"));
+        assert_eq!(thinking_style("gpt-5.1"), None);
+        assert!(native_only_reasoning("kimi-k2.6"));
+        assert!(!native_only_reasoning("qwen3.6-max"));
+
+        assert!(!supports_temperature("gpt-5.1", Some(Reasoning::High)));
+        assert!(!supports_temperature("o3-mini", None));
+        assert!(supports_temperature("gpt-6", Some(Reasoning::Off)));
+        assert!(!supports_temperature("gpt-6", Some(Reasoning::High)));
+        assert!(supports_temperature("deepseek-chat", Some(Reasoning::High)));
+    }
+
+    #[test]
+    fn claude_versions_split_adaptive_and_disable() {
+        assert_eq!(claude_version("claude-opus-4-7"), Some((4, 7)));
+        assert_eq!(claude_version("claude-sonnet-5"), Some((5, 0)));
+        assert_eq!(claude_version("gpt-5"), None);
+        assert!(claude_adaptive_only("claude-opus-4-7"));
+        assert!(!claude_adaptive_only("claude-opus-4-6"));
+        assert!(claude_adaptive_only("claude-sonnet-5-0"));
+        assert!(claude_thinking_disable_supported("claude-opus-5-0"));
+        assert!(!claude_thinking_disable_supported("claude-sonnet-4-6"));
+        assert!(claude_sampling_deprecated("claude-mythos-preview"));
     }
 }

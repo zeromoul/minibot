@@ -70,6 +70,8 @@ pub struct LlmClient {
     cfg: LlmCfg,
     /// 思考强度（解析自 `[llm].reasoning`）；`None` = 不干预，交给供应商默认
     reasoning: Option<Reasoning>,
+    /// 小模型专用的思考强度（摘要 / 蒸馏 / 分类用它，留空则跟随 `reasoning`）
+    reasoning_small: Option<Reasoning>,
     router: Mutex<RouterState>,
     cost_today_usd: AtomicU64, // f64 * 1e6 存整数
     day: Mutex<String>,
@@ -228,6 +230,17 @@ impl LlmClient {
                 None
             }
         };
+        // 小模型档就此解析：留空 = 跟随主档（摘要类调用常常希望更省）
+        let reasoning_small = match provider::parse_reasoning(&cfg.reasoning_small) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(
+                    reasoning = %cfg.reasoning_small,
+                    "小模型思考强度配置无效（{e}），跟随主档"
+                );
+                None
+            }
+        };
         let chain: Vec<&str> = providers.iter().map(|p| p.name()).collect();
         if reasoning.is_some() {
             let blind: Vec<&str> = providers
@@ -253,6 +266,7 @@ impl LlmClient {
             circuit: Arc::new(Circuit::new()),
             cfg: cfg.clone(),
             reasoning,
+            reasoning_small,
             router: Mutex::new(RouterState {
                 bad_until: None,
                 bad_since: None,
@@ -738,7 +752,7 @@ impl LlmClient {
             temperature: self.cfg.temperature,
             json_mode: false,
             tools: Vec::new(),
-            reasoning: None,
+            reasoning: self.reasoning_small.or(self.reasoning),
         };
         let prepared = self
             .primary()
