@@ -10,7 +10,7 @@ QQ 官方机器人（API v2）+ 多 Agent 协同 + 记忆/自进化 + 工具与 
 | 扫码绑定 | `src/qq/bind.rs` | q.qq.com/lite 建任务→终端二维码→2s 轮询→AES-256-GCM 解密凭据→写 `config.toml` |
 | 进程生命周期 | `src/service.rs` | 前台/后台/系统服务三形态：state JSON + 文件锁 + 平台脱离标志 + stop 标志优雅退出 |
 | 配置体系 | `src/config.rs`、`src/hotcfg.rs`、`src/onboard.rs` | 全量默认值 + `${ENV}` 内存展开 + `MINIBOT_*` 覆盖 + 逐字段校验；`hotcfg` 2s 轮询热重载（冷/热分区）；`onboard` 交互向导（LLM→联网自测→QQ 扫码→管理员自动回填） |
-| 运行时装配 | `src/runtime.rs` | 事件去重 → 防护三道闸 → 短期记忆/压缩 → 记忆检索 → 直答 / Planner → 内置五件套 + MCP → 分段回复；`maintenance_loop` 孤儿回收 + 遗忘扫描 |
+| 运行时装配 | `src/runtime/`（`core` / `inbound` / `turn` / `reply` / `executor` / `cron` / `worker`） | 事件去重 → 防护三道闸 → 短期记忆/压缩 → 记忆检索 → 直答 / Planner → 内置五件套 + MCP → 分段回复；`maintenance_loop` 孤儿回收 + 遗忘扫描 |
 | 规划推理 | `src/planner/mod.rs` | Plan-and-Execute + ReAct + Reflexion-lite；节点 ≤12、重规划 ≤2、终止四条件、同层并发 |
 | 上下文记忆 | `src/context/*` | 7 段 token 预算、FTS5+向量双路 RRF 检索、遗忘评分（audit 可回滚）、Embedder（HTTP + 哈希兜底） |
 | 多智能体 | `src/agent/mod.rs` | 星型 Supervisor/Worker、信封先落库、任务九态 CAS、lease 30s（心跳续租）、中断级联 DFS |
@@ -99,11 +99,11 @@ minibot config reload     # 让运行中的进程立刻重读（平时 2s 内自
 | 精确文件 ≠ 目录 | `guard.shell_allow_files` 只放行文件本身；同名路径变目录、或指向其子路径一律拒绝 | `src/tools/files.rs` `exact_file_allowed` |
 | 权限随消息快照 | 入站消息入队时把当时有效的永久授权钉在 `msg_id`（`turn_grants` 表），之后 `revoke` / 新 `grant` 不追溯本轮 | `src/confirm.rs` `snapshot_turn` / `is_granted_at` |
 | 硬边界不重试 | 越界错误带「换路径、换工具或改参数重试都不会成功」，避免模型绕行 | `src/error.rs` `BOUNDARY_NOTE` |
-| 可撤销 | `revoke <tool>` / `revoke all` / `撤销` 撤销永久授权，回复给出条数 | `src/runtime.rs` 4.5 步 |
-| 文件工具越界自动弹卡 | `read_file` / `write_file` / `edit_file` / `list_dir` 越界时**自动弹确认卡**（回复 `confirm <码>` 放行本会话 1 小时 / `grant file_access` 永久放行 / `cancel` 取消），确认后自动重跑原工具；`grant file_access` 后该用户可越过 `shell_allow_dirs`（shell 不受影响，仍限 `shell_allow_dirs`） | `src/tools/files.rs` `escalate_or_err` + `src/runtime.rs` `materialize_boundary` |
-| MCP 按注解分级 | `readOnlyHint` 免确认；`destructiveHint` 首次确认，显式永久/前缀/`grant all` 授权后放行；`trust=read-only\|ask\|full`、`allow_tools`/`deny_tools` 在配置里一次定策略 | `src/tools/registry.rs` `plan_side_effect` + `src/runtime.rs` `needs_confirm_for` |
+| 可撤销 | `revoke <tool>` / `revoke all` / `撤销` 撤销永久授权，回复给出条数 | `src/runtime/inbound.rs` 4.5 步 |
+| 文件工具越界自动弹卡 | `read_file` / `write_file` / `edit_file` / `list_dir` 越界时**自动弹确认卡**（回复 `confirm <码>` 放行本会话 1 小时 / `grant file_access` 永久放行 / `cancel` 取消），确认后自动重跑原工具；`grant file_access` 后该用户可越过 `shell_allow_dirs`（shell 不受影响，仍限 `shell_allow_dirs`） | `src/tools/files.rs` `escalate_or_err` + `src/confirm.rs` `materialize_boundary` |
+| MCP 按注解分级 | `readOnlyHint` 免确认；`destructiveHint` 首次确认，显式永久/前缀/`grant all` 授权后放行；`trust=read-only\|ask\|full`、`allow_tools`/`deny_tools` 在配置里一次定策略 | `src/tools/registry.rs` `plan_side_effect` + `src/confirm.rs` `needs_confirm_for` |
 | 服务器级授权 | `grant mcp_<服务器>`（或卡片「➕ 允许整台服务器」）一次覆盖该服务器全部工具；`grant session <x>` 1 小时自动失效；`grant all` 一次放行全部需确认工具；`grants` 看清单 | `src/confirm.rs` `is_granted` / `grant_with_ttl` / `list_grants` |
-| 免审批工具 | 定时任务（`cron_create` / `cron_list` / `cron_pause` / `cron_resume` / `cron_delete` / `cron_run`）、多 Agent 协同（`spawn_task` / `send_to_agent` / `interrupt_agent` / `read_agent_inbox`）、`remember` / `recall` / `send_file`（给用户发附件/图片/语音）执行前不弹确认卡；多 Agent 工具仍受 admin 白名单约束，`shell` / 文件写 / MCP 破坏性工具仍需审批 | `src/runtime.rs` `APPROVAL_FREE_TOOLS` |
+| 免审批工具 | 定时任务（`cron_create` / `cron_list` / `cron_pause` / `cron_resume` / `cron_delete` / `cron_run`）、多 Agent 协同（`spawn_task` / `send_to_agent` / `interrupt_agent` / `read_agent_inbox`）、`remember` / `recall` / `send_file`（给用户发附件/图片/语音）执行前不弹确认卡；多 Agent 工具仍受 admin 白名单约束，`shell` / 文件写 / MCP 破坏性工具仍需审批 | `src/guard/policy.rs` `APPROVAL_FREE_TOOLS` |
 
 轮次快照随消息保留期清理（`msg_retention_days + 1` 天）。
 

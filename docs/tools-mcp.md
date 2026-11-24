@@ -42,7 +42,7 @@ Planner 层同层并发：DAG 中依赖全部就绪的节点一批 ≤`MAX_PARAL
   `cwd` 参数可选，必须命中 `guard.shell_allow_dirs` 白名单，默认取第一个允许目录。
 - **多 Agent 协同工具（admin-only）**：`spawn_task`（创建任务+发 TaskAssign 信封）、
   `send_to_agent`（UserMessage 信封）、`interrupt_agent`（DFS 级联取消）、
-  `read_agent_inbox`（Read，主 Agent 收件箱）。三者均在 `runtime.rs::ADMIN_ONLY_TOOLS`，
+  `read_agent_inbox`（Read，主 Agent 收件箱）。三者均在 `guard/policy.rs::ADMIN_ONLY_TOOLS`，
   非 admin 与子 Agent worker 默认工具集自动剔除（防递归派生）。
   Worker 执行循环 `Runtime::subagent_worker_loop`（2s 轮询 worker-1 信箱，
   CAS 占坑 Running+30s lease → 按 DispatchPayload.tool_allowlist 限权跑 Planner →
