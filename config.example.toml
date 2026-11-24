@@ -43,9 +43,17 @@ ack_message = "⏳ 处理中…"
 #   某家供应商也支持 Responses，就写 provider = "这家" + protocol = "responses"，无需新适配器。
 #   protocol 留空 = 按 provider + model 推断（gpt-5 / o1 / o3 / o4 这类推理模型走 responses，
 #   anthropic / gemini 特判，其余 chat）
-#   openai    → 覆盖 DeepSeek、Moonshot、智谱、通义、OpenRouter、Ollama、vLLM、LM Studio、xAI、Groq…
+#   openai    → 覆盖 DeepSeek、Moonshot、智谱、通义、OpenRouter、Ollama、vLLM、LM Studio、xAI、Groq、
+#               讯飞星辰 MaaS（provider = "xfyun"）…
 #   responses → OpenAI Responses API（api_base 留空即官方地址；不发 temperature，推理模型友好）
 #   anthropic → Claude Messages API（api_base 留空即官方地址；api_version 留空即 2023-06-01）
+#
+# 讯飞星辰 MaaS（星火）两套端点都支持，chat 与 responses 的 base 前缀不同，已内置默认：
+#   provider = "xfyun" + protocol = ""          → chat，https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions
+#   provider = "xfyun" + protocol = "responses" → responses，https://maas-api.cn-huabei-1.xf-yun.com/v1/responses
+#   模型：spark-x2.6 / spark-x2.6-4b / spark-x2.5 / spark-x2.5-4b / spark-x2.5-1.7b
+#   星火特有（自动处理）：温度固定 1 不显式传、只认 max_completion_tokens、
+#   思考走 {"thinking":{"type":"enabled|disabled|auto"}}、chat 不收图片与 response_format。
 # 思考强度：留空 = 不发任何思考参数（供应商默认）；off / low / medium / high，
 # 或纯数字 = 思考预算 tokens（anthropic budget_tokens / gemini thinkingBudget）。
 # 思考强度。留空 = 不发任何思考参数（供应商默认行为）。

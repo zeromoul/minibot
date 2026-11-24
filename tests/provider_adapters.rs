@@ -398,3 +398,38 @@ async fn failing_protocol_opens_the_circuit_so_later_calls_skip_it() {
         last[0]
     );
 }
+
+#[tokio::test]
+async fn xfyun_chat_uses_its_quirks_end_to_end() {
+    let (base, cap) = spawn_mock();
+    let mut cfg = LlmCfg {
+        provider: "xfyun".into(),
+        protocol: String::new(),
+        api_base: base.clone(),
+        api_key: "ak-test".into(),
+        model: "spark-x2.6".into(),
+        small_model: "spark-x2.6".into(),
+        reasoning: "medium".into(),
+        ..LlmCfg::default()
+    };
+    cfg.temperature = 0.3;
+    let c = LlmClient::new(&cfg);
+    let got = ask(&c, "xfyun-chat").await;
+    assert_eq!(got, "OpenAI 说：收到");
+    let reqs = cap.lock().unwrap().clone();
+    let last = reqs.last().unwrap();
+    assert!(last.contains("POST /v1/chat/completions"), "{last}");
+    assert!(
+        last.contains("\"max_completion_tokens\":"),
+        "星火只认这个键：{last}"
+    );
+    assert!(!last.contains("\"max_tokens\""), "{last}");
+    assert!(
+        !last.contains("\"temperature\""),
+        "温度固定 1，不该传：{last}"
+    );
+    assert!(
+        last.contains("\"thinking\""),
+        "思考走 thinking.type：{last}"
+    );
+}

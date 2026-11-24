@@ -301,6 +301,31 @@ model    = "my-model"
 
 `chat` 协议的别名：`openai` / `chat-completions` / `completions` / `openai-chat`。`protocol` 留空与写 `chat` 等价。
 
+### 已内置特判：讯飞星辰 MaaS（星火）
+
+`provider` 写 `xfyun`（别名 `xf` / `iflytek` / `spark` / `xinghuo`）即自动套用星火的全部怪癖；`api_base` 留空走官方默认，两套协议前缀不同已分别内置：
+
+```toml
+[llm]
+provider = "xfyun"
+protocol = ""                       # chat → https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions
+api_key  = "${XFYUN_API_KEY}"       # ak- 开头，控制台「APIKEY 管理」
+model    = "spark-x2.6"             # 也可 spark-x2.6-4b / spark-x2.5 / spark-x2.5-4b / spark-x2.5-1.7b
+reasoning = "medium"                # 星火只认 thinking.type，档位自动折成 enabled/disabled
+# 要用 Responses 协议（/v1/responses，支持 text.format=json_object 与 reasoning.effort）：
+# protocol = "responses"
+```
+
+| 星火差异 | 我们怎么处理 |
+| --- | --- |
+| `temperature` 只认固定值 `1` | 星火模型**不发** temperature |
+| `max_tokens` 已废弃 | 星火模型自动改发 `max_completion_tokens` |
+| 思考开关是 `{"thinking":{"type":"enabled\|disabled\|auto"}}` | 识别为原生开关，**不发** `reasoning_effort` |
+| chat 的 `content` 只支持 text 分片（不收图片） | `caps.images=false`，图片自动剥成文字占位 |
+| chat 没有 `response_format` | `caps.json_mode=false`，JSON 靠提示词约束 |
+| 业务错误用 HTTP 200 + 顶层 `code`/`message` | 解析时检测 `code != 0` 并转成 `llm http` 错误（不再误报「空回复」） |
+| responses 的 `reasoning` 只认 `effort` | 不发 `summary`，也不发 `include: reasoning.encrypted_content` |
+
 ### 协议选不准怎么办：自动推断 + 回退 + 熔断
 
 三层兜底，全部自动，不需要人工踩一遍坑：

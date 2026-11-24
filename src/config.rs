@@ -1034,7 +1034,7 @@ impl Config {
         } else {
             self.llm.protocol.trim()
         };
-        let family = crate::llm::provider::for_protocol(protocol);
+        let family = crate::llm::provider::for_protocol(protocol, &self.llm.provider);
         if family.is_none() {
             issues.push(ConfigIssue::error(
                 "llm.protocol",
@@ -1097,7 +1097,9 @@ impl Config {
                 Err(_) => {}
                 Ok(Some(r)) => {
                     // 词表按协议收窄：anthropic 不认 xhigh、chat 不认 adaptive
-                    if let Some(msg) = crate::llm::provider::check_reasoning(protocol, r) {
+                    if let Some(msg) =
+                        crate::llm::provider::check_reasoning(protocol, &self.llm.provider, r)
+                    {
                         issues.push(ConfigIssue::error(field, msg));
                     }
                 }

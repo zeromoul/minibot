@@ -25,7 +25,27 @@ use super::{
     tool_parts,
 };
 
-pub struct Responses;
+pub struct Responses {
+    /// 供应商名（同一套 responses 协议下的差异：讯飞星火的 base 与 reasoning 形态）
+    vendor: String,
+}
+
+impl Responses {
+    pub fn new(vendor: &str) -> Self {
+        Self {
+            vendor: vendor.to_string(),
+        }
+    }
+    fn xfyun(&self) -> bool {
+        super::is_xfyun(&self.vendor)
+    }
+}
+
+impl Default for Responses {
+    fn default() -> Self {
+        Self::new("")
+    }
+}
 
 impl Provider for Responses {
     fn name(&self) -> &'static str {
@@ -33,8 +53,9 @@ impl Provider for Responses {
     }
 
     fn caps(&self) -> Caps {
+        let xf = self.xfyun();
         Caps {
-            images: true,
+            images: !xf,
             json_mode: true,
             tools: true,
             reasoning: true,
@@ -42,6 +63,10 @@ impl Provider for Responses {
     }
 
     fn default_base(&self) -> Option<&'static str> {
+        if self.xfyun() {
+            // 讯飞星火 MaaS：responses 在 /v1（chat 在 /v2）
+            return Some("https://maas-api.cn-huabei-1.xf-yun.com/v1");
+        }
         Some("https://api.openai.com/v1")
     }
 
@@ -78,9 +103,14 @@ impl Provider for Responses {
         }
         if let Some(r) = req.reasoning {
             // 只有推理模型认这个字段；给了就等于要求上游思考，非推理模型会 400
-            body["reasoning"] = json!({"effort": r.effort(), "summary": "auto"});
-            // 下一轮要用思考内容回放时，需要显式声明加密内容回传
-            body["include"] = json!(["reasoning.encrypted_content"]);
+            if self.xfyun() {
+                // 星火：reasoning 只认 effort（none/low/medium/high/max），无 summary/include
+                body["reasoning"] = json!({"effort": r.effort()});
+            } else {
+                body["reasoning"] = json!({"effort": r.effort(), "summary": "auto"});
+                // 下一轮要用思考内容回放时，需要显式声明加密内容回传
+                body["include"] = json!(["reasoning.encrypted_content"]);
+            }
         }
         Ok(Prepared {
             url: format!("{base}/responses"),
@@ -264,7 +294,7 @@ mod tests {
 
     #[test]
     fn empty_base_falls_back_to_official_endpoint() {
-        let p = Responses
+        let p = Responses::default()
             .prepare(&cfg(), &req(vec![json!({"role":"user","content":"hi"})]))
             .unwrap();
         assert_eq!(p.url, "https://api.openai.com/v1/responses");
@@ -277,7 +307,7 @@ mod tests {
 
     #[test]
     fn system_becomes_instructions_and_is_removed_from_input() {
-        let p = Responses
+        let p = Responses::default()
             .prepare(
                 &cfg(),
                 &req(vec![
@@ -294,8 +324,7 @@ mod tests {
 
     #[test]
     fn tool_calls_become_function_call_items_and_results_become_outputs() {
-        let p = Responses
-            .prepare(
+        let p = Responses::default().prepare(
                 &cfg(),
                 &req(vec![
                     json!({"role":"user","content":"跑 ls"}),
@@ -322,7 +351,7 @@ mod tests {
             "function":{"name":"shell","description":"跑命令",
                         "parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}
         })];
-        let p = Responses.prepare(&cfg(), &r).unwrap();
+        let p = Responses::default().prepare(&cfg(), &r).unwrap();
         assert_eq!(p.body["text"]["format"]["type"], "json_object");
         assert_eq!(p.body["tools"][0]["type"], "function");
         assert_eq!(p.body["tools"][0]["name"], "shell");
@@ -333,7 +362,7 @@ mod tests {
 
     #[test]
     fn images_are_sent_as_input_image_parts() {
-        let p = Responses
+        let p = Responses::default()
             .prepare(
                 &cfg(),
                 &req(vec![json!({"role":"user","content":[
@@ -361,7 +390,7 @@ mod tests {
             "usage": {"input_tokens": 11, "output_tokens": 7}
         })
         .to_string();
-        let r = Responses.parse(&raw).unwrap();
+        let r = Responses::default().parse(&raw).unwrap();
         assert_eq!(r.choices[0].message.content, "第一段\n第二段");
         assert_eq!(r.choices[0].finish_reason.as_deref(), Some("tool_calls"));
         let calls = r.choices[0].message.tool_calls.as_ref().unwrap();
@@ -379,7 +408,7 @@ mod tests {
             "output": [{"type": "message", "content": [{"type": "output_text", "text": "半截"}]}]
         })
         .to_string();
-        let r = Responses.parse(&raw).unwrap();
+        let r = Responses::default().parse(&raw).unwrap();
         assert_eq!(r.choices[0].finish_reason.as_deref(), Some("length"));
         assert_eq!(r.choices[0].message.content, "半截");
     }
@@ -388,7 +417,7 @@ mod tests {
     fn error_payload_becomes_llm_http_error() {
         let raw = json!({"error": {"message": "model not found", "type": "invalid_request_error"}})
             .to_string();
-        let e = match Responses.parse(&raw) {
+        let e = match Responses::default().parse(&raw) {
             Ok(_) => panic!("错误载荷不该解析成功"),
             Err(e) => e.to_string(),
         };
@@ -398,7 +427,7 @@ mod tests {
     fn reasoning_level_goes_into_reasoning_object() {
         let mut r = req(vec![json!({"role": "user", "content": "hi"})]);
         r.reasoning = Some(Reasoning::High);
-        let body = Responses.prepare(&cfg(), &r).unwrap().body;
+        let body = Responses::default().prepare(&cfg(), &r).unwrap().body;
         assert_eq!(body["reasoning"]["effort"], json!("high"));
         assert_eq!(body["reasoning"]["summary"], json!("auto"));
         assert!(body.get("temperature").is_none());
@@ -408,15 +437,41 @@ mod tests {
     fn off_maps_to_lowest_effort() {
         let mut r = req(vec![json!({"role": "user", "content": "hi"})]);
         r.reasoning = Some(Reasoning::Off);
-        let body = Responses.prepare(&cfg(), &r).unwrap().body;
+        let body = Responses::default().prepare(&cfg(), &r).unwrap().body;
         assert_eq!(body["reasoning"]["effort"], json!("none"));
+    }
+
+    #[test]
+    fn xfyun_defaults_to_its_own_base_and_plain_reasoning() {
+        let mut c = cfg();
+        c.provider = "xfyun".into();
+        c.api_base.clear();
+        let mut r = req(vec![json!({"role": "user", "content": "hi"})]);
+        r.model = "spark-x2.6".into();
+        r.reasoning = Some(Reasoning::Medium);
+        let p = Responses::new("xfyun").prepare(&c, &r).unwrap();
+        assert_eq!(
+            p.url,
+            "https://maas-api.cn-huabei-1.xf-yun.com/v1/responses"
+        );
+        let b = &p.body;
+        assert_eq!(b["reasoning"]["effort"], json!("medium"));
+        assert!(
+            b["reasoning"].get("summary").is_none(),
+            "星火没有 summary 字段"
+        );
+        assert!(
+            b.get("include").is_none(),
+            "星火不支持 encrypted_content 回放"
+        );
+        assert!(!Responses::new("xfyun").caps().images);
     }
 
     #[test]
     fn reasoning_asks_for_encrypted_content_in_replay() {
         let mut r = req(vec![json!({"role": "user", "content": "hi"})]);
         r.reasoning = Some(Reasoning::XHigh);
-        let body = Responses.prepare(&cfg(), &r).unwrap().body;
+        let body = Responses::default().prepare(&cfg(), &r).unwrap().body;
         assert_eq!(body["reasoning"]["effort"], json!("xhigh"));
         assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
     }

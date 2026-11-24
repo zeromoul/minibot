@@ -104,7 +104,8 @@ impl Reasoning {
 pub fn effort_values(protocol: &str) -> &'static [&'static str] {
     match protocol {
         "anthropic" => &["off", "low", "medium", "high", "adaptive"],
-        "responses" => &["off", "minimal", "low", "medium", "high", "xhigh"],
+        // OpenAI 官方与讯飞星火都只到 high（星火的 effort 是 none/low/medium/high/max）
+        "responses" => &["off", "minimal", "low", "medium", "high"],
         "gemini" => &["off", "low", "medium", "high"],
         // chat 是供应商无关的宽松集合：具体字面量交给 wire_effort 重映射
         _ => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
@@ -112,14 +113,19 @@ pub fn effort_values(protocol: &str) -> &'static [&'static str] {
 }
 
 /// 校验「协议 + 档位」组合是否成立；不成立返回人话原因（`config check` 用）。
-pub fn check_reasoning(protocol: &str, r: Reasoning) -> Option<String> {
+pub fn check_reasoning(protocol: &str, vendor: &str, r: Reasoning) -> Option<String> {
     let word = match r {
         Reasoning::Off => return None,
         Reasoning::Budget(_) => return None,
         // 用配置词而非 wire 字面量：adaptive 的 wire 是 high，但 chat 协议本就不认它
         other => other.word(),
     };
-    let allowed = effort_values(protocol);
+    // 讯飞星火的 responses 认 none/low/medium/high/max（有 max，没有 minimal/xhigh）
+    let allowed: &[&str] = if protocol == "responses" && is_xfyun(vendor) {
+        &["off", "low", "medium", "high", "max"]
+    } else {
+        effort_values(protocol)
+    };
     if allowed.contains(&word) {
         return None;
     }
@@ -163,6 +169,10 @@ pub fn thinking_style(model: &str) -> Option<&'static str> {
     if m.contains("qwen3.5") || m.contains("qwen3.6") || m.contains("qwen3.7") {
         return Some("enable_thinking");
     }
+    // 讯飞星火：{"thinking":{"type":"enabled|disabled|auto"}}，与 Kimi 同形
+    if m.starts_with("spark-") || m.contains("/spark-") {
+        return Some("thinking_type");
+    }
     None
 }
 
@@ -175,6 +185,10 @@ pub fn native_only_reasoning(model: &str) -> bool {
 pub fn supports_temperature(model: &str, r: Option<Reasoning>) -> bool {
     let m = model.trim().to_ascii_lowercase();
     if m.contains("kimi-k3") {
+        return false;
+    }
+    // 星火：temperature 只认固定值 1，官方文档建议不要显式传
+    if m.starts_with("spark-") || m.contains("/spark-") {
         return false;
     }
     if m.contains("gpt-6") {
@@ -347,11 +361,30 @@ pub fn known_vendor(vendor: &str) -> bool {
             | "gemini"
             | "google"
             | "vertex"
+            | "xfyun"
+            | "xf"
+            | "iflytek"
+            | "spark"
+            | "xinghuo"
             | "responses"
             | "openai-responses"
             | "oai-responses"
             | "responses-api"
     )
+}
+
+/// 讯飞星辰 MaaS（星火）：chat 在 `/v2`、responses 在 `/v1`，两个不同前缀。
+pub fn is_xfyun(vendor: &str) -> bool {
+    matches!(
+        vendor.trim().to_ascii_lowercase().as_str(),
+        "xfyun" | "xf" | "iflytek" | "spark" | "xinghuo"
+    )
+}
+
+/// 只认 `max_completion_tokens`、传 `max_tokens` 无效果的模型（讯飞星火实测）。
+pub fn requires_max_completion_tokens(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.starts_with("spark-") || m.contains("/spark-")
 }
 
 /// 供应商名 → 默认协议（`[llm].protocol` 留空时用）。
@@ -444,24 +477,24 @@ pub(crate) fn resolve_chain(
     let names = protocols_for(vendor, protocol, fallback, model);
     let mut out: Vec<Box<dyn Provider>> = Vec::with_capacity(names.len());
     for n in names {
-        if let Some(p) = for_protocol(n) {
+        if let Some(p) = for_protocol(n, vendor) {
             out.push(p);
         }
     }
     if out.is_empty() {
-        out.push(Box::new(openai::OpenAi));
+        out.push(Box::new(openai::OpenAi::new(vendor)));
     }
     out
 }
 
 /// 按协议名取适配器；别名已归一（大小写不敏感）。空串 = chat。
-pub(crate) fn for_protocol(name: &str) -> Option<Box<dyn Provider>> {
+pub(crate) fn for_protocol(name: &str, vendor: &str) -> Option<Box<dyn Provider>> {
     match name.trim().to_ascii_lowercase().as_str() {
         "" | "chat" | "openai" | "openai-chat" | "completions" | "chat-completions" => {
-            Some(Box::new(openai::OpenAi))
+            Some(Box::new(openai::OpenAi::new(vendor)))
         }
         "responses" | "openai-responses" | "oai-responses" | "responses-api" => {
-            Some(Box::new(responses::Responses))
+            Some(Box::new(responses::Responses::new(vendor)))
         }
         "anthropic" | "messages" | "claude" => Some(Box::new(anthropic::Anthropic)),
         "gemini" | "generatecontent" | "google" | "vertex" => Some(Box::new(gemini::Gemini)),
@@ -476,7 +509,7 @@ pub(crate) fn resolve(provider: &str, protocol: &str) -> AppResult<Box<dyn Provi
     } else {
         protocol.trim()
     };
-    for_protocol(proto).ok_or_else(|| {
+    for_protocol(proto, provider).ok_or_else(|| {
         AppError::ParamError(format!(
             "[llm].protocol 不认识：{proto}（可选 {}）",
             PROTOCOLS.join(" / ")
@@ -607,16 +640,16 @@ mod tests {
 
     #[test]
     fn aliases_map_to_expected_protocols() {
-        assert_eq!(for_protocol("").unwrap().name(), "chat");
-        assert_eq!(for_protocol("chat").unwrap().name(), "chat");
-        assert_eq!(for_protocol("completions").unwrap().name(), "chat");
-        assert_eq!(for_protocol("Claude").unwrap().name(), "anthropic");
-        assert_eq!(for_protocol("gemini").unwrap().name(), "gemini");
+        assert_eq!(for_protocol("", "").unwrap().name(), "chat");
+        assert_eq!(for_protocol("chat", "").unwrap().name(), "chat");
+        assert_eq!(for_protocol("completions", "").unwrap().name(), "chat");
+        assert_eq!(for_protocol("Claude", "").unwrap().name(), "anthropic");
+        assert_eq!(for_protocol("gemini", "").unwrap().name(), "gemini");
         assert_eq!(
-            for_protocol("openai-responses").unwrap().name(),
+            for_protocol("openai-responses", "").unwrap().name(),
             "responses"
         );
-        assert!(for_protocol("nope").is_none());
+        assert!(for_protocol("nope", "").is_none());
     }
 
     #[test]
@@ -722,6 +755,18 @@ mod tests {
         assert_eq!(names, vec!["responses", "chat"]);
     }
     #[test]
+    fn xfyun_is_recognized_and_needs_max_completion_tokens() {
+        assert!(known_vendor("xfyun"));
+        assert!(known_vendor("Spark"));
+        assert!(is_xfyun("iflytek"));
+        assert_eq!(vendor_default_protocol("xfyun"), "chat");
+        assert!(requires_max_completion_tokens("spark-x2.6"));
+        assert!(!requires_max_completion_tokens("deepseek-chat"));
+        assert_eq!(thinking_style("spark-x2.6"), Some("thinking_type"));
+        assert!(!supports_temperature("spark-x2.6", Some(Reasoning::High)));
+    }
+
+    #[test]
     fn reasoning_parsing_covers_levels_budgets_and_typos() {
         assert_eq!(parse_reasoning("").unwrap(), None);
         assert_eq!(parse_reasoning("  ").unwrap(), None);
@@ -757,16 +802,19 @@ mod tests {
         // chat 是供应商无关的宽松集合，收窄靠 wire_effort 的重映射
         assert!(effort_values("chat").contains(&"xhigh"));
         assert!(!effort_values("chat").contains(&"adaptive"));
-        assert!(effort_values("responses").contains(&"xhigh"));
+        assert!(
+            !effort_values("responses").contains(&"xhigh"),
+            "OpenAI/星火都只到 high"
+        );
         assert!(effort_values("anthropic").contains(&"adaptive"));
-        assert!(check_reasoning("chat", Reasoning::High).is_none());
-        let bad = check_reasoning("anthropic", Reasoning::XHigh).unwrap();
+        assert!(check_reasoning("chat", "", Reasoning::High).is_none());
+        let bad = check_reasoning("anthropic", "", Reasoning::XHigh).unwrap();
         assert!(bad.contains("不接受档位 xhigh"), "{bad}");
         // adaptive 的 wire 是 high，但配置词必须按协议校验
-        assert!(check_reasoning("chat", Reasoning::Adaptive).is_some());
-        assert!(check_reasoning("anthropic", Reasoning::Adaptive).is_none());
+        assert!(check_reasoning("chat", "", Reasoning::Adaptive).is_some());
+        assert!(check_reasoning("anthropic", "", Reasoning::Adaptive).is_none());
         // 预算数字任何协议都收
-        assert!(check_reasoning("anthropic", Reasoning::Budget(2048)).is_none());
+        assert!(check_reasoning("anthropic", "", Reasoning::Budget(2048)).is_none());
     }
 
     #[test]
