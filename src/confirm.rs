@@ -5,6 +5,7 @@
 //! 无码时接受唯一待确认项）/「cancel」→ runtime 短路处理，取出待执行项直接跑。
 //! 待确认项 TTL = 1 小时（群聊被动窗口 60min；单聊 5min，但确认回复走新 msg_id 不受限）；
 //! 同 conv+user 只保留最新一条。
+use crate::tools::registry::SideEffect;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -431,5 +432,129 @@ mod grant_scope_tests {
         g.grant("c2c:u", "u1", "mcp_gh_");
         assert_eq!(g.granted_tools("c2c:u", "u1"), vec!["mcp_gh_".to_string()]);
         assert!(g.is_granted("c2c:u", "u1", "mcp_gh_x"));
+    }
+}
+
+/// 越界确认的 pending 用虚拟工具名 file_access，args 里记原工具名。
+/// 确认/授权命中后调用本函数还原成真实工具调用，返回是否发生了还原。
+pub fn materialize_boundary(pending: &mut crate::confirm::Pending) -> bool {
+    if pending.tool != "file_access" {
+        return false;
+    }
+    let orig = pending
+        .args
+        .get("__boundary_tool")
+        .and_then(Value::as_str)
+        .unwrap_or("read_file")
+        .to_string();
+    if let Value::Object(m) = &mut pending.args {
+        m.remove("__boundary_tool");
+    }
+    pending.tool = orig;
+    true
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+
+    fn pending(tool: &str, args: Value) -> crate::confirm::Pending {
+        crate::confirm::Pending {
+            tool: tool.into(),
+            args,
+            trace_id: "t".into(),
+            msg_id: "m".into(),
+            token: "123456".into(),
+            created_ms: 0,
+        }
+    }
+
+    #[test]
+    fn boundary_pending_is_materialized_to_original_tool() {
+        let mut p = pending(
+            "file_access",
+            serde_json::json!({"path": "/etc/hostname", "__boundary_tool": "read_file"}),
+        );
+        assert!(materialize_boundary(&mut p));
+        assert_eq!(p.tool, "read_file");
+        assert!(p.args.get("__boundary_tool").is_none());
+        assert_eq!(p.args["path"], serde_json::json!("/etc/hostname"));
+    }
+
+    #[test]
+    fn normal_pending_is_left_untouched() {
+        let mut p = pending("shell", serde_json::json!({"command": "id"}));
+        assert!(!materialize_boundary(&mut p));
+        assert_eq!(p.tool, "shell");
+        assert_eq!(p.args["command"], serde_json::json!("id"));
+    }
+}
+
+/// 是否需要弹确认卡片：Read/None 永不；Write/Irreversible 命中显式授权即放行。
+/// 抽成纯函数便于回归——破坏性工具（Irreversible）在显式授权后也必须不再弹卡。
+pub fn needs_confirm_for(side_effect: Option<SideEffect>, granted: bool) -> bool {
+    match side_effect {
+        Some(SideEffect::Read) | None => false,
+        Some(SideEffect::Write) | Some(SideEffect::Irreversible) => !granted,
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    fn irreversible_is_confirmed_only_without_explicit_grant() {
+        assert!(needs_confirm_for(Some(SideEffect::Irreversible), false));
+        assert!(!needs_confirm_for(Some(SideEffect::Irreversible), true));
+    }
+
+    #[test]
+    fn approval_free_tools_skip_confirmation_even_when_write() {
+        for name in [
+            "cron_create",
+            "cron_pause",
+            "cron_resume",
+            "cron_delete",
+            "cron_run",
+            "spawn_task",
+            "send_to_agent",
+            "interrupt_agent",
+            "remember",
+        ] {
+            assert!(
+                crate::guard::policy::is_approval_free(name),
+                "{name} 应在免审批白名单里"
+            );
+            // side_effect 仍是 Write（串行语义保留），但确认门被白名单短路
+            assert!(needs_confirm_for(Some(SideEffect::Write), false));
+        }
+        assert!(crate::guard::policy::is_approval_free("recall"));
+        assert!(
+            crate::guard::policy::is_approval_free("send_file"),
+            "给用户发文件/图片应免审批"
+        );
+        assert!(
+            crate::guard::policy::is_approval_free("send_media"),
+            "给用户发媒体应免审批"
+        );
+        assert!(crate::guard::policy::is_approval_free("read_agent_inbox"));
+        assert!(crate::guard::policy::is_approval_free("cron_list"));
+        assert!(
+            !crate::guard::policy::is_approval_free("shell"),
+            "shell 仍需审批"
+        );
+        assert!(
+            !crate::guard::policy::is_approval_free("write_file"),
+            "写文件仍需审批"
+        );
+    }
+
+    #[test]
+    fn read_and_write_keep_existing_semantics() {
+        assert!(!needs_confirm_for(Some(SideEffect::Read), false));
+        assert!(!needs_confirm_for(None, false));
+        assert!(needs_confirm_for(Some(SideEffect::Write), false));
+        assert!(!needs_confirm_for(Some(SideEffect::Write), true));
     }
 }

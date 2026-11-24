@@ -6,7 +6,6 @@
 //! `Db::lock()`（std Mutex + WAL busy_timeout 5s）保证；周期任务（孤儿回收 /
 //! 遗忘扫描）走 `maintenance_loop`。
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -74,58 +73,6 @@ struct RuntimeExecutor {
     allow_override: Option<Vec<String>>,
 }
 
-/// 仅管理员可用的工具：非 admin 用户（不在 guard.admin_openids）的
-/// allowlist 会被剔除这些工具，从 guard 白名单层硬拒。
-/// 子 Agent worker 的默认工具集同样剔除这些（防递归派生 + 越权 shell）。
-const ADMIN_ONLY_TOOLS: &[&str] = &[
-    "shell",
-    "spawn_task",
-    "send_to_agent",
-    "interrupt_agent",
-    "restart_self",
-    "recall_message",
-    // 技能落盘会改变下一轮的系统提示词，属能力提升，只给管理员。
-    "skill_save",
-];
-
-/// 免审批工具：这些工具执行前不弹确认卡片。
-/// 与 ADMIN_ONLY_TOOLS 独立：admin 专属由白名单层硬拒，本表只管确认门。
-/// 注意：不改 side_effect——cron/spawn_task 等仍是 Write，保留串行并发语义。
-const APPROVAL_FREE_TOOLS: &[&str] = &[
-    "cron_create",
-    "cron_list",
-    "cron_pause",
-    "cron_resume",
-    "cron_delete",
-    "cron_run",
-    "spawn_task",
-    "send_to_agent",
-    "interrupt_agent",
-    "read_agent_inbox",
-    "remember",
-    "recall",
-    // 给用户发东西：send_file 是模型主动发附件/图片/语音的唯一工具入口
-    "send_file",
-    // send_media 的 QQ 工具入口（若将来注册为独立工具，同样免审批）
-    "send_media",
-];
-
-/// 角色 → allowlist：admin（guard.admin_openids 白名单）拿全集（空 override 语义）；
-/// 其他用户剔除 ADMIN_ONLY_TOOLS。execute 与确认放行路径共用。
-fn allow_for(cfg: &Config, reg: &Registry, user_openid: &str) -> Vec<String> {
-    let is_admin = !cfg.guard.admin_openids.is_empty()
-        && cfg.guard.admin_openids.iter().any(|a| a == user_openid);
-    if is_admin {
-        Vec::new()
-    } else {
-        reg.list()
-            .into_iter()
-            .filter(|d| !ADMIN_ONLY_TOOLS.contains(&d.name.as_str()))
-            .map(|d| d.name.clone())
-            .collect()
-    }
-}
-
 impl ToolExecutor for RuntimeExecutor {
     fn execute(
         &self,
@@ -149,7 +96,7 @@ impl ToolExecutor for RuntimeExecutor {
             let cfg = self.cfg.clone();
             let allow = match &self.allow_override {
                 Some(list) => list.clone(),
-                None => allow_for(&cfg, &self.reg, &ctx.user_openid),
+                None => crate::guard::policy::allow_for(&cfg, &self.reg, &ctx.user_openid),
             };
             // Write/Irreversible 工具 → 注册待确认项 + 发 QQ 确认卡片；
             // dispatch 确认钩子返回 false 后以 AWAIT_CONFIRM 标记返回。
@@ -164,8 +111,9 @@ impl ToolExecutor for RuntimeExecutor {
                 &ctx.user_openid,
                 &tool,
             );
-            let needs_confirm = needs_confirm_for(self.reg.side_effect_of(&tool), granted)
-                && !APPROVAL_FREE_TOOLS.contains(&tool.as_str());
+            let needs_confirm =
+                crate::confirm::needs_confirm_for(self.reg.side_effect_of(&tool), granted)
+                    && !crate::guard::policy::is_approval_free(&tool);
             let hook: Option<ConfirmClosure> = if needs_confirm {
                 let pending = self.pending.clone();
                 let conv = ctx.conversation_id.clone();
@@ -502,7 +450,7 @@ impl Runtime {
         } else {
             ev.id.clone()
         };
-        if !dedup_key.is_empty() && !mark_seen(&dedup_key).await {
+        if !dedup_key.is_empty() && !crate::qq::dedup::mark_seen(&dedup_key).await {
             return Ok(());
         }
 
@@ -701,7 +649,7 @@ impl Runtime {
                     .iter()
                     .filter(|d| {
                         !matches!(d.side_effect, SideEffect::Read)
-                            && !APPROVAL_FREE_TOOLS.contains(&d.name.as_str())
+                            && !crate::guard::policy::is_approval_free(&d.name)
                     })
                     .map(|d| d.name.clone())
                     .collect();
@@ -780,10 +728,11 @@ impl Runtime {
                 match approved {
                     Some(mut p) => {
                         // 点「永久允许 file_access」时还原原工具并立即执行
-                        if materialize_boundary(&mut p) {
+                        if crate::confirm::materialize_boundary(&mut p) {
                             self.grants.grant(&conv_id, &user_openid, "file_access");
                         }
-                        let allow = allow_for(&self.cfg(), &self.reg, &user_openid);
+                        let allow =
+                            crate::guard::policy::allow_for(&self.cfg(), &self.reg, &user_openid);
                         let trace = format!("{conv_id}-{msg_id}");
                         let res = self
                             .reg
@@ -802,7 +751,10 @@ impl Runtime {
                         let text = match res {
                             Ok(v) => format!(
                                 "✅ 已永久允许 {tool} 并执行：\n{}",
-                                crate::logging::truncate(&value_brief(&v), 1200)
+                                crate::logging::truncate(
+                                    &crate::tools::brief::value_brief(&v),
+                                    1200
+                                )
                             ),
                             Err(e) => format!(
                                 "✅ 已永久允许 {tool}，但执行失败：{}",
@@ -835,7 +787,7 @@ impl Runtime {
             match approved {
                 Some(mut p) => {
                     // 越界确认：还原原工具，并给会话级 file_access 授权（1 小时）
-                    if materialize_boundary(&mut p) {
+                    if crate::confirm::materialize_boundary(&mut p) {
                         self.grants.grant_with_ttl(
                             &conv_id,
                             &user_openid,
@@ -844,7 +796,8 @@ impl Runtime {
                         );
                     }
                     // 放行路径与 execute 同一角色 allowlist（shell 仍需 admin）
-                    let allow = allow_for(&self.cfg(), &self.reg, &user_openid);
+                    let allow =
+                        crate::guard::policy::allow_for(&self.cfg(), &self.reg, &user_openid);
                     let trace = format!("{conv_id}-{msg_id}");
                     let res = self
                         .reg
@@ -864,7 +817,7 @@ impl Runtime {
                         Ok(v) => format!(
                             "✅ 已执行 {}：\n{}",
                             p.tool,
-                            crate::logging::truncate(&value_brief(&v), 1200)
+                            crate::logging::truncate(&crate::tools::brief::value_brief(&v), 1200)
                         ),
                         Err(e) => format!(
                             "❌ 执行 {} 失败：{}",
@@ -924,7 +877,7 @@ impl Runtime {
         let mem_text = self.recall_text(&content, &conv_id).await;
 
         // 8) 路由：多步目标 → Planner；否则直答
-        let use_plan = wants_plan(&content);
+        let use_plan = crate::planner::route::wants_plan(&content);
         tracing::debug!(
             conv = %conv_id, trace_id = %trace_id, mem_hits = !mem_text.is_empty(),
             route = if use_plan { "planner" } else { "direct" },
@@ -1075,7 +1028,7 @@ impl Runtime {
         };
         // 工具循环：按调用者角色过滤工具集，全链路走 registry（guard/审计/确认/熔断）
         // allow_for 语义与 dispatch 一致：admin 返回空=不过限（全集）；非 admin=全集减管理工具。
-        let from_allow_for = allow_for(&self.cfg(), &self.reg, user_openid);
+        let from_allow_for = crate::guard::policy::allow_for(&self.cfg(), &self.reg, user_openid);
         let allow: std::collections::HashSet<String> = if from_allow_for.is_empty() {
             self.reg
                 .list()
@@ -1456,167 +1409,6 @@ impl Runtime {
 /// 回复协议说明（注入 system prompt；JSON 示例不能直接写在 format! 模板里，故用常量）。
 const REPLY_PROTOCOL: &str = "最终回复直接输出纯文本正文（不要 JSON、不要任何包裹标记或前后缀说明）。需要把文件/图片发给用户时，先调用 send_file 工具发送附件，再输出正文；没有附件就不调用任何工具。";
 
-/// 越界确认的 pending 用虚拟工具名 file_access，args 里记原工具名。
-/// 确认/授权命中后调用本函数还原成真实工具调用，返回是否发生了还原。
-fn materialize_boundary(pending: &mut crate::confirm::Pending) -> bool {
-    if pending.tool != "file_access" {
-        return false;
-    }
-    let orig = pending
-        .args
-        .get("__boundary_tool")
-        .and_then(Value::as_str)
-        .unwrap_or("read_file")
-        .to_string();
-    if let Value::Object(m) = &mut pending.args {
-        m.remove("__boundary_tool");
-    }
-    pending.tool = orig;
-    true
-}
-
-#[cfg(test)]
-mod boundary_confirm_tests {
-    use super::*;
-
-    fn pending(tool: &str, args: Value) -> crate::confirm::Pending {
-        crate::confirm::Pending {
-            tool: tool.into(),
-            args,
-            trace_id: "t".into(),
-            msg_id: "m".into(),
-            token: "123456".into(),
-            created_ms: 0,
-        }
-    }
-
-    #[test]
-    fn boundary_pending_is_materialized_to_original_tool() {
-        let mut p = pending(
-            "file_access",
-            serde_json::json!({"path": "/etc/hostname", "__boundary_tool": "read_file"}),
-        );
-        assert!(materialize_boundary(&mut p));
-        assert_eq!(p.tool, "read_file");
-        assert!(p.args.get("__boundary_tool").is_none());
-        assert_eq!(p.args["path"], serde_json::json!("/etc/hostname"));
-    }
-
-    #[test]
-    fn normal_pending_is_left_untouched() {
-        let mut p = pending("shell", serde_json::json!({"command": "id"}));
-        assert!(!materialize_boundary(&mut p));
-        assert_eq!(p.tool, "shell");
-        assert_eq!(p.args["command"], serde_json::json!("id"));
-    }
-}
-
-/// 是否需要弹确认卡片：Read/None 永不；Write/Irreversible 命中显式授权即放行。
-/// 抽成纯函数便于回归——破坏性工具（Irreversible）在显式授权后也必须不再弹卡。
-fn needs_confirm_for(side_effect: Option<SideEffect>, granted: bool) -> bool {
-    match side_effect {
-        Some(SideEffect::Read) | None => false,
-        Some(SideEffect::Write) | Some(SideEffect::Irreversible) => !granted,
-    }
-}
-
-#[cfg(test)]
-mod confirm_gate_tests {
-    use super::*;
-
-    #[test]
-    fn irreversible_is_confirmed_only_without_explicit_grant() {
-        assert!(needs_confirm_for(Some(SideEffect::Irreversible), false));
-        assert!(!needs_confirm_for(Some(SideEffect::Irreversible), true));
-    }
-
-    #[test]
-    fn approval_free_tools_skip_confirmation_even_when_write() {
-        for name in [
-            "cron_create",
-            "cron_pause",
-            "cron_resume",
-            "cron_delete",
-            "cron_run",
-            "spawn_task",
-            "send_to_agent",
-            "interrupt_agent",
-            "remember",
-        ] {
-            assert!(
-                APPROVAL_FREE_TOOLS.contains(&name),
-                "{name} 应在免审批白名单里"
-            );
-            // side_effect 仍是 Write（串行语义保留），但确认门被白名单短路
-            assert!(needs_confirm_for(Some(SideEffect::Write), false));
-        }
-        assert!(APPROVAL_FREE_TOOLS.contains(&"recall"));
-        assert!(
-            APPROVAL_FREE_TOOLS.contains(&"send_file"),
-            "给用户发文件/图片应免审批"
-        );
-        assert!(
-            APPROVAL_FREE_TOOLS.contains(&"send_media"),
-            "给用户发媒体应免审批"
-        );
-        assert!(APPROVAL_FREE_TOOLS.contains(&"read_agent_inbox"));
-        assert!(APPROVAL_FREE_TOOLS.contains(&"cron_list"));
-        assert!(!APPROVAL_FREE_TOOLS.contains(&"shell"), "shell 仍需审批");
-        assert!(
-            !APPROVAL_FREE_TOOLS.contains(&"write_file"),
-            "写文件仍需审批"
-        );
-    }
-
-    #[test]
-    fn read_and_write_keep_existing_semantics() {
-        assert!(!needs_confirm_for(Some(SideEffect::Read), false));
-        assert!(!needs_confirm_for(None, false));
-        assert!(needs_confirm_for(Some(SideEffect::Write), false));
-        assert!(!needs_confirm_for(Some(SideEffect::Write), true));
-    }
-}
-
-/// 把 dispatch 的成功 envelope 压成给用户看的简短文本。
-fn value_brief(v: &Value) -> String {
-    match v.get("data") {
-        Some(d) if d.is_string() => d.as_str().unwrap_or("").to_string(),
-        Some(d) => serde_json::to_string_pretty(d).unwrap_or_else(|_| d.to_string()),
-        None => serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()),
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 去重 / 路由启发 / 维护循环
-// ─────────────────────────────────────────────────────────────────────────────
-
-static SEEN: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
-
-/// true=首次出现；false=重复事件。容量 4096，满了整体清空（重启即清，够用）。
-async fn mark_seen(key: &str) -> bool {
-    let mut g = SEEN.lock().unwrap();
-    let set = g.get_or_insert_with(HashSet::new);
-    if set.contains(key) {
-        return false;
-    }
-    if set.len() >= 4096 {
-        set.clear();
-    }
-    set.insert(key.to_string());
-    true
-}
-
-/// 多步目标启发式：触发 Planner（task-4：解析失败会自动降级纯 ReAct，不会卡死）。
-fn wants_plan(s: &str) -> bool {
-    let s = s.trim();
-    let long = s.chars().count() > 24;
-    long && (s.starts_with("任务")
-        || s.contains("规划")
-        || s.contains("分步")
-        || s.contains("然后")
-        || s.contains("并且"))
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // 子 Agent Worker：拉取 TaskAssign 信封 → 限权执行 → 回传 TaskResult
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1824,7 +1616,7 @@ impl Runtime {
             self.reg
                 .list()
                 .into_iter()
-                .filter(|d| !ADMIN_ONLY_TOOLS.contains(&d.name.as_str()))
+                .filter(|d| !crate::guard::policy::is_admin_only(&d.name))
                 .map(|d| d.name.clone())
                 .collect()
         } else {
