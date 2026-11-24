@@ -10,8 +10,8 @@ use crate::error::{AppError, AppResult};
 use crate::llm::client::ChatResp;
 
 use super::{
-    Caps, ChannelRequest, Prepared, Provider, native_only_reasoning, supports_temperature,
-    thinking_style, wire_effort,
+    Caps, ChannelRequest, Prepared, Provider, native_only_reasoning, needs_max_completion_tokens,
+    supports_temperature, thinking_style, wire_effort,
 };
 
 /// 通用 chat 协议的供应商能力位（怪癖开关）。默认全开（OpenAI 官方/DeepSeek 等）；
@@ -28,6 +28,10 @@ pub(crate) struct ChatQuirks {
     pub images: bool,
     /// 是否用 HTTP 200 + 顶层 `code` 表达业务错误
     pub business_code: bool,
+    /// 是否必须用 `max_completion_tokens`（None 时按供应商契约判断）
+    pub max_completion_tokens: Option<bool>,
+    /// 原生思考开关形态（None 时按供应商 + 模型规则判断）
+    pub thinking: Option<&'static str>,
 }
 
 /// 「无怪癖」供应商的默认能力位（OpenAI 官方 / DeepSeek / Moonshot / 通义 …）。
@@ -37,6 +41,8 @@ pub(crate) const GENERIC: ChatQuirks = ChatQuirks {
     json_mode: true,
     images: true,
     business_code: false,
+    max_completion_tokens: None,
+    thinking: None,
 };
 
 pub struct OpenAi {
@@ -91,13 +97,31 @@ impl Provider for OpenAi {
             "model": req.model,
             "messages": req.messages,
         });
-        // 星火 chat 的 max_tokens 已废弃，只认 max_completion_tokens
-        if super::requires_max_completion_tokens(&req.model) {
-            body["max_completion_tokens"] = json!(req.max_tokens);
+        // 预算字段名：配置优先 → 供应商型号无关契约 → 默认 max_tokens。
+        // 不列举具体型号：星火以后加/下架模型都不用改代码。
+        let token_field = if cfg.token_field.trim().is_empty() {
+            let vendor_says = self
+                .quirks
+                .max_completion_tokens
+                .unwrap_or_else(|| needs_max_completion_tokens(&cfg.provider));
+            if vendor_says {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            }
         } else {
-            body["max_tokens"] = json!(req.max_tokens);
-        }
-        if self.quirks.temperature {
+            cfg.token_field.trim()
+        };
+        body[token_field] = json!(req.max_tokens);
+        let send_temp = if cfg.temperature_policy.eq_ignore_ascii_case("off") {
+            false
+        } else if cfg.temperature_policy.eq_ignore_ascii_case("on") {
+            true
+        } else {
+            self.quirks.temperature
+                && supports_temperature(&cfg.provider, &req.model, req.reasoning)
+        };
+        if send_temp {
             body["temperature"] = json!(req.temperature);
         }
         if req.json_mode && self.quirks.json_mode {
@@ -108,28 +132,29 @@ impl Provider for OpenAi {
             body["tool_choice"] = json!("auto");
         }
         if let Some(r) = req.reasoning {
-            // 原生思考开关：Kimi / GLM / MiMo / Qwen3.5+ 只有它能真的关掉思考
-            let style = thinking_style(&req.model);
+            // 原生开关形态：配置优先 → 供应商能力位 → 供应商/模型规则
+            let style = if cfg.thinking.trim().is_empty() {
+                self.quirks
+                    .thinking
+                    .or_else(|| thinking_style(&cfg.provider, &req.model))
+            } else {
+                Some(cfg.thinking.trim())
+            };
             match style {
                 Some("enable_thinking") => body["enable_thinking"] = json!(r.is_on()),
-                Some(_) => {
+                Some("thinking_type") => {
                     let kind = if r.is_on() { "enabled" } else { "disabled" };
                     body["thinking"] = json!({"type": kind});
                 }
-                None => {}
+                Some("none") => {}
+                _ => {}
             }
-            // 星火不接受 reasoning_effort（只认 thinking.type），由 native_only 覆盖
-            // 原生开关与 reasoning_effort 同时发会被拒（Kimi 如此），二选一
-            if !native_only_reasoning(&req.model)
+            // 原生开关与 reasoning_effort 同时发会被拒（Kimi/星火如此），二选一
+            if !native_only_reasoning(&cfg.provider, &req.model)
+                && Some(style) != Some(Some("none"))
                 && let Some(word) = wire_effort(&cfg.provider, r)
             {
                 body["reasoning_effort"] = json!(word);
-            }
-            // 推理模型的温度由服务端接管（o 系 / gpt-5 / gpt-6 关思考时除外 / Kimi K3）
-            if !supports_temperature(&req.model, Some(r))
-                && let Some(obj) = body.as_object_mut()
-            {
-                obj.remove("temperature");
             }
         }
         Ok(Prepared {
@@ -233,6 +258,30 @@ mod tests {
         assert_eq!(r.choices[0].message.content, "ok");
         assert_eq!(r.usage.unwrap().prompt_tokens, 3);
     }
+    #[test]
+    fn config_escape_hatches_override_vendor_contract() {
+        // 供应商改了契约或加了新型号时，靠配置纠偏，不用改代码
+        let mut cfg = cfg();
+        cfg.token_field = "max_tokens".into();
+        cfg.thinking = "none".into();
+        cfg.temperature_policy = "on".into();
+        let mut r = req(Vec::new(), false);
+        r.reasoning = Some(Reasoning::High);
+        let b = OpenAi::new(crate::llm::provider::xfyun::CHAT)
+            .prepare(&cfg, &r)
+            .unwrap()
+            .body;
+        assert_eq!(b["max_tokens"], json!(64));
+        assert!(b.get("max_completion_tokens").is_none());
+        assert!(
+            b.get("thinking").is_none(),
+            "thinking=none 表示不发原生开关"
+        );
+        assert!(b.get("reasoning_effort").is_none());
+        let t = b["temperature"].as_f64().unwrap();
+        assert!((t - 0.3).abs() < 1e-6, "on 强制发送：{t}");
+    }
+
     #[test]
     fn reasoning_effort_is_sent_and_non_reasoning_model_keeps_temperature() {
         let mut r = req(Vec::new(), false);

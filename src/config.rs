@@ -143,6 +143,18 @@ pub struct LlmCfg {
     /// 工具循环单次请求的提示词字符预算（估算）；超出则丢弃最旧的工具轮组，防上游 400 上下文溢出
     #[serde(default = "d_max_prompt_chars")]
     pub max_prompt_chars: usize,
+    /// 预算字段名：留空 = 按供应商契约自动（星火整族用 max_completion_tokens，其余 max_tokens）。
+    /// 想覆盖就写 max_tokens / max_completion_tokens（供应商新增或改名型号时不用改代码）。
+    #[serde(default)]
+    pub token_field: String,
+    /// 原生思考开关形态：留空 = 自动（按供应商 + 已知模型规则）。
+    /// 可选 thinking_type（`{"thinking":{"type":…}}`）/ enable_thinking（`{"enable_thinking":bool}`）/
+    /// effort（只发 `reasoning_effort`）/ none（不发任何思考参数）。
+    #[serde(default)]
+    pub thinking: String,
+    /// 是否发送 temperature：留空 = 自动（按供应商契约与模型规则）；on / off 强制。
+    #[serde(default)]
+    pub temperature_policy: String,
 }
 /// 实际生效的协议名（`[llm].protocol` 留空时按供应商推断）。
 pub fn resolved_protocol(cfg: &LlmCfg) -> &'static str {
@@ -171,6 +183,9 @@ impl Default for LlmCfg {
             api_version: String::new(),
             reasoning: String::new(),
             reasoning_small: String::new(),
+            token_field: String::new(),
+            thinking: String::new(),
+            temperature_policy: String::new(),
             model: d_model(),
             small_model: d_small_model(),
             embed_model: String::new(),
@@ -834,6 +849,12 @@ fn apply_env_overrides(cfg: &mut Config, issues: &mut Vec<ConfigIssue>) {
     set_str(&mut cfg.llm.api_version, "MINIBOT_LLM_API_VERSION");
     set_str(&mut cfg.llm.reasoning, "MINIBOT_LLM_REASONING");
     set_str(&mut cfg.llm.reasoning_small, "MINIBOT_LLM_REASONING_SMALL");
+    set_str(&mut cfg.llm.token_field, "MINIBOT_LLM_TOKEN_FIELD");
+    set_str(&mut cfg.llm.thinking, "MINIBOT_LLM_THINKING");
+    set_str(
+        &mut cfg.llm.temperature_policy,
+        "MINIBOT_LLM_TEMPERATURE_POLICY",
+    );
     set_str(&mut cfg.llm.model, "MINIBOT_LLM_MODEL");
     set_str(&mut cfg.llm.small_model, "MINIBOT_LLM_SMALL_MODEL");
     set_str(&mut cfg.llm.embed_model, "MINIBOT_LLM_EMBED_MODEL");
@@ -1082,6 +1103,32 @@ impl Config {
                     format!("与主协议或前面的备用项重复（{p}），会被跳过"),
                 )),
                 Some(p) => seen.push(p),
+            }
+        }
+        // 型号无关的三个逃生门：值写错会静默无效，所以在这里挡住
+        for (field, raw, allowed) in [
+            (
+                "llm.token_field",
+                self.llm.token_field.as_str(),
+                &["max_tokens", "max_completion_tokens"][..],
+            ),
+            (
+                "llm.thinking",
+                self.llm.thinking.as_str(),
+                &["thinking_type", "enable_thinking", "effort", "none"][..],
+            ),
+            (
+                "llm.temperature_policy",
+                self.llm.temperature_policy.as_str(),
+                &["on", "off"][..],
+            ),
+        ] {
+            let v = raw.trim();
+            if !v.is_empty() && !allowed.iter().any(|a| a.eq_ignore_ascii_case(v)) {
+                issues.push(ConfigIssue::error(
+                    field,
+                    format!("不认识：{v}（可选 {}，或留空=自动）", allowed.join(" / ")),
+                ));
             }
         }
         // 思考强度：空/档位/数字，其他值直接报错（否则请求会被上游 400）
@@ -1625,6 +1672,45 @@ mod tests {
                 .iter()
                 .any(|i| i.path == "log.streams" && !i.is_error()),
             "split=false 应提示按流级别不生效"
+        );
+    }
+
+    #[test]
+    fn escape_hatches_reject_unknown_values() {
+        let mut cfg = Config::default();
+        cfg.llm.api_key = "k".into();
+        cfg.llm.api_base = "https://x/v1".into();
+        // 留空 = 自动，必须不报错（星火以后换型号也不用改配置）
+        for v in ["", "max_tokens", "max_completion_tokens"] {
+            cfg.llm.token_field = v.into();
+            assert!(
+                cfg.check()
+                    .iter()
+                    .all(|i| !(i.is_error() && i.path == "llm.token_field")),
+                "token_field={v}"
+            );
+        }
+        cfg.llm.token_field = "tokens".into();
+        assert!(
+            cfg.check()
+                .iter()
+                .any(|i| i.is_error() && i.path == "llm.token_field"),
+            "写错字段名要挡住"
+        );
+
+        cfg.llm.token_field = String::new();
+        cfg.llm.thinking = "thinking".into();
+        assert!(
+            cfg.check()
+                .iter()
+                .any(|i| i.is_error() && i.path == "llm.thinking")
+        );
+        cfg.llm.thinking = "effort".into();
+        cfg.llm.temperature_policy = "never".into();
+        assert!(
+            cfg.check()
+                .iter()
+                .any(|i| i.is_error() && i.path == "llm.temperature_policy")
         );
     }
 

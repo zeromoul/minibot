@@ -303,14 +303,14 @@ model    = "my-model"
 
 ### 已内置特判：讯飞星辰 MaaS（星火）
 
-`provider` 写 `xfyun`（别名 `xf` / `iflytek` / `spark` / `xinghuo`）即自动套用星火的全部怪癖；`api_base` 留空走官方默认，两套协议前缀不同已分别内置：
+`provider` 写 `xfyun`（别名 `xf` / `iflytek` / `spark` / `xinghuo`）即自动套用星火的全部怪癖；`api_base` 留空走官方默认，两套协议前缀不同已分别内置。**规则按供应商判、不枚举型号**——控制台上架或下架型号都不用改程序：
 
 ```toml
 [llm]
 provider = "xfyun"
 protocol = ""                       # chat → https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions
 api_key  = "${XFYUN_API_KEY}"       # ak- 开头，控制台「APIKEY 管理」
-model    = "spark-x2.6"             # 也可 spark-x2.6-4b / spark-x2.5 / spark-x2.5-4b / spark-x2.5-1.7b
+model    = "spark-x2.6"             # 填控制台上架的任何型号；代码不枚举型号
 reasoning = "medium"                # 星火只认 thinking.type，档位自动折成 enabled/disabled
 # 要用 Responses 协议（/v1/responses，支持 text.format=json_object 与 reasoning.effort）：
 # protocol = "responses"
@@ -325,6 +325,19 @@ reasoning = "medium"                # 星火只认 thinking.type，档位自动�
 | chat 没有 `response_format` | `caps.json_mode=false`，JSON 靠提示词约束 |
 | 业务错误用 HTTP 200 + 顶层 `code`/`message` | 解析时检测 `code != 0` 并转成 `llm http` 错误（不再误报「空回复」） |
 | responses 的 `reasoning` 只认 `effort` | 不发 `summary`，也不发 `include: reasoning.encrypted_content` |
+
+### 型号无关：三个逃生门（`token_field` / `thinking` / `temperature_policy`）
+
+型号名一律不写进代码——供应商随时上架、下架、改名。规则按**供应商契约**判（星火整族都是「用
+`max_completion_tokens`、不收温度、思考走 `thinking.type`」），需要纠偏时改配置即可：
+
+| 配置 | 留空（自动） | 可填值 | 用途 |
+| --- | --- | --- | --- |
+| `token_field` | 星火整族 `max_completion_tokens`，其余 `max_tokens` | `max_tokens` / `max_completion_tokens` | 供应商换了预算字段名 |
+| `thinking` | 星火 → `thinking_type`；Kimi/GLM/MiMo → `thinking_type`；Qwen3.5+ → `enable_thinking`；其余 → `effort` | `thinking_type` / `enable_thinking` / `effort` / `none` | 新型号换了思考开关形态，或要彻底不发思考参数 |
+| `temperature_policy` | 星火与推理模型（gpt-5/o 系/Kimi K3）不发 | `on` / `off` | 供应商改口允许/禁止温度 |
+
+`config check` 会拦住写错的值（`llm.token_field: 不认识：tokens（可选 max_tokens / max_completion_tokens，或留空=自动）`）。
 
 ### 协议选不准怎么办：自动推断 + 回退 + 熔断
 

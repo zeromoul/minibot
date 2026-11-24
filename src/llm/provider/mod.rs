@@ -154,7 +154,12 @@ pub fn wire_effort(vendor: &str, r: Reasoning) -> Option<&'static str> {
 }
 
 /// 原生思考开关形态（照 nanobot `_MODEL_THINKING_STYLES`，2026-11 的模型型号）。
-pub fn thinking_style(model: &str) -> Option<&'static str> {
+pub fn thinking_style(vendor: &str, model: &str) -> Option<&'static str> {
+    // 供应商级别的原生开关：与模型名无关（星火整族都是 {"thinking":{"type":…}}），
+    // 模型名随时会增删，所以这里按供应商判，不列举型号。
+    if is_xfyun(vendor) {
+        return Some("thinking_type");
+    }
     let m = model.trim().to_ascii_lowercase();
     if m.contains("kimi") || m.contains("moonshot") || m.contains("mimo") {
         return Some("thinking_type");
@@ -170,26 +175,22 @@ pub fn thinking_style(model: &str) -> Option<&'static str> {
     if m.contains("qwen3.5") || m.contains("qwen3.6") || m.contains("qwen3.7") {
         return Some("enable_thinking");
     }
-    // 讯飞星火：{"thinking":{"type":"enabled|disabled|auto"}}，与 Kimi 同形
-    if m.starts_with("spark-") || m.contains("/spark-") {
-        return Some("thinking_type");
-    }
     None
 }
 
 /// 原生开关与 `reasoning_effort` 互斥的模型（Kimi 同时给两个会被拒）。
-pub fn native_only_reasoning(model: &str) -> bool {
-    matches!(thinking_style(model), Some("thinking_type"))
+pub fn native_only_reasoning(vendor: &str, model: &str) -> bool {
+    matches!(thinking_style(vendor, model), Some("thinking_type"))
 }
 
 /// 这些模型的温度由服务端接管或直接拒收（照 nanobot `_supports_temperature`）。
-pub fn supports_temperature(model: &str, r: Option<Reasoning>) -> bool {
-    let m = model.trim().to_ascii_lowercase();
-    if m.contains("kimi-k3") {
+pub fn supports_temperature(vendor: &str, model: &str, r: Option<Reasoning>) -> bool {
+    // 星火整族都不接受显式温度（只认固定值 1）——按供应商判，不看型号
+    if is_xfyun(vendor) {
         return false;
     }
-    // 星火：temperature 只认固定值 1，官方文档建议不要显式传
-    if m.starts_with("spark-") || m.contains("/spark-") {
+    let m = model.trim().to_ascii_lowercase();
+    if m.contains("kimi-k3") {
         return false;
     }
     if m.contains("gpt-6") {
@@ -383,9 +384,11 @@ pub fn is_xfyun(vendor: &str) -> bool {
 }
 
 /// 只认 `max_completion_tokens`、传 `max_tokens` 无效果的模型（讯飞星火实测）。
-pub fn requires_max_completion_tokens(model: &str) -> bool {
-    let m = model.trim().to_ascii_lowercase();
-    m.starts_with("spark-") || m.contains("/spark-")
+/// 该协议/供应商是否必须用 `max_completion_tokens` 而非 `max_tokens`。
+///
+/// 星火整族都是这个契约（与型号无关），其它供应商走 `[llm].token_field` 覆盖。
+pub fn needs_max_completion_tokens(vendor: &str) -> bool {
+    is_xfyun(vendor)
 }
 
 /// 供应商名 → 默认协议（`[llm].protocol` 留空时用）。
@@ -770,10 +773,14 @@ mod tests {
         assert!(known_vendor("Spark"));
         assert!(is_xfyun("iflytek"));
         assert_eq!(vendor_default_protocol("xfyun"), "chat");
-        assert!(requires_max_completion_tokens("spark-x2.6"));
-        assert!(!requires_max_completion_tokens("deepseek-chat"));
-        assert_eq!(thinking_style("spark-x2.6"), Some("thinking_type"));
-        assert!(!supports_temperature("spark-x2.6", Some(Reasoning::High)));
+        assert!(needs_max_completion_tokens("xfyun"));
+        assert!(!needs_max_completion_tokens("deepseek"));
+        assert_eq!(thinking_style("xfyun", "任意新型号"), Some("thinking_type"));
+        assert!(!supports_temperature(
+            "xfyun",
+            "任意新型号",
+            Some(Reasoning::High)
+        ));
     }
 
     #[test]
@@ -837,18 +844,40 @@ mod tests {
         assert_eq!(wire_effort("openai", Reasoning::Minimal), Some("minimal"));
         assert_eq!(wire_effort("openai", Reasoning::Off), None);
 
-        assert_eq!(thinking_style("qwen3.6-max"), Some("enable_thinking"));
-        assert_eq!(thinking_style("kimi-k2.6"), Some("thinking_type"));
-        assert_eq!(thinking_style("glm-5-air"), Some("thinking_type"));
-        assert_eq!(thinking_style("gpt-5.1"), None);
-        assert!(native_only_reasoning("kimi-k2.6"));
-        assert!(!native_only_reasoning("qwen3.6-max"));
+        assert_eq!(
+            thinking_style("dashscope", "qwen3.6-max"),
+            Some("enable_thinking")
+        );
+        assert_eq!(
+            thinking_style("moonshot", "kimi-k2.6"),
+            Some("thinking_type")
+        );
+        assert_eq!(thinking_style("zhipu", "glm-5-air"), Some("thinking_type"));
+        assert_eq!(thinking_style("openai", "gpt-5.1"), None);
+        assert!(native_only_reasoning("moonshot", "kimi-k2.6"));
+        assert!(!native_only_reasoning("dashscope", "qwen3.6-max"));
 
-        assert!(!supports_temperature("gpt-5.1", Some(Reasoning::High)));
-        assert!(!supports_temperature("o3-mini", None));
-        assert!(supports_temperature("gpt-6", Some(Reasoning::Off)));
-        assert!(!supports_temperature("gpt-6", Some(Reasoning::High)));
-        assert!(supports_temperature("deepseek-chat", Some(Reasoning::High)));
+        assert!(!supports_temperature(
+            "openai",
+            "gpt-5.1",
+            Some(Reasoning::High)
+        ));
+        assert!(!supports_temperature("openai", "o3-mini", None));
+        assert!(supports_temperature(
+            "openai",
+            "gpt-6",
+            Some(Reasoning::Off)
+        ));
+        assert!(!supports_temperature(
+            "openai",
+            "gpt-6",
+            Some(Reasoning::High)
+        ));
+        assert!(supports_temperature(
+            "deepseek",
+            "deepseek-chat",
+            Some(Reasoning::High)
+        ));
     }
 
     #[test]

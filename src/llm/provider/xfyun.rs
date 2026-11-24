@@ -33,6 +33,9 @@ pub(crate) const CHAT: ChatQuirks = ChatQuirks {
     json_mode: false,
     images: false,
     business_code: true,
+    // 型号无关：星火整族都用这个键名，模型增删不用改代码
+    max_completion_tokens: Some(true),
+    thinking: Some("thinking_type"),
 };
 
 /// 星火在 responses 协议上的能力位。
@@ -144,7 +147,7 @@ mod tests {
 
     fn req(json_mode: bool) -> ChannelRequest {
         ChannelRequest {
-            model: "spark-x2.6".into(),
+            model: "任意型号-2026a".into(),
             messages: vec![json!({"role": "user", "content": "hi"})],
             max_tokens: 64,
             temperature: 0.3,
@@ -173,6 +176,21 @@ mod tests {
             b.get("response_format").is_none(),
             "chat 端点没有 response_format"
         );
+    }
+
+    #[test]
+    fn arbitrary_model_names_still_get_vendor_rules() {
+        // 控制台上架/下架型号不影响这里：规则按供应商，不按型号枚举
+        for m in ["spark-x2.6", "任意新型号-2026a", "xfyun/whatever-v9"] {
+            let mut r = req(true);
+            r.model = m.into();
+            r.reasoning = Some(Reasoning::High);
+            let b = XfyunChat::default().prepare(&cfg(), &r).unwrap().body;
+            assert_eq!(b["max_completion_tokens"], json!(64), "{m}");
+            assert!(b.get("max_tokens").is_none(), "{m}");
+            assert!(b.get("temperature").is_none(), "{m}");
+            assert_eq!(b["thinking"]["type"], json!("enabled"), "{m}");
+        }
     }
 
     #[test]

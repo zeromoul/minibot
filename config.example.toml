@@ -51,7 +51,7 @@ ack_message = "⏳ 处理中…"
 # 讯飞星辰 MaaS（星火）两套端点都支持，chat 与 responses 的 base 前缀不同，已内置默认：
 #   provider = "xfyun" + protocol = ""          → chat，https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions
 #   provider = "xfyun" + protocol = "responses" → responses，https://maas-api.cn-huabei-1.xf-yun.com/v1/responses
-#   模型：spark-x2.6 / spark-x2.6-4b / spark-x2.5 / spark-x2.5-4b / spark-x2.5-1.7b
+#   model = 控制台上架的任何型号（如 spark-x2.6）：代码里不枚举型号，上架/下架都不用改程序。
 #   星火特有（自动处理）：温度固定 1 不显式传、只认 max_completion_tokens、
 #   思考走 {"thinking":{"type":"enabled|disabled|auto"}}、chat 不收图片与 response_format。
 # 思考强度：留空 = 不发任何思考参数（供应商默认）；off / low / medium / high，
@@ -68,6 +68,16 @@ reasoning = ""
 # 摘要类调用不需要深度思考，给 small_model 降档能省一大截预算，例如：
 # reasoning_small = "off"
 reasoning_small = ""
+# 型号无关的三个逃生门：留空 = 按供应商契约自动；供应商改契约或新增型号时改这里，不用动代码。
+# token_field：预算字段名，max_tokens / max_completion_tokens（星火整族自动用后者）
+# 环境变量：MINIBOT_LLM_TOKEN_FIELD
+token_field = ""
+# thinking：原生思考开关形态，thinking_type / enable_thinking / effort / none
+# 环境变量：MINIBOT_LLM_THINKING
+thinking = ""
+# temperature_policy：是否发温度，on / off（推理模型、星火等自动关）
+# 环境变量：MINIBOT_LLM_TEMPERATURE_POLICY
+temperature_policy = ""
 
 #   gemini    → Google generateContent（api_base 留空即官方地址，模型名进 URL 路径）
 provider = "openai"
