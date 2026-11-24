@@ -150,6 +150,90 @@ struct ChatReq<'a> {
     tools: serde_json::Value,
 }
 
+/// 请求指纹：角色序列（连续同类压缩成 xN）+ 字符规模 + 图片/工具数量。
+/// 只用于 HTTP 4xx 诊断，不含密钥正文；字符数是估算（序列化后长度）。
+fn request_shape(req: &serde_json::Value) -> String {
+    let msgs = req.get("messages").and_then(|m| m.as_array());
+    let n = msgs.map(|a| a.len()).unwrap_or(0);
+    let chars: usize = msgs
+        .map(|a| a.iter().map(|m| m.to_string().len()).sum())
+        .unwrap_or(0);
+    let images = msgs
+        .map(|a| {
+            a.iter()
+                .filter(|m| m.to_string().contains("\"image_url\""))
+                .count()
+        })
+        .unwrap_or(0);
+    let tools = req
+        .get("tools")
+        .and_then(|t| t.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let mut seq: Vec<String> = Vec::new();
+    if let Some(a) = msgs {
+        for m in a {
+            let r = m.get("role").and_then(|r| r.as_str()).unwrap_or("?");
+            match seq.last_mut() {
+                Some(last) => {
+                    if let Some((name, k)) = last.rsplit_once('x')
+                        && name == r
+                        && let Ok(k) = k.parse::<u32>()
+                    {
+                        *last = format!("{name}x{}", k + 1);
+                        continue;
+                    }
+                    seq.push(r.to_string());
+                }
+                None => seq.push(r.to_string()),
+            }
+        }
+    }
+    format!(
+        "msgs={n} chars={chars} images={images} tools={tools} roles=[{}]",
+        seq.join(",")
+    )
+}
+
+/// 请求里是否含图片分片。
+fn request_has_images(req: &serde_json::Value) -> bool {
+    req.get("messages")
+        .map(|m| m.to_string().contains("\"image_url\""))
+        .unwrap_or(false)
+}
+
+/// 把 user 消息 content 数组里的 image_url 分片剥成一行文字占位，其它结构不动。
+fn strip_images(req: &serde_json::Value) -> serde_json::Value {
+    let mut out = req.clone();
+    if let Some(msgs) = out.get_mut("messages").and_then(|m| m.as_array_mut()) {
+        for m in msgs.iter_mut() {
+            let is_parts = m.get("content").map(|c| c.is_array()).unwrap_or(false);
+            if !is_parts {
+                continue;
+            }
+            if let Some(parts) = m.get_mut("content").and_then(|c| c.as_array_mut()) {
+                let mut kept: Vec<serde_json::Value> = Vec::new();
+                let mut dropped = 0usize;
+                for p in parts.iter() {
+                    if p.get("type").and_then(|t| t.as_str()) == Some("image_url") {
+                        dropped += 1;
+                        continue;
+                    }
+                    kept.push(p.clone());
+                }
+                if dropped > 0 {
+                    kept.push(serde_json::json!({
+                        "type": "text",
+                        "text": format!("（图片×{dropped} 已省略：当前模型不支持图片输入）")
+                    }));
+                }
+                *parts = kept;
+            }
+        }
+    }
+    out
+}
+
 impl LlmClient {
     pub fn new(cfg: &LlmCfg) -> Self {
         let mut b = Client::builder()
@@ -228,73 +312,87 @@ impl LlmClient {
         router.bad_until = Some(Instant::now() + Duration::from_millis(BAD_COOLDOWN_MS));
     }
 
-    /// 发送 chat/completions：网络失败重试 1 次（连接抖动/IPv6 假死常见）、
-    /// HTTP 非 2xx 报错带 body、解析失败报错；返回解析后的响应体与原始响应文本（供空回复留痕）。
+    /// 发送 chat/completions：网络失败重试 1 次（连接抖动/IPv6 假死常见）；
+    /// 非 2xx 记录「请求指纹 + 响应 body」便于定位 400；400 且请求含图片时剥图重试一次
+    /// （部分模型/网关不支持多模态，是 400 最常见原因之一）；返回响应体与原始文本。
     async fn post_chat(
         &self,
-        req: &ChatReq<'_>,
+        req: &serde_json::Value,
         kind: RouteKind,
         conv_id: &str,
         trace_id: &str,
         model: &str,
     ) -> AppResult<(ChatResp, String)> {
-        let mut resp = None;
-        for attempt in 1..=2u32 {
-            match self
-                .http
-                .post(format!(
-                    "{}/chat/completions",
-                    self.cfg.api_base.trim_end_matches('/')
-                ))
-                .bearer_auth(&self.cfg.api_key)
-                .json(req)
-                .send()
-                .await
-            {
-                Ok(r) => {
-                    resp = Some(r);
-                    break;
-                }
-                Err(e) => {
-                    use std::error::Error as _;
-                    let mut src_chain = String::new();
-                    let mut src: Option<&(dyn std::error::Error + 'static)> = e.source();
-                    while let Some(s) = src {
-                        src_chain.push_str(&format!(" <- {s}"));
-                        src = s.source();
+        let mut payload = req.clone();
+        let mut stripped_images = false;
+        loop {
+            let mut resp = None;
+            for attempt in 1..=2u32 {
+                match self
+                    .http
+                    .post(format!(
+                        "{}/chat/completions",
+                        self.cfg.api_base.trim_end_matches('/')
+                    ))
+                    .bearer_auth(&self.cfg.api_key)
+                    .json(&payload)
+                    .send()
+                    .await
+                {
+                    Ok(r) => {
+                        resp = Some(r);
+                        break;
                     }
-                    tracing::error!(
-                        model, kind = ?kind, conv_id, trace_id, attempt,
-                        error = %e, src = %src_chain,
-                        "LLM 请求网络失败"
-                    );
-                    if attempt == 2 {
-                        self.mark_bad();
-                        return Err(AppError::LlmHttp(format!("{e}")));
+                    Err(e) => {
+                        use std::error::Error as _;
+                        let mut src_chain = String::new();
+                        let mut src: Option<&(dyn std::error::Error + 'static)> = e.source();
+                        while let Some(s) = src {
+                            src_chain.push_str(&format!(" <- {s}"));
+                            src = s.source();
+                        }
+                        tracing::error!(
+                            model, kind = ?kind, conv_id, trace_id, attempt,
+                            error = %e, src = %src_chain,
+                            "LLM 请求网络失败"
+                        );
+                        if attempt == 2 {
+                            self.mark_bad();
+                            return Err(AppError::LlmHttp(format!("{e}")));
+                        }
+                        tokio::time::sleep(Duration::from_millis(800)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(800)).await;
                 }
             }
-        }
-        let resp = resp.expect("retry loop ensures Some");
-        let status = resp.status();
-        if !status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
+            let resp = resp.expect("retry loop ensures Some");
+            let status = resp.status();
+            let raw = resp.text().await.unwrap_or_default();
+            if status.is_success() {
+                let body: ChatResp = serde_json::from_str(&raw).map_err(|e| {
+                    tracing::error!(model, conv_id, trace_id, error = %e, "chat/completions 响应解析失败");
+                    self.mark_bad();
+                    AppError::LlmBadResponse(format!("{e}"))
+                })?;
+                return Ok((body, raw));
+            }
+            if status.as_u16() == 400 && !stripped_images && request_has_images(&payload) {
+                stripped_images = true;
+                payload = strip_images(&payload);
+                tracing::warn!(
+                    model, kind = ?kind, conv_id, trace_id,
+                    "chat/completions 400 且请求含图片，剥离图片后重试一次"
+                );
+                continue;
+            }
             tracing::error!(
                 model, kind = ?kind, conv_id, trace_id, %status,
-                body = %crate::logging::truncate(&body_text, 600),
+                shape = %request_shape(&payload),
+                body = %crate::logging::truncate(&raw, 600),
                 "chat/completions HTTP 失败"
             );
             self.mark_bad();
             return Err(AppError::LlmHttp(format!("chat/completions HTTP {status}")));
         }
-        let raw = resp.text().await.unwrap_or_default();
-        let body: ChatResp = serde_json::from_str(&raw).map_err(|e| {
-            tracing::error!(model, conv_id, trace_id, error = %e, "chat/completions 响应解析失败");
-            self.mark_bad();
-            AppError::LlmBadResponse(format!("{e}"))
-        })?;
-        Ok((body, raw))
     }
 
     /// 请求一次；若响应为「空」（由调用方谓词判定）则自动重试 1 次；
@@ -302,7 +400,7 @@ impl LlmClient {
     /// （上下文过长/内部截断），重试通常能拿到正常回复。
     async fn chat_with_empty_retry(
         &self,
-        req: &ChatReq<'_>,
+        req: &serde_json::Value,
         kind: RouteKind,
         conv_id: &str,
         trace_id: &str,
@@ -352,7 +450,7 @@ impl LlmClient {
         }
         let tier = self.pick_tier(kind);
         let model = tier.model(&self.cfg).to_string();
-        let req = ChatReq {
+        let req = serde_json::to_value(&ChatReq {
             model: &model,
             messages,
             max_tokens: self.cfg.max_tokens,
@@ -363,7 +461,8 @@ impl LlmClient {
                 serde_json::Value::Null
             },
             tools: serde_json::Value::Null,
-        };
+        })
+        .unwrap_or(serde_json::Value::Null);
         let start = Instant::now();
         tracing::debug!(
             model, kind = ?kind, tier = ?tier, msgs = messages.len(),
@@ -434,7 +533,7 @@ impl LlmClient {
         }
         let tier = self.pick_tier(kind);
         let model = tier.model(&self.cfg).to_string();
-        let req = ChatReq {
+        let req = serde_json::to_value(&ChatReq {
             model: &model,
             messages,
             max_tokens: self.cfg.max_tokens,
@@ -445,7 +544,8 @@ impl LlmClient {
             } else {
                 serde_json::json!(tools)
             },
-        };
+        })
+        .unwrap_or(serde_json::Value::Null);
         let start = Instant::now();
         tracing::debug!(
             model, kind = ?kind, tier = ?tier, msgs = messages.len(), tools = tools.len(),
@@ -600,5 +700,47 @@ mod tests {
         assert!(segs.iter().all(|s| s.chars().count() <= 1200));
         let joined: String = segs.concat();
         assert_eq!(joined.chars().count(), 3000);
+    }
+}
+
+#[cfg(test)]
+mod request_shape_tests {
+    use super::*;
+
+    fn req_with_image() -> serde_json::Value {
+        serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "看图"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}
+                ]}
+            ]
+        })
+    }
+
+    #[test]
+    fn shape_counts_images_and_compresses_roles() {
+        let shape = request_shape(&req_with_image());
+        assert!(shape.contains("msgs=2"), "{shape}");
+        assert!(shape.contains("images=1"), "{shape}");
+        assert!(shape.contains("roles=[system,user]"), "{shape}");
+    }
+
+    #[test]
+    fn strip_images_replaces_with_placeholder_text() {
+        let out = strip_images(&req_with_image());
+        assert!(!request_has_images(&out));
+        let txt = out.to_string();
+        assert!(txt.contains("图片×1 已省略"), "{txt}");
+        assert!(txt.contains("看图"));
+    }
+
+    #[test]
+    fn requests_without_images_are_untouched() {
+        let plain = serde_json::json!({"messages": [{"role": "user", "content": "hi"}]});
+        assert!(!request_has_images(&plain));
+        assert_eq!(strip_images(&plain), plain);
     }
 }

@@ -50,6 +50,9 @@ embed_api_base = ""
 embed_api_key = ""
 max_tokens = 4096
 temperature = 0.7
+# 工具循环单次请求的提示词字符预算（估算）。长工具链超限时成组丢弃最旧的
+# assistant+tool 结果，避免上游上下文溢出返回 400。默认 80000，最小生效 10000。
+max_prompt_chars = 80000
 # 出站代理，如 http://127.0.0.1:7890；留空 = 直连（不走系统代理）
 proxy = ""
 

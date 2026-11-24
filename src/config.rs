@@ -115,6 +115,9 @@ pub struct LlmCfg {
     pub max_tokens: u32,
     #[serde(default = "d_temp")]
     pub temperature: f32,
+    /// 工具循环单次请求的提示词字符预算（估算）；超出则丢弃最旧的工具轮组，防上游 400 上下文溢出
+    #[serde(default = "d_max_prompt_chars")]
+    pub max_prompt_chars: usize,
 }
 impl Default for LlmCfg {
     fn default() -> Self {
@@ -129,6 +132,7 @@ impl Default for LlmCfg {
             proxy: String::new(),
             max_tokens: d_max_tokens(),
             temperature: d_temp(),
+            max_prompt_chars: d_max_prompt_chars(),
         }
     }
 }
@@ -434,6 +438,10 @@ fn d_max_tokens() -> u32 {
 
 fn d_temp() -> f32 {
     0.6
+}
+
+fn d_max_prompt_chars() -> usize {
+    80_000
 }
 fn d_short_max() -> usize {
     24
@@ -771,6 +779,12 @@ fn apply_env_overrides(cfg: &mut Config, issues: &mut Vec<ConfigIssue>) {
     set_str(&mut cfg.llm.small_model, "MINIBOT_LLM_SMALL_MODEL");
     set_str(&mut cfg.llm.embed_model, "MINIBOT_LLM_EMBED_MODEL");
     set_str(&mut cfg.llm.proxy, "MINIBOT_LLM_PROXY");
+    set_num(
+        &mut cfg.llm.max_prompt_chars,
+        "MINIBOT_LLM_MAX_PROMPT_CHARS",
+        "llm.max_prompt_chars",
+        issues,
+    );
 
     set_str(&mut cfg.memory.db_path, "MINIBOT_DB_PATH");
 

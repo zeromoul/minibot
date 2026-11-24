@@ -13,7 +13,7 @@ use minibot::llm::{LlmClient, RouteKind};
 use minibot::store::db::{self, Db};
 
 /// mock 上游：按预置脚本逐个返回响应体（取尽后重复最后一个）。
-fn spawn_mock(script: Vec<String>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+fn spawn_mock(script: Vec<(u16, String)>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let bodies: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -57,16 +57,17 @@ fn spawn_mock(script: Vec<String>) -> (String, Arc<std::sync::Mutex<Vec<String>>
                 .unwrap()
                 .push(String::from_utf8_lossy(&body).to_string());
 
-            let idx = {
+            let (code, idx) = {
                 let mut sc = script.lock().unwrap();
                 if sc.len() > 1 {
                     sc.remove(0)
                 } else {
-                    sc.last().cloned().unwrap_or_default()
+                    sc.last().cloned().unwrap_or((500, String::new()))
                 }
             };
+            let reason = if code == 200 { "OK" } else { "Bad Request" };
             let out = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 idx.len(),
                 idx
             );
@@ -126,7 +127,7 @@ fn db_tmp(tag: &str) -> Db {
 
 #[tokio::test]
 async fn empty_reply_is_retried_once_and_succeeds() {
-    let (base, bodies) = spawn_mock(vec![body_empty(), body_text("恢复好了")]);
+    let (base, bodies) = spawn_mock(vec![(200, body_empty()), (200, body_text("恢复好了"))]);
     let db = db_tmp("ok");
     let got = client(&base)
         .complete(
@@ -145,7 +146,7 @@ async fn empty_reply_is_retried_once_and_succeeds() {
 
 #[tokio::test]
 async fn persistent_empty_reply_fails_after_one_retry() {
-    let (base, bodies) = spawn_mock(vec![body_empty()]);
+    let (base, bodies) = spawn_mock(vec![(200, body_empty())]);
     let db = db_tmp("bad");
     let err = client(&base)
         .complete(
@@ -171,7 +172,7 @@ async fn persistent_empty_reply_fails_after_one_retry() {
 
 #[tokio::test]
 async fn tool_loop_empty_reply_retries_then_gets_tool_calls() {
-    let (base, bodies) = spawn_mock(vec![body_empty(), body_tool_call()]);
+    let (base, bodies) = spawn_mock(vec![(200, body_empty()), (200, body_tool_call())]);
     let db = db_tmp("tools");
     let out = client(&base)
         .complete_with_tools(
@@ -188,4 +189,26 @@ async fn tool_loop_empty_reply_retries_then_gets_tool_calls() {
     assert_eq!(out.tool_calls[0].name, "shell");
     assert_eq!(bodies.lock().unwrap().len(), 2);
     let _ = Path::new("unused");
+}
+
+/// 400 + 携带图片 → 客户端剥图重试一次并成功（第 1 次纯文本请求体应含 image_url，第 2 次不含）。
+#[tokio::test]
+async fn http_400_with_image_strips_images_and_retries() {
+    let bad = serde_json::json!({"error": {"message": "invalid content type: image_url", "type": "invalid_request_error"}}).to_string();
+    let (base, bodies) = spawn_mock(vec![(400, bad), (200, body_text("看图完毕"))]);
+    let db = db_tmp("img");
+    let msgs = vec![serde_json::json!({"role":"user","content":[
+        {"type":"text","text":"这是什么"},
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}
+    ]})];
+    let got = client(&base)
+        .complete(RouteKind::Qa, &msgs, false, "c:t", "tr4", &db)
+        .await
+        .unwrap();
+    assert_eq!(got, "看图完毕");
+    let sent = bodies.lock().unwrap();
+    assert_eq!(sent.len(), 2, "400 含图片应剥图重试一次");
+    assert!(sent[0].contains("image_url"), "首次请求应带图片");
+    assert!(!sent[1].contains("image_url"), "重试请求应已剥掉图片");
+    assert!(sent[1].contains("已省略"), "应留一行省略说明");
 }

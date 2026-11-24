@@ -321,7 +321,8 @@ grep -E "reap_orphans|RESUMED|从未收到心跳 ACK" "$HOME/.minibot/logs/$(dat
 | --- | --- |
 | `minibot.log` | 主日志：未归类模块 + 第三方 crate（`service`/`hotcfg`/`store`/`skills`…） |
 | `qq.log` | `minibot::qq::*`：token / api / gateway / bind |
-| `llm.log` | `minibot::llm::*`：请求、回复、HTTP 失败全文、空回复重试与响应原文留痕 |
+| `llm.log` | `minibot::llm::*`：请求、回复、HTTP 失败全文、空回复重试与响应原文留痕；HTTP 4xx 附请求指纹（角色序列/字符数/图片数） |
+| `llm.max_prompt_chars` | 工具循环提示词字符预算（默认 80000），超限自动成组丢弃最旧工具轮，防上游 400 |
 | `agent.log` | `runtime` / `agent` / `tools` / `planner` / `memory`：路由决策、工具耗时、子 Agent |
 | `cron.log` | `cron` / `heartbeat` |
 | `error.log` | **跨模块 WARN/ERROR**（唯一双写流，排障第一跳） |
