@@ -6,7 +6,7 @@
 use crate::config::LlmCfg;
 use crate::error::{AppError, AppResult};
 use crate::llm::circuit::Circuit;
-use crate::llm::provider::{self, ChannelRequest};
+use crate::llm::provider::{self, ChannelRequest, Reasoning};
 use crate::store::db::Db;
 use reqwest::Client;
 use rusqlite::params;
@@ -68,6 +68,8 @@ pub struct LlmClient {
     /// 协议级熔断：同一「供应商+端点+协议」连续失败则短期跳过
     circuit: Arc<Circuit>,
     cfg: LlmCfg,
+    /// 思考强度（解析自 `[llm].reasoning`）；`None` = 不干预，交给供应商默认
+    reasoning: Option<Reasoning>,
     router: Mutex<RouterState>,
     cost_today_usd: AtomicU64, // f64 * 1e6 存整数
     day: Mutex<String>,
@@ -219,7 +221,27 @@ impl LlmClient {
             &cfg.protocol_fallback,
             &cfg.model,
         );
+        let reasoning = match provider::parse_reasoning(&cfg.reasoning) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(reasoning = %cfg.reasoning, "思考强度配置无效（{e}），按供应商默认");
+                None
+            }
+        };
         let chain: Vec<&str> = providers.iter().map(|p| p.name()).collect();
+        if reasoning.is_some() {
+            let blind: Vec<&str> = providers
+                .iter()
+                .filter(|p| !p.caps().reasoning)
+                .map(|p| p.name())
+                .collect();
+            if !blind.is_empty() {
+                tracing::warn!(
+                    protocols = %blind.join(","),
+                    "这些协议不支持思考参数，发给它们时思考强度会被忽略"
+                );
+            }
+        }
         tracing::info!(
             vendor = %cfg.provider, protocols = %chain.join(" → "),
             model = %cfg.model, small_model = %cfg.small_model,
@@ -230,6 +252,7 @@ impl LlmClient {
             providers,
             circuit: Arc::new(Circuit::new()),
             cfg: cfg.clone(),
+            reasoning,
             router: Mutex::new(RouterState {
                 bad_until: None,
                 bad_since: None,
@@ -515,6 +538,7 @@ impl LlmClient {
             temperature: self.cfg.temperature,
             json_mode,
             tools: Vec::new(),
+            reasoning: self.reasoning,
         };
         let mut req = req;
         if req.json_mode && !self.primary().caps().json_mode {
@@ -612,6 +636,7 @@ impl LlmClient {
             temperature: self.cfg.temperature,
             json_mode: false,
             tools: tools.to_vec(),
+            reasoning: self.reasoning,
         };
         let start = Instant::now();
         tracing::debug!(
@@ -713,6 +738,7 @@ impl LlmClient {
             temperature: self.cfg.temperature,
             json_mode: false,
             tools: Vec::new(),
+            reasoning: None,
         };
         let prepared = self
             .primary()

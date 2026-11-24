@@ -23,6 +23,7 @@ impl Provider for OpenAi {
             images: true,
             json_mode: true,
             tools: true,
+            reasoning: true,
         }
     }
 
@@ -46,6 +47,13 @@ impl Provider for OpenAi {
             body["tools"] = Value::Array(req.tools.clone());
             body["tool_choice"] = json!("auto");
         }
+        if let Some(r) = req.reasoning {
+            // OpenAI 系推理模型（o 系 / gpt-5）不接受自定义温度
+            body["reasoning_effort"] = json!(r.effort());
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("temperature");
+            }
+        }
         Ok(Prepared {
             url: format!("{}/chat/completions", cfg.api_base.trim_end_matches('/')),
             headers: vec![
@@ -65,7 +73,7 @@ impl Provider for OpenAi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::provider::{ChannelRequest, Provider};
+    use crate::llm::provider::{ChannelRequest, Provider, Reasoning};
 
     fn cfg() -> LlmCfg {
         LlmCfg {
@@ -83,6 +91,7 @@ mod tests {
             temperature: 0.3,
             json_mode,
             tools,
+            reasoning: None,
         }
     }
 
@@ -128,5 +137,27 @@ mod tests {
         let r = OpenAi.parse(raw).unwrap();
         assert_eq!(r.choices[0].message.content, "ok");
         assert_eq!(r.usage.unwrap().prompt_tokens, 3);
+    }
+    #[test]
+    fn reasoning_effort_is_sent_and_temperature_dropped() {
+        let mut r = req(Vec::new(), false);
+        r.reasoning = Some(Reasoning::Medium);
+        let body = OpenAi.prepare(&cfg(), &r).unwrap().body;
+        assert_eq!(body["reasoning_effort"], json!("medium"));
+        assert!(
+            body.get("temperature").is_none(),
+            "推理模型不接受自定义温度"
+        );
+    }
+
+    #[test]
+    fn no_reasoning_keeps_temperature() {
+        let body = OpenAi
+            .prepare(&cfg(), &req(Vec::new(), false))
+            .unwrap()
+            .body;
+        assert!(body.get("reasoning_effort").is_none());
+        let t = body["temperature"].as_f64().unwrap();
+        assert!((t - 0.3).abs() < 1e-6, "temperature 保持原值：{t}");
     }
 }

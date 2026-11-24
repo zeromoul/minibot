@@ -320,6 +320,32 @@ protocol_fallback = ["chat"]   # 网关只认 Chat Completions 时的逃生门
 
 新增一种**协议**才需要动代码：在 `src/llm/provider/` 加一个文件实现 `Provider`（`name` / `caps` / `default_base` / `prepare` / `parse`），在 `mod.rs` 的 `PROTOCOLS` 与 `for_protocol` 各加一行。新增一家**供应商**只填配置。
 
+## 思考强度（[llm].reasoning）
+
+不同供应商把「想多久」叫不同名字。minibot 统一成一个字段，适配器负责翻译：
+
+```toml
+[llm]
+reasoning = ""      # 留空 = 不发任何思考参数，完全交给供应商默认
+# reasoning = "low"       # 档位：off / low / medium / high
+# reasoning = "8192"      # 也可以直接给预算 tokens（anthropic / gemini 精确生效）
+```
+
+| 取值 | 各协议落到哪 | 说明 |
+| --- | --- | --- |
+| `""`（留空） | 什么都不发 | 默认值。老配置、非推理模型、便宜模型都靠它 |
+| `off` | chat/responses → `effort=minimal`；anthropic → `thinking:disabled`；gemini → `thinkingBudget=0` | 要求「别思考」，各家最低档 |
+| `low` / `medium` / `high` | chat → `reasoning_effort`；responses → `reasoning.effort`；anthropic → `budget_tokens` 1024/4096/16384；gemini → `thinkingBudget` 同 | 档位映射表 |
+| 纯数字 `N` | anthropic → `budget_tokens=N`；gemini → `thinkingBudget=N`；chat/responses → `high` | 精确控预算时用 |
+
+三条硬规则（适配器内部已处理，不用你操心）：
+
+1. **chat 协议给了思考强度就删掉 `temperature`** —— o 系 / gpt-5 收到自定义温度会 400。
+2. **anthropic 开思考时 `temperature` 强制 `1`，并把 `max_tokens` 抬到 `budget + 1024`** —— 否则上游直接拒。
+3. **responses 协议本来就不发 `temperature`**，思考写进 `reasoning: {effort, summary:"auto"}`。
+
+`minibot config check` 会校验这个字段：写成 `"thinking"` 这类不认识的值直接报错（`llm.reasoning`），不会等到请求被上游 400。
+
 ## 直答工具预算（max_direct_tool_rounds）
 
 直答路径可以多轮调用工具（查时间、读文件、跑命令、搜网页……）。预算由

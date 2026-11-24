@@ -46,6 +46,12 @@ ack_message = "⏳ 处理中…"
 #   openai    → 覆盖 DeepSeek、Moonshot、智谱、通义、OpenRouter、Ollama、vLLM、LM Studio、xAI、Groq…
 #   responses → OpenAI Responses API（api_base 留空即官方地址；不发 temperature，推理模型友好）
 #   anthropic → Claude Messages API（api_base 留空即官方地址；api_version 留空即 2023-06-01）
+# 思考强度：留空 = 不发任何思考参数（供应商默认）；off / low / medium / high，
+# 或纯数字 = 思考预算 tokens（anthropic budget_tokens / gemini thinkingBudget）。
+# chat 协议发 reasoning_effort，responses 协议发 reasoning.effort（推理模型专用）。
+# 环境变量：MINIBOT_LLM_REASONING
+reasoning = ""
+
 #   gemini    → Google generateContent（api_base 留空即官方地址，模型名进 URL 路径）
 provider = "openai"
 # 线协议：chat（OpenAI Chat Completions，默认）/ responses / anthropic / gemini；留空 = 按 provider 推断

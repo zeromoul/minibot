@@ -41,6 +41,7 @@ impl Provider for Anthropic {
             // Messages API 没有 response_format：靠 system 指令兜底，能力位记 false
             json_mode: false,
             tools: true,
+            reasoning: true,
         }
     }
 
@@ -81,6 +82,17 @@ impl Provider for Anthropic {
                 .collect();
             body["tools"] = Value::Array(tools);
             body["tool_choice"] = json!({"type": "auto"});
+        }
+        if let Some(r) = req.reasoning {
+            let budget = r.budget_tokens();
+            if budget == 0 {
+                body["thinking"] = json!({"type": "disabled"});
+            } else {
+                // 开思考时 anthropic 要求 temperature = 1，且 max_tokens 必须大于 budget
+                body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+                body["temperature"] = json!(1.0);
+                body["max_tokens"] = json!(req.max_tokens.max(budget + 1024));
+            }
         }
         let base = if cfg.api_base.trim().is_empty() {
             DEFAULT_BASE.to_string()
@@ -238,7 +250,7 @@ fn to_claude_messages(msgs: &[Value]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::provider::Provider;
+    use crate::llm::provider::{Provider, Reasoning};
 
     fn cfg() -> LlmCfg {
         LlmCfg {
@@ -259,6 +271,7 @@ mod tests {
             temperature: 0.2,
             json_mode,
             tools,
+            reasoning: None,
         }
     }
 
@@ -367,5 +380,31 @@ mod tests {
         let raw = r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens 太小"}}"#;
         let e = Anthropic.parse(raw).unwrap_err().to_string();
         assert!(e.contains("max_tokens 太小"), "{e}");
+    }
+    #[test]
+    fn thinking_budget_forces_temperature_one_and_room_for_tokens() {
+        let mut r = req(false, Vec::new());
+        r.max_tokens = 256;
+        r.reasoning = Some(Reasoning::Medium);
+        let body = Anthropic.prepare(&cfg(), &r).unwrap().body;
+        assert_eq!(body["thinking"]["type"], json!("enabled"));
+        assert_eq!(body["thinking"]["budget_tokens"], json!(4096));
+        assert_eq!(body["temperature"], json!(1.0));
+        assert_eq!(body["max_tokens"], json!(4096 + 1024));
+    }
+
+    #[test]
+    fn numeric_budget_is_used_verbatim_and_off_disables_thinking() {
+        let mut r = req(false, Vec::new());
+        r.reasoning = Some(Reasoning::Budget(2048));
+        let body = Anthropic.prepare(&cfg(), &r).unwrap().body;
+        assert_eq!(body["thinking"]["budget_tokens"], json!(2048));
+
+        let mut r2 = req(false, Vec::new());
+        r2.reasoning = Some(Reasoning::Off);
+        let body2 = Anthropic.prepare(&cfg(), &r2).unwrap().body;
+        assert_eq!(body2["thinking"]["type"], json!("disabled"));
+        let t = body2["temperature"].as_f64().unwrap();
+        assert!((t - 0.2).abs() < 1e-6, "关思考后温度回到原值：{t}");
     }
 }

@@ -30,6 +30,64 @@ pub const DEFAULT_PROVIDER: &str = "openai";
 /// 未配置 `[llm].protocol` 且供应商无法归类时的默认协议。
 pub const DEFAULT_PROTOCOL: &str = "chat";
 
+/// 思考强度（`[llm].reasoning`）。`None` = 不发任何思考参数，交给供应商默认。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reasoning {
+    /// 关掉思考（chat/responses → 最低档；anthropic → 不带 thinking；gemini → budget 0）
+    Off,
+    Low,
+    Medium,
+    High,
+    /// 直接给预算 tokens（anthropic / gemini 用得上；OpenAI 系按量级折成档位）
+    Budget(u32),
+}
+
+impl Reasoning {
+    /// OpenAI 风格 effort 字面量（chat 的 `reasoning_effort` / responses 的 `reasoning.effort`）
+    pub fn effort(self) -> &'static str {
+        match self {
+            Reasoning::Off => "minimal",
+            Reasoning::Low => "low",
+            Reasoning::Medium => "medium",
+            Reasoning::High | Reasoning::Budget(_) => "high",
+        }
+    }
+
+    /// 思考预算 tokens（anthropic `thinking.budget_tokens` / gemini `thinkingBudget`）
+    pub fn budget_tokens(self) -> u32 {
+        match self {
+            Reasoning::Off => 0,
+            Reasoning::Low => 1024,
+            Reasoning::Medium => 4096,
+            Reasoning::High => 16384,
+            Reasoning::Budget(n) => n,
+        }
+    }
+}
+
+/// 解析 `[llm].reasoning`：空串 → `Ok(None)`；off/low/medium/high → 档位；纯数字 → 预算 tokens。
+pub fn parse_reasoning(raw: &str) -> AppResult<Option<Reasoning>> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let r = match s.as_str() {
+        "off" | "none" | "disable" | "disabled" | "0" => Reasoning::Off,
+        "low" | "minimal" => Reasoning::Low,
+        "medium" | "mid" => Reasoning::Medium,
+        "high" | "max" => Reasoning::High,
+        other => match other.parse::<u32>() {
+            Ok(n) => Reasoning::Budget(n.min(100_000)),
+            Err(_) => {
+                return Err(AppError::ParamError(format!(
+                    "[llm].reasoning 不认识：{raw}（可选 off / low / medium / high，或思考预算 tokens 数）"
+                )));
+            }
+        },
+    };
+    Ok(Some(r))
+}
+
 /// 一个待发送的请求（已归一化到内部形态：messages 是 OpenAI 风格的角色序列）。
 #[derive(Debug, Clone)]
 pub struct ChannelRequest {
@@ -41,6 +99,8 @@ pub struct ChannelRequest {
     pub json_mode: bool,
     /// OpenAI function-calling 形态的工具定义；空 = 不带工具。
     pub tools: Vec<Value>,
+    /// 思考强度；`None` = 完全不发思考参数（供应商默认行为）
+    pub reasoning: Option<Reasoning>,
 }
 
 /// 供应商准备好的出站请求：URL、鉴权头、供应商自有 body。
@@ -60,6 +120,8 @@ pub struct Caps {
     pub json_mode: bool,
     /// 是否支持工具调用。
     pub tools: bool,
+    /// 是否支持思考强度/预算旋钮
+    pub reasoning: bool,
 }
 
 /// 协议适配器。实现方只需做三件事：拼 URL/鉴权、翻译请求体、归一化响应。
@@ -482,5 +544,32 @@ mod tests {
         let chain = resolve_chain("my-vendor", "responses", &["bogus".into()], "m");
         let names: Vec<&str> = chain.iter().map(|p| p.name()).collect();
         assert_eq!(names, vec!["responses", "chat"]);
+    }
+    #[test]
+    fn reasoning_parsing_covers_levels_budgets_and_typos() {
+        assert_eq!(parse_reasoning("").unwrap(), None);
+        assert_eq!(parse_reasoning("  ").unwrap(), None);
+        assert_eq!(parse_reasoning("off").unwrap(), Some(Reasoning::Off));
+        assert_eq!(parse_reasoning("LOW").unwrap(), Some(Reasoning::Low));
+        assert_eq!(parse_reasoning("medium").unwrap(), Some(Reasoning::Medium));
+        assert_eq!(parse_reasoning("high").unwrap(), Some(Reasoning::High));
+        assert_eq!(
+            parse_reasoning("2048").unwrap(),
+            Some(Reasoning::Budget(2048))
+        );
+        assert_eq!(
+            parse_reasoning("999999").unwrap(),
+            Some(Reasoning::Budget(100_000)),
+            "超上限按 10 万封顶"
+        );
+        assert!(parse_reasoning("thinking").is_err());
+    }
+
+    #[test]
+    fn effort_and_budget_projections_are_consistent() {
+        assert_eq!(Reasoning::Off.budget_tokens(), 0);
+        assert_eq!(Reasoning::Low.budget_tokens(), 1024);
+        assert_eq!(Reasoning::Budget(777).effort(), "high");
+        assert_eq!(Reasoning::Off.effort(), "minimal");
     }
 }

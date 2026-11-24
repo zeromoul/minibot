@@ -37,6 +37,7 @@ impl Provider for Responses {
             images: true,
             json_mode: true,
             tools: true,
+            reasoning: true,
         }
     }
 
@@ -74,6 +75,10 @@ impl Provider for Responses {
                 .collect();
             body["tools"] = Value::Array(tools);
             body["tool_choice"] = json!("auto");
+        }
+        if let Some(r) = req.reasoning {
+            // 只有推理模型认这个字段；给了就等于要求上游思考，非推理模型会 400
+            body["reasoning"] = json!({"effort": r.effort(), "summary": "auto"});
         }
         Ok(Prepared {
             url: format!("{base}/responses"),
@@ -231,7 +236,7 @@ fn to_input(messages: &[Value]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::provider::Provider;
+    use crate::llm::provider::{Provider, Reasoning};
 
     fn cfg() -> LlmCfg {
         LlmCfg {
@@ -251,6 +256,7 @@ mod tests {
             temperature: 0.7,
             json_mode: false,
             tools: Vec::new(),
+            reasoning: None,
         }
     }
 
@@ -385,5 +391,22 @@ mod tests {
             Err(e) => e.to_string(),
         };
         assert!(e.contains("model not found"), "{e}");
+    }
+    #[test]
+    fn reasoning_level_goes_into_reasoning_object() {
+        let mut r = req(vec![json!({"role": "user", "content": "hi"})]);
+        r.reasoning = Some(Reasoning::High);
+        let body = Responses.prepare(&cfg(), &r).unwrap().body;
+        assert_eq!(body["reasoning"]["effort"], json!("high"));
+        assert_eq!(body["reasoning"]["summary"], json!("auto"));
+        assert!(body.get("temperature").is_none());
+    }
+
+    #[test]
+    fn off_maps_to_lowest_effort() {
+        let mut r = req(vec![json!({"role": "user", "content": "hi"})]);
+        r.reasoning = Some(Reasoning::Off);
+        let body = Responses.prepare(&cfg(), &r).unwrap().body;
+        assert_eq!(body["reasoning"]["effort"], json!("minimal"));
     }
 }

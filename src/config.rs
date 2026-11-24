@@ -110,6 +110,11 @@ pub struct LlmCfg {
     /// Anthropic `anthropic-version` 头；留空用内置默认（2023-06-01）
     #[serde(default)]
     pub api_version: String,
+    /// 思考强度：留空 = 不发任何思考参数（供应商默认）；off / low / medium / high，
+    /// 或纯数字 = 思考预算 tokens（anthropic budget_tokens / gemini thinkingBudget）。
+    /// chat 发 `reasoning_effort`，responses 发 `reasoning.effort`。
+    #[serde(default)]
+    pub reasoning: String,
     #[serde(default = "d_model")]
     pub model: String,
     #[serde(default = "d_small_model")]
@@ -159,6 +164,7 @@ impl Default for LlmCfg {
             protocol: String::new(),
             protocol_fallback: Vec::new(),
             api_version: String::new(),
+            reasoning: String::new(),
             model: d_model(),
             small_model: d_small_model(),
             embed_model: String::new(),
@@ -820,6 +826,7 @@ fn apply_env_overrides(cfg: &mut Config, issues: &mut Vec<ConfigIssue>) {
         "MINIBOT_LLM_PROTOCOL_FALLBACK",
     );
     set_str(&mut cfg.llm.api_version, "MINIBOT_LLM_API_VERSION");
+    set_str(&mut cfg.llm.reasoning, "MINIBOT_LLM_REASONING");
     set_str(&mut cfg.llm.model, "MINIBOT_LLM_MODEL");
     set_str(&mut cfg.llm.small_model, "MINIBOT_LLM_SMALL_MODEL");
     set_str(&mut cfg.llm.embed_model, "MINIBOT_LLM_EMBED_MODEL");
@@ -1069,6 +1076,12 @@ impl Config {
                 )),
                 Some(p) => seen.push(p),
             }
+        }
+        // 思考强度：空/档位/数字，其他值直接报错（否则请求会被上游 400）
+        if let Err(crate::error::AppError::ParamError(msg)) =
+            crate::llm::provider::parse_reasoning(&self.llm.reasoning)
+        {
+            issues.push(ConfigIssue::error("llm.reasoning", msg));
         }
         // 有官方默认端点的协议（responses / anthropic / gemini）可留空 api_base
         let needs_base = family.map(|p| p.default_base().is_none()).unwrap_or(true);
@@ -1600,7 +1613,9 @@ mod tests {
         cfg.llm.protocol = "responses".into();
         cfg.llm.protocol_fallback = vec!["chat".into()];
         assert!(
-            cfg.check().iter().all(|i| !i.is_error() || !i.path.contains("protocol")),
+            cfg.check()
+                .iter()
+                .all(|i| !i.is_error() || !i.path.contains("protocol")),
             "合法组合不该报 protocol 错误"
         );
 

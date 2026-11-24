@@ -36,6 +36,7 @@ impl Provider for Gemini {
             images: true,
             json_mode: true,
             tools: true,
+            reasoning: true,
         }
     }
 
@@ -53,6 +54,10 @@ impl Provider for Gemini {
         });
         if req.json_mode {
             generation["responseMimeType"] = json!("application/json");
+        }
+        if let Some(r) = req.reasoning {
+            generation["thinkingConfig"] =
+                json!({"thinkingBudget": r.budget_tokens(), "includeThoughts": false});
         }
         let mut body = json!({"contents": contents, "generationConfig": generation});
         if !system.is_empty() {
@@ -233,7 +238,7 @@ fn to_gemini_contents(msgs: &[Value]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::provider::Provider;
+    use crate::llm::provider::{Provider, Reasoning};
 
     fn cfg() -> LlmCfg {
         LlmCfg {
@@ -254,6 +259,7 @@ mod tests {
             temperature: 0.4,
             json_mode,
             tools,
+            reasoning: None,
         }
     }
 
@@ -324,5 +330,30 @@ mod tests {
             r#"{"error":{"code":400,"message":"API key not valid","status":"INVALID_ARGUMENT"}}"#;
         let e = Gemini.parse(raw).unwrap_err().to_string();
         assert!(e.contains("API key not valid"), "{e}");
+    }
+    #[test]
+    fn thinking_budget_lands_in_generation_config() {
+        let mut r = req(false, Vec::new());
+        r.reasoning = Some(Reasoning::Low);
+        let body = Gemini.prepare(&cfg(), &r).unwrap().body;
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            json!(1024)
+        );
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            json!(false)
+        );
+    }
+
+    #[test]
+    fn off_means_zero_budget() {
+        let mut r = req(false, Vec::new());
+        r.reasoning = Some(Reasoning::Off);
+        let body = Gemini.prepare(&cfg(), &r).unwrap().body;
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            json!(0)
+        );
     }
 }
