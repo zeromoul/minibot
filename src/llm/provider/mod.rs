@@ -1,9 +1,16 @@
-//! 供应商适配层：把「一个请求」抽象成 URL + 鉴权头 + 供应商自有 body，
-//! 把「一个响应」归一化回内部的 OpenAI 形态（`ChatResp`）。
+//! 协议适配层（两个正交维度，别混）：
+//!
+//! - **供应商** `[llm].provider`：openai / deepseek / qwen / anthropic / gemini …
+//!   决定端点与鉴权口径，纯文本，只用于显示与「推断默认协议」。
+//! - **线协议** `[llm].protocol`：chat（OpenAI Chat Completions）/ responses /
+//!   anthropic / gemini，决定请求体与响应长什么样。留空 = 按供应商推断。
+//!
+//! 所以「另一家供应商但也说 Responses 协议」= `provider = "某某"` + `protocol = "responses"`，
+//! 不需要为它新写适配器。
 //!
 //! 内部一切上层代码（runtime / planner / dream / tools）只认 `ChatResp` 与
-//! OpenAI 风格的 `messages`（role: system|user|assistant|tool），新增一家供应商
-//! 只需要实现本文件的 `Provider` trait 并在 `for_name` 注册，别处无需改动。
+//! OpenAI 风格的 `messages`（role: system|user|assistant|tool）；新增一种**协议**
+//! 才需要实现本文件的 `Provider` trait 并在 `for_protocol` 注册。
 
 use serde_json::Value;
 
@@ -19,6 +26,9 @@ pub mod responses;
 /// 未配置 `[llm].provider` 时的默认供应商（OpenAI 兼容族，覆盖 DeepSeek / Moonshot /
 /// 智谱 / 通义 / OpenRouter / Ollama / vLLM / LM Studio 等绝大多数网关）。
 pub const DEFAULT_PROVIDER: &str = "openai";
+
+/// 未配置 `[llm].protocol` 且供应商无法归类时的默认协议。
+pub const DEFAULT_PROTOCOL: &str = "chat";
 
 /// 一个待发送的请求（已归一化到内部形态：messages 是 OpenAI 风格的角色序列）。
 #[derive(Debug, Clone)]
@@ -52,9 +62,9 @@ pub struct Caps {
     pub tools: bool,
 }
 
-/// 供应商适配器。实现方只需做三件事：拼 URL/鉴权、翻译请求体、归一化响应。
+/// 协议适配器。实现方只需做三件事：拼 URL/鉴权、翻译请求体、归一化响应。
 pub(crate) trait Provider: Send + Sync {
-    /// 供应商标识（配置里写的就是它）。
+    /// 协议标识（`[llm].protocol` 归一后的值：chat / responses / anthropic / gemini）。
     fn name(&self) -> &'static str;
     fn caps(&self) -> Caps;
     /// 该供应商的官方默认端点（None = 必须由 `[llm].api_base` 显式指定，如 OpenAI 兼容族）。
@@ -68,33 +78,83 @@ pub(crate) trait Provider: Send + Sync {
     fn parse(&self, raw: &str) -> AppResult<ChatResp>;
 }
 
-/// 支持的供应商名（`config check` 与 CLI 提示共用）。
-pub const NAMES: &[&str] = &["openai", "responses", "anthropic", "gemini"];
+/// 支持的线协议（`[llm].protocol` 取值范围，`config check` 与 CLI 提示共用）。
+pub const PROTOCOLS: &[&str] = &["chat", "responses", "anthropic", "gemini"];
 
-/// 按名字取适配器；别名已在内部归一（大小写不敏感）。
-pub(crate) fn for_name(name: &str) -> Option<Box<dyn Provider>> {
-    let n = name.trim().to_ascii_lowercase();
-    match n.as_str() {
-        "" | "openai" | "openai-compatible" | "compatible" | "deepseek" | "moonshot" | "kimi"
-        | "qwen" | "dashscope" | "zhipu" | "glm" | "openrouter" | "ollama" | "vllm"
-        | "lmstudio" | "xai" | "groq" | "together" | "fireworks" | "siliconflow" => {
+/// 已知供应商名（用于「未知供应商」提示；不是白名单，写别的也能跑）。
+pub fn known_vendor(vendor: &str) -> bool {
+    matches!(
+        vendor.trim().to_ascii_lowercase().as_str(),
+        "" | "openai"
+            | "openai-compatible"
+            | "compatible"
+            | "deepseek"
+            | "moonshot"
+            | "kimi"
+            | "qwen"
+            | "dashscope"
+            | "zhipu"
+            | "glm"
+            | "openrouter"
+            | "ollama"
+            | "vllm"
+            | "lmstudio"
+            | "xai"
+            | "groq"
+            | "together"
+            | "fireworks"
+            | "siliconflow"
+            | "anthropic"
+            | "claude"
+            | "gemini"
+            | "google"
+            | "vertex"
+            | "responses"
+            | "openai-responses"
+            | "oai-responses"
+            | "responses-api"
+    )
+}
+
+/// 供应商名 → 默认协议（`[llm].protocol` 留空时用）。
+///
+/// 只对「协议明显不同」的三家特判；其余供应商（DeepSeek / 通义 / Ollama / 自建网关…）
+/// 一律按 Chat Completions 处理——这与供应商名写得对不对无关。
+pub fn vendor_default_protocol(vendor: &str) -> &'static str {
+    match vendor.trim().to_ascii_lowercase().as_str() {
+        "responses" | "openai-responses" | "oai-responses" | "responses-api" => "responses",
+        "anthropic" | "claude" => "anthropic",
+        "gemini" | "google" | "vertex" => "gemini",
+        _ => DEFAULT_PROTOCOL,
+    }
+}
+
+/// 按协议名取适配器；别名已归一（大小写不敏感）。空串 = chat。
+pub(crate) fn for_protocol(name: &str) -> Option<Box<dyn Provider>> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "" | "chat" | "openai" | "openai-chat" | "completions" | "chat-completions" => {
             Some(Box::new(openai::OpenAi))
         }
         "responses" | "openai-responses" | "oai-responses" | "responses-api" => {
             Some(Box::new(responses::Responses))
         }
-        "anthropic" | "claude" => Some(Box::new(anthropic::Anthropic)),
-        "gemini" | "google" | "vertex" => Some(Box::new(gemini::Gemini)),
+        "anthropic" | "messages" | "claude" => Some(Box::new(anthropic::Anthropic)),
+        "gemini" | "generatecontent" | "google" | "vertex" => Some(Box::new(gemini::Gemini)),
         _ => None,
     }
 }
 
-/// 取适配器；未知名字给可操作的报错（列出可选值）。空串 = 默认供应商。
-pub(crate) fn resolve(name: &str) -> AppResult<Box<dyn Provider>> {
-    for_name(name).ok_or_else(|| {
+/// 选定适配器：`protocol` 非空以它为准，留空则按供应商推断。
+pub(crate) fn resolve(provider: &str, protocol: &str) -> AppResult<Box<dyn Provider>> {
+    let proto = if protocol.trim().is_empty() {
+        vendor_default_protocol(provider)
+    } else {
+        protocol.trim()
+    };
+    for_protocol(proto).ok_or_else(|| {
         AppError::ParamError(format!(
-            "[llm].provider 不认识：{name}（可选 {}）",
-            NAMES.join(" / ")
+            "[llm].protocol 不认识：{proto}（可选 {}）",
+            PROTOCOLS.join(" / ")
         ))
     })
 }
@@ -221,14 +281,28 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn aliases_map_to_expected_families() {
-        assert_eq!(for_name("DeepSeek").unwrap().name(), "openai");
-        assert_eq!(for_name("openai-compatible").unwrap().name(), "openai");
-        assert_eq!(for_name("Claude").unwrap().name(), "anthropic");
-        assert_eq!(for_name("gemini").unwrap().name(), "gemini");
-        assert_eq!(for_name("openai-responses").unwrap().name(), "responses");
-        assert_eq!(for_name("responses").unwrap().name(), "responses");
-        assert!(for_name("nope").is_none());
+    fn aliases_map_to_expected_protocols() {
+        assert_eq!(for_protocol("").unwrap().name(), "chat");
+        assert_eq!(for_protocol("chat").unwrap().name(), "chat");
+        assert_eq!(for_protocol("completions").unwrap().name(), "chat");
+        assert_eq!(for_protocol("Claude").unwrap().name(), "anthropic");
+        assert_eq!(for_protocol("gemini").unwrap().name(), "gemini");
+        assert_eq!(
+            for_protocol("openai-responses").unwrap().name(),
+            "responses"
+        );
+        assert!(for_protocol("nope").is_none());
+    }
+
+    #[test]
+    fn vendors_infer_a_default_protocol() {
+        // 供应商名与协议解耦：新供应商只要说 openai 兼容，就按 chat 走
+        assert_eq!(vendor_default_protocol("deepseek"), "chat");
+        assert_eq!(vendor_default_protocol("qwen"), "chat");
+        assert_eq!(vendor_default_protocol("some-new-vendor"), "chat");
+        assert_eq!(vendor_default_protocol("claude"), "anthropic");
+        assert_eq!(vendor_default_protocol("responses"), "responses");
+        assert!(known_vendor("deepseek") && !known_vendor("nobody"));
     }
 
     #[test]
@@ -266,10 +340,10 @@ mod tests {
 
     #[test]
     fn unknown_provider_lists_choices() {
-        let e = match resolve("bogus") {
+        let e = match resolve("openai", "bogus") {
             Ok(_) => panic!("bogus 不该解析成功"),
             Err(e) => e.to_string(),
         };
-        assert!(e.contains("openai / responses / anthropic / gemini"), "{e}");
+        assert!(e.contains("chat / responses / anthropic / gemini"), "{e}");
     }
 }

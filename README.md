@@ -272,29 +272,36 @@ requires:
 | `skill_save` 工具 | 模型自己写技能（`name` + `description` + `body` + `always`），落 `<skills>/<name>/SKILL.md`（原子写）。admin-only，走确认链 |
 | Dream 演化 | 对话里归纳出 `kind=skill` 的条目 → 追加进 `<skills>/learned/SKILL.md`（去重、每次 ≤5 条） |
 
-## 模型供应商（换一家只填一行）
+## 供应商与协议（两个字段，别混）
 
-`[llm].provider` 决定走哪套协议；业务代码（planner / 工具循环 / 记忆 / cron）完全不感知供应商。
+- `[llm].provider` = **供应商名**，自由文本（`openai` / `deepseek` / `qwen` / `anthropic` / `gemini` / 自建名…）。只用于显示与「推断默认协议」；写错不影响运行，未知名字按 chat 处理。
+- `[llm].protocol` = **线协议**，决定请求体和响应长什么样：`chat`（OpenAI Chat Completions）/ `responses` / `anthropic` / `gemini`。留空 = 按 `provider` 推断。
 
-| provider | 协议 | 端点 | 鉴权 | 图片 | json_mode | 工具 |
-| --- | --- | --- | --- | --- | --- | --- |
-| `openai`（默认） | OpenAI Chat Completions | `{api_base}/chat/completions` | `Authorization: Bearer` | ✅ | ✅ `response_format` | ✅ |
-| `responses` | OpenAI Responses | `{api_base\|官方}/responses` | `Authorization: Bearer` | ✅ `input_image` | ✅ `text.format` | ✅ `function_call` + `function_call_output` |
-| `anthropic` | Claude Messages | `{api_base\|官方}/messages` | `x-api-key` + `anthropic-version` | ✅ | ⚠️ 走 system 指令 | ✅ `input_schema` |
-| `gemini` | Google generateContent | `{api_base\|官方}/models/{model}:generateContent` | `x-goog-api-key` | ✅ `inlineData` | ✅ `responseMimeType` | ✅ `functionDeclarations` |
-
-`openai` 一个适配器覆盖 DeepSeek / Moonshot / 智谱 / 通义 / OpenRouter / Ollama / vLLM / LM Studio / xAI / Groq / Together / Fireworks / SiliconFlow——写别名（如 `provider = "deepseek"`）会归一成 `openai`。
+所以「另一家供应商但也支持 Responses」= 直接写供应商名 + `protocol = "responses"`，**不需要写新适配器**：
 
 ```toml
 [llm]
-provider = "anthropic"        # 留空或 "openai" = OpenAI 兼容族
-api_base = ""                 # responses/anthropic/gemini 留空即官方地址；openai 族必填
-api_key  = "${ANTHROPIC_API_KEY}"
-api_version = ""              # 仅 anthropic：留空 = 2023-06-01
-model = "claude-sonnet-4-6"
+provider = "my-vendor"        # 供应商名，随便写，只当标签
+protocol = "responses"        # 关键：走 Responses 协议
+api_base = "https://my-vendor.example.com/v1"
+api_key  = "${MY_VENDOR_KEY}"
+model    = "my-model"
 ```
 
-新增一家供应商：在 `src/llm/provider/` 加一个文件，实现 `Provider`（`name` / `caps` / `prepare` / `parse`），在 `mod.rs` 的 `NAMES` 与 `for_name` 各加一行，其余不动。
+同理，某家只提供 Anthropic Messages 形态（不是 OpenAI 兼容），写 `protocol = "anthropic"` 即可；`api_version` 管 `anthropic-version` 头。
+
+| protocol | 端点 | 鉴权 | 图片 | json_mode | 工具 | 默认 api_base |
+| --- | --- | --- | --- | --- | --- | --- |
+| `chat`（默认） | `{api_base}/chat/completions` | `Authorization: Bearer` | ✅ | ✅ `response_format` | ✅ | 无（必填，填网关地址） |
+| `responses` | `{api_base\|官方}/responses` | `Authorization: Bearer` | ✅ `input_image` | ✅ `text.format` | ✅ `function_call` + `function_call_output` | `https://api.openai.com/v1` |
+| `anthropic` | `{api_base\|官方}/messages` | `x-api-key` + `anthropic-version` | ✅ base64 块 | ⚠️ 走 system 指令 | ✅ `input_schema` | `https://api.anthropic.com/v1` |
+| `gemini` | `{api_base\|官方}/models/{model}:generateContent` | `x-goog-api-key` | ✅ `inlineData` | ✅ `responseMimeType` | ✅ `functionDeclarations` | `https://generativelanguage.googleapis.com/v1beta` |
+
+协议与供应商的对应关系（`protocol` 留空时的推断规则）：`anthropic`/`claude` → `anthropic`；`gemini`/`google`/`vertex` → `gemini`；`responses`/`openai-responses` → `responses`；**其余全部 → `chat`**（DeepSeek / Moonshot / 智谱 / 通义 / OpenRouter / Ollama / vLLM / LM Studio / xAI / Groq / Together / Fireworks / SiliconFlow 都是这个口径）。
+
+`chat` 协议的别名：`openai` / `chat-completions` / `completions` / `openai-chat`。`protocol` 留空与写 `chat` 等价。
+
+新增一种**协议**才需要动代码：在 `src/llm/provider/` 加一个文件实现 `Provider`（`name` / `caps` / `default_base` / `prepare` / `parse`），在 `mod.rs` 的 `PROTOCOLS` 与 `for_protocol` 各加一行。新增一家**供应商**只填配置。
 
 ## 直答工具预算（max_direct_tool_rounds）
 

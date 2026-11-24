@@ -410,8 +410,9 @@ fn config_cmd(action: ConfigAct, config: &str) {
                     }
                 }
                 println!(
-                    "   LLM: {} @ {} / {}    QQ: {}    DB: {}",
+                    "   LLM: {}({}) @ {} / {}    QQ: {}    DB: {}",
                     cfg.llm.provider,
+                    minibot::config::resolved_protocol(&cfg.llm),
                     if cfg.llm.api_base.is_empty() {
                         "（供应商默认地址）"
                     } else {

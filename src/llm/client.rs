@@ -62,7 +62,8 @@ struct RouterState {
 
 pub struct LlmClient {
     http: Client,
-    /// 供应商适配器（openai / anthropic / gemini …），由 [llm].provider 决定
+    /// 协议适配器（chat / responses / anthropic / gemini），由
+    /// `[llm].protocol` 决定，留空则按 `[llm].provider` 推断
     provider: Box<dyn crate::llm::provider::Provider>,
     cfg: LlmCfg,
     router: Mutex<RouterState>,
@@ -204,12 +205,12 @@ impl LlmClient {
                 Err(e) => tracing::warn!(proxy = %cfg.proxy, "代理地址无效（{e}），直连"),
             }
         }
-        let provider = match provider::resolve(&cfg.provider) {
+        let provider = match provider::resolve(&cfg.provider, &cfg.protocol) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(
-                    provider = %cfg.provider, err = %e,
-                    "供应商名无效，回落 openai 兼容族（请修 [llm].provider）"
+                    provider = %cfg.provider, protocol = %cfg.protocol, err = %e,
+                    "协议名无效，回落 chat（请修 [llm].protocol）"
                 );
                 Box::new(provider::openai::OpenAi)
             }

@@ -95,9 +95,14 @@ pub struct LlmCfg {
     pub api_base: String,
     #[serde(default)]
     pub api_key: String,
-    /// 供应商适配器：openai（OpenAI 兼容族，默认）/ anthropic / gemini
+    /// 供应商名（自由文本）：openai / deepseek / qwen / anthropic / gemini …
+    /// 只用于显示与「推断默认协议」，写错也不影响运行（未知名字按 chat 处理）。
     #[serde(default = "d_provider")]
     pub provider: String,
+    /// 线协议：chat（OpenAI Chat Completions）/ responses / anthropic / gemini。
+    /// 留空 = 按 provider 推断（anthropic/gemini/responses 三家特判，其余 chat）。
+    #[serde(default)]
+    pub protocol: String,
     /// Anthropic `anthropic-version` 头；留空用内置默认（2023-06-01）
     #[serde(default)]
     pub api_version: String,
@@ -125,12 +130,28 @@ pub struct LlmCfg {
     #[serde(default = "d_max_prompt_chars")]
     pub max_prompt_chars: usize,
 }
+/// 实际生效的协议名（`[llm].protocol` 留空时按供应商推断）。
+pub fn resolved_protocol(cfg: &LlmCfg) -> &'static str {
+    if cfg.protocol.trim().is_empty() {
+        crate::llm::provider::vendor_default_protocol(&cfg.provider)
+    } else {
+        // 显式配置：与 PROTOCOLS 里同名的那一项（未知值原样返回其静态占位）
+        let p = cfg.protocol.trim().to_ascii_lowercase();
+        crate::llm::provider::PROTOCOLS
+            .iter()
+            .find(|c| **c == p)
+            .copied()
+            .unwrap_or("chat")
+    }
+}
+
 impl Default for LlmCfg {
     fn default() -> Self {
         Self {
             api_base: String::new(),
             api_key: String::new(),
             provider: d_provider(),
+            protocol: String::new(),
             api_version: String::new(),
             model: d_model(),
             small_model: d_small_model(),
@@ -787,6 +808,7 @@ fn apply_env_overrides(cfg: &mut Config, issues: &mut Vec<ConfigIssue>) {
     set_str(&mut cfg.llm.api_base, "MINIBOT_LLM_API_BASE");
     set_str(&mut cfg.llm.api_key, "MINIBOT_LLM_API_KEY");
     set_str(&mut cfg.llm.provider, "MINIBOT_LLM_PROVIDER");
+    set_str(&mut cfg.llm.protocol, "MINIBOT_LLM_PROTOCOL");
     set_str(&mut cfg.llm.api_version, "MINIBOT_LLM_API_VERSION");
     set_str(&mut cfg.llm.model, "MINIBOT_LLM_MODEL");
     set_str(&mut cfg.llm.small_model, "MINIBOT_LLM_SMALL_MODEL");
@@ -979,25 +1001,40 @@ impl Config {
             ));
         }
 
-        // LLM：运行必需
-        let family = crate::llm::provider::for_name(&self.llm.provider);
+        // LLM：运行必需。协议是硬约束（决定请求/响应形态），供应商名只是标签。
+        let protocol = if self.llm.protocol.trim().is_empty() {
+            crate::llm::provider::vendor_default_protocol(&self.llm.provider)
+        } else {
+            self.llm.protocol.trim()
+        };
+        let family = crate::llm::provider::for_protocol(protocol);
         if family.is_none() {
             issues.push(ConfigIssue::error(
-                "llm.provider",
+                "llm.protocol",
                 format!(
                     "不认识：{}（可选 {}）",
-                    self.llm.provider,
-                    crate::llm::provider::NAMES.join(" / ")
+                    protocol,
+                    crate::llm::provider::PROTOCOLS.join(" / ")
+                ),
+            ));
+        } else if self.llm.protocol.trim().is_empty()
+            && !crate::llm::provider::known_vendor(&self.llm.provider)
+        {
+            issues.push(ConfigIssue::warn(
+                "llm.provider",
+                format!(
+                    "未知供应商 {}，按 {} 协议处理（协议不同的供应商请显式写 [llm].protocol）",
+                    self.llm.provider, protocol
                 ),
             ));
         }
-        // 有官方默认端点的供应商（responses / anthropic / gemini）可留空 api_base
+        // 有官方默认端点的协议（responses / anthropic / gemini）可留空 api_base
         let needs_base = family.map(|p| p.default_base().is_none()).unwrap_or(true);
         if self.llm.api_base.trim().is_empty() {
             if needs_base {
                 issues.push(ConfigIssue::error(
                     "llm.api_base",
-                    "为空；该供应商无默认端点，必须给地址（openai 兼容族填 https://api.deepseek.com/v1）；provider = \"responses\" / \"anthropic\" / \"gemini\" 可留空",
+                    "为空；该协议无默认端点，必须给地址（如 https://api.deepseek.com/v1）；[llm].protocol = \"responses\" / \"anthropic\" / \"gemini\" 可留空",
                 ));
             }
         } else if !(self.llm.api_base.starts_with("http://")

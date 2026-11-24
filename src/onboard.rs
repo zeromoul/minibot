@@ -243,8 +243,11 @@ pub async fn run(path: &Path, force: bool) -> AppResult<()> {
     // ── 汇总 + 校验 + 落盘 ────────────────────────────────────────────────
     println!("--- 汇总 ---");
     println!(
-        "  LLM:     {} @ {} / {}",
-        cfg.llm.provider, cfg.llm.api_base, cfg.llm.model
+        "  LLM:     {}({}) @ {} / {}",
+        cfg.llm.provider,
+        crate::config::resolved_protocol(&cfg.llm),
+        cfg.llm.api_base,
+        cfg.llm.model
     );
     println!(
         "  API Key: {}",

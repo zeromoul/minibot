@@ -15,7 +15,7 @@ pub struct OpenAi;
 
 impl Provider for OpenAi {
     fn name(&self) -> &'static str {
-        "openai"
+        "chat"
     }
 
     fn caps(&self) -> Caps {

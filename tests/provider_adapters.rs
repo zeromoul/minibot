@@ -112,8 +112,13 @@ fn spawn_mock() -> (String, Captured) {
 }
 
 fn client(provider: &str, base: &str) -> LlmClient {
+    client_with(provider, "", base)
+}
+
+fn client_with(provider: &str, protocol: &str, base: &str) -> LlmClient {
     let cfg = LlmCfg {
         provider: provider.into(),
+        protocol: protocol.into(),
         api_base: base.to_string(),
         api_key: "test-key".into(),
         model: "mock-model".into(),
@@ -242,9 +247,19 @@ async fn tool_request_round_trips_through_anthropic() {
     assert!(out.tool_calls.is_empty(), "mock 没给 tool_use 块");
 }
 
+#[tokio::test]
+async fn third_party_vendor_can_speak_the_responses_protocol() {
+    // 关键场景：供应商名是自家的，但它对外提供 Responses 协议
+    let (base, cap) = spawn_mock();
+    let got = ask(&client_with("my-vendor", "responses", &base), "my-vendor").await;
+    assert_eq!(got, "Responses 说：收到");
+    let req = cap.lock().unwrap().last().unwrap().clone();
+    assert!(req.contains("POST /v1/responses"), "{req}");
+}
+
 #[test]
-fn unknown_provider_falls_back_to_openai_without_panicking() {
-    // 配置校验会把非法 provider 报成 error；运行期不 panic，回落兼容族
+fn unknown_vendor_still_runs_on_the_default_chat_protocol() {
+    // 供应商名只是标签：不认识也不影响运行，按 chat（OpenAI 兼容）发请求
     let c = client("no-such-provider", "http://127.0.0.1:1/v1");
     assert!(c.available());
 }
