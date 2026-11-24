@@ -8,3 +8,5 @@ pub use api::{QqApi, SendMsg};
 pub use bind::BindCredentials;
 pub use gateway::{Gateway, QqEvent};
 pub use token::TokenManager;
+pub mod media;
+pub mod send;

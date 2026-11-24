@@ -803,7 +803,7 @@ pub async fn register_all(reg: &mut Registry, d: &BuiltinDeps) -> AppResult<()> 
                     "缺少会话上下文（conv_id 注入失败）".into(),
                 ));
             }
-            crate::runtime::send_media(&api, &conv, "", &path).await?;
+            crate::qq::media::send_media(&api, &conv, "", &path).await?;
             Ok(json!({"sent": true, "path": path}))
         }
     );

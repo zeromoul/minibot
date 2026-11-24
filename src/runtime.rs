@@ -27,7 +27,7 @@ use crate::guard::Verdict;
 use crate::hotcfg::HotCfg;
 use crate::llm::client::{LlmClient, RouteKind};
 use crate::planner::{LlmBridge, Planner, TerminationReason, ToolCtx, ToolExecutor};
-use crate::qq::api::{MediaSrc, QqApi, SendMsg};
+use crate::qq::api::QqApi;
 use crate::qq::gateway::QqEvent;
 use crate::store::db::Db;
 use crate::tools;
@@ -398,7 +398,15 @@ impl Runtime {
                             {"buttons": grant_buttons}
                         ]}
                     });
-                    let _ = send_with_keyboard(&api, &conv, &msg_id, &text, true, Some(&kb)).await;
+                    let _ = crate::qq::send::send_with_keyboard(
+                        &api,
+                        &conv,
+                        &msg_id,
+                        &text,
+                        true,
+                        Some(&kb),
+                    )
+                    .await;
                 })
             })
         };
@@ -567,7 +575,14 @@ impl Runtime {
                 }
             }
             // 统一落盘（图片也存副本），LLM 可用 read_file 等工具二次处理
-            if let Some(note) = self.save_attachment(url, filename).await {
+            if let Some(note) = crate::qq::media::save_attachment(
+                &self.api,
+                &self.cfg().qq.media_dir,
+                url,
+                filename,
+            )
+            .await
+            {
                 file_notes.push(note);
             }
         }
@@ -1285,67 +1300,6 @@ impl Runtime {
     }
 
     /// 入站附件落盘（nanobot media_dir 同款）：SSRF 校验 + 文件名净化 + 扩展名嗅探。
-    /// 返回给 LLM 的说明行（"- {name}\n  saved: {path}"），失败返回 None。
-    async fn save_attachment(&self, url: &str, filename: &str) -> Option<String> {
-        const MAX_BYTES: u64 = 50 * 1024 * 1024;
-        if !matches!(crate::guard::Guard::check_http_url(url), Verdict::Allow) {
-            warn!(url = %crate::logging::truncate(url, 120), "附件 URL 未通过 SSRF 校验（跳过）");
-            return None;
-        }
-        let (bytes, ctype) = match self.api.download_file(url, MAX_BYTES).await {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(url = %crate::logging::truncate(url, 120), %e, "附件下载失败（跳过）");
-                return None;
-            }
-        };
-        let safe = sanitize_filename(filename);
-        let ts = Db::now_ms();
-        let ext = {
-            let from_name = std::path::Path::new(&safe)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| format!(".{e}"));
-            from_name.unwrap_or_else(|| ext_from_url_ctype(url, &ctype))
-        };
-        let name = if safe.is_empty() {
-            format!("qq_file_{ts}{ext}")
-        } else if std::path::Path::new(&safe).extension().is_some() {
-            safe.clone()
-        } else {
-            format!("{safe}{ext}")
-        };
-        let media_dir = self.cfg().qq.media_dir.clone();
-        let dir = std::path::Path::new(&media_dir);
-        if std::fs::create_dir_all(dir).is_err() {
-            warn!("附件目录创建失败: {media_dir}");
-            return None;
-        }
-        let mut target = dir.join(&name);
-        if target.exists() {
-            target = dir.join(format!(
-                "{}_{}{}",
-                ts,
-                name.rsplit_once('.').map_or(name.as_str(), |(a, _)| a),
-                ext
-            ));
-        }
-        match std::fs::write(&target, &bytes) {
-            Ok(_) => {
-                info!(path = %target.display(), bytes = bytes.len(), "附件已保存");
-                Some(format!(
-                    "{}\n  saved: {}",
-                    if safe.is_empty() { name.clone() } else { safe },
-                    target.display()
-                ))
-            }
-            Err(e) => {
-                warn!(%e, "附件写盘失败");
-                None
-            }
-        }
-    }
-
     /// 互动事件：PUT /interactions/{id} 回应（type=11 按钮回调 / 12 快捷菜单必须回应，
     /// 否则客户端一直 loading；同一 interaction_id 只能回应一次）。
     /// 按钮回调数据（resolved.button_data）作为一条用户消息进入既有文本流水线——
@@ -1416,9 +1370,9 @@ impl Runtime {
     /// 发送回复（nanobot 同款协议）：LLM 输出 JSON {"text":..., "media":["路径|链接",...]}。
     /// 媒体先发（msg_type=7 富媒体），文本后发；非 JSON 输出整体按纯文本兜底。
     async fn reply(&self, conv_id: &str, msg_id: &str, seg: &str) -> AppResult<()> {
-        let (text, media) = parse_reply_json(seg);
+        let (text, media) = crate::llm::reply::parse_reply_json(seg);
         for src in &media {
-            if let Err(e) = send_media(&self.api, conv_id, msg_id, src).await {
+            if let Err(e) = crate::qq::media::send_media(&self.api, conv_id, msg_id, src).await {
                 warn!("媒体发送失败({src}): {e}");
                 self.send_text(conv_id, msg_id, &format!("（附件发送失败：{e}）"))
                     .await?;
@@ -1485,8 +1439,8 @@ impl Runtime {
             }
         }
         for attempt in 0..2 {
-            let use_md = markdown_enabled(&self.cfg());
-            match send_once(&self.api, conv_id, msg_id, seg, use_md).await {
+            let use_md = crate::qq::send::markdown_enabled(&self.cfg());
+            match crate::qq::send::send_once(&self.api, conv_id, msg_id, seg, use_md).await {
                 Ok(_) => return Ok(()),
                 Err(e) if attempt == 0 => {
                     warn!("发送失败（{e}），500ms 后重试一次");
@@ -1621,205 +1575,6 @@ mod confirm_gate_tests {
         assert!(needs_confirm_for(Some(SideEffect::Write), false));
         assert!(!needs_confirm_for(Some(SideEffect::Write), true));
     }
-}
-
-/// `[qq] msg_format` 是否要求 markdown 消息（`msg_type=2`，正文放 markdown.content）。
-fn markdown_enabled(cfg: &crate::config::Config) -> bool {
-    cfg.qq.msg_format.eq_ignore_ascii_case("markdown")
-}
-
-/// 全局发送序号：QQ 按 msg_id+msg_seq 去重，所有发送统一递增避免撞号。
-static SEND_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// 单次发送（无重试）：reply 的重试层与 confirm 提示共用。
-async fn send_once(
-    api: &QqApi,
-    conv_id: &str,
-    msg_id: &str,
-    seg: &str,
-    use_markdown: bool,
-) -> AppResult<()> {
-    send_with_keyboard(api, conv_id, msg_id, seg, use_markdown, None).await
-}
-
-/// 带可选 keyboard 的单次发送（确认卡片用；无 keyboard 时退化为纯文本）。
-async fn send_with_keyboard(
-    api: &QqApi,
-    conv_id: &str,
-    msg_id: &str,
-    seg: &str,
-    use_markdown: bool,
-    keyboard: Option<&serde_json::Value>,
-) -> AppResult<()> {
-    use std::sync::atomic::Ordering;
-    let passive = !msg_id.is_empty();
-    let seq = SEND_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    // nanobot 同款：markdown 开关是部署者配置（[qq] msg_format），模型无感；
-    // msg_type=2 时正文放 markdown.content，content 必须为空。
-    let msg = if use_markdown {
-        SendMsg {
-            msg_type: 2,
-            content: None,
-            markdown: Some(serde_json::json!({"content": seg})),
-            msg_id: passive.then(|| msg_id.to_string()),
-            msg_seq: Some(seq),
-            media: None,
-            keyboard: keyboard.cloned(),
-        }
-    } else {
-        SendMsg {
-            msg_type: 0,
-            content: Some(seg.to_string()),
-            msg_id: passive.then(|| msg_id.to_string()),
-            msg_seq: Some(seq),
-            media: None,
-            markdown: None,
-            keyboard: keyboard.cloned(),
-        }
-    };
-    let res = if let Some(target) = conv_id.strip_prefix("group:") {
-        api.send_group(target, &msg).await
-    } else if let Some(target) = conv_id.strip_prefix("c2c:") {
-        api.send_c2c(target, &msg).await
-    } else {
-        return Err(AppError::Config(format!("未知会话前缀: {conv_id}")));
-    };
-    res.map(|_| ())
-        .map_err(|e| AppError::QqApi(format!("发送失败: {e}")))
-}
-
-/// 解析 LLM 回复（nanobot 同款协议）：JSON {"text":..., "media":[...]}；
-/// 容忍 ```json 围栏；非 JSON 输出整体按纯文本兜底。
-fn parse_reply_json(seg: &str) -> (String, Vec<String>) {
-    let t = seg.trim();
-    let body = t.strip_prefix("```").map_or(t, |x| {
-        let x = x.trim_start_matches("json").trim_start();
-        x.strip_suffix("```").unwrap_or(x).trim()
-    });
-    if let Ok(v) = serde_json::from_str::<Value>(body)
-        && let Some(text) = v.get("text").and_then(Value::as_str)
-    {
-        let media = v
-            .get("media")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|m| m.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        return (text.to_string(), media);
-    }
-    (seg.to_string(), Vec::new())
-}
-
-/// 按扩展名嗅探 QQ 素材 file_type：1 图片 / 2 视频 / 3 语音 / 4 其他文件。
-fn sniff_file_type(src: &str) -> u32 {
-    let lower = src.to_ascii_lowercase();
-    if ["jpg", "jpeg", "png", "bmp", "webp"]
-        .iter()
-        .any(|e| lower.ends_with(e))
-    {
-        1
-    } else if ["mp4", "mov", "mkv"].iter().any(|e| lower.ends_with(e)) {
-        2
-    } else if lower.ends_with(".silk") {
-        3
-    } else {
-        4
-    }
-}
-
-/// 附件文件名净化（nanobot 同款语义）：仅保留字母数字 . - _ ( ) [ ] 与中日文字符。
-fn sanitize_filename(name: &str) -> String {
-    name.chars()
-        .filter(|c| c.is_alphanumeric() || "._-()[]（）【】 ".contains(*c))
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
-
-/// 从 URL 路径或 content-type 嗅探扩展名（无后缀时兜底 .bin）。
-fn ext_from_url_ctype(url: &str, ctype: &str) -> String {
-    let from_url = url
-        .split(['?', '#'])
-        .next()
-        .and_then(|p| p.rsplit('/').next())
-        .and_then(|f| f.rsplit_once('.'))
-        .map(|(_, e)| format!(".{}", e.to_ascii_lowercase()))
-        .filter(|e| e.len() <= 6 && e[1..].chars().all(|c| c.is_ascii_alphanumeric()));
-    from_url.unwrap_or_else(|| {
-        let c = ctype.to_lowercase();
-        if c.contains("png") {
-            ".png".into()
-        } else if c.contains("jpeg") || c.contains("jpg") {
-            ".jpg".into()
-        } else if c.contains("gif") {
-            ".gif".into()
-        } else if c.contains("webp") {
-            ".webp".into()
-        } else if c.contains("pdf") {
-            ".pdf".into()
-        } else if c.contains("mp4") {
-            ".mp4".into()
-        } else {
-            ".bin".into()
-        }
-    })
-}
-
-/// 媒体发送：url 走服务端代下载，路径走本地直传/分片，上传后 msg_type=7 发出。
-/// pub(crate)：`send_file` 工具（builtin.rs）复用同一条上传链路。
-pub(crate) async fn send_media(
-    api: &QqApi,
-    conv_id: &str,
-    msg_id: &str,
-    src: &str,
-) -> AppResult<()> {
-    use std::sync::atomic::Ordering;
-    let (target, is_group) = if let Some(t) = conv_id.strip_prefix("group:") {
-        (t, true)
-    } else if let Some(t) = conv_id.strip_prefix("c2c:") {
-        (t, false)
-    } else {
-        return Err(AppError::Config(format!("未知会话前缀: {conv_id}")));
-    };
-    let media_src = if src.starts_with("http://") || src.starts_with("https://") {
-        MediaSrc::Url(src.to_string())
-    } else {
-        if !std::path::Path::new(src).exists() {
-            return Err(AppError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("文件不存在: {src}"),
-            )));
-        }
-        MediaSrc::Path(std::path::PathBuf::from(src))
-    };
-    let file_type = sniff_file_type(src);
-    let fi = if is_group {
-        api.upload_group_file(target, file_type, media_src).await
-    } else {
-        api.upload_user_file(target, file_type, media_src).await
-    }
-    .map_err(|e| AppError::QqApi(format!("上传失败: {e}")))?;
-    let passive = !msg_id.is_empty();
-    let seq = SEND_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    let msg = SendMsg {
-        msg_type: 7,
-        content: None,
-        msg_id: passive.then(|| msg_id.to_string()),
-        msg_seq: Some(seq),
-        media: Some(json!({"file_info": fi})),
-        markdown: None,
-        keyboard: None,
-    };
-    let res = if is_group {
-        api.send_group(target, &msg).await
-    } else {
-        api.send_c2c(target, &msg).await
-    };
-    res.map(|_| ())
-        .map_err(|e| AppError::QqApi(format!("发送失败: {e}")))
 }
 
 /// 把 dispatch 的成功 envelope 压成给用户看的简短文本。
@@ -2172,72 +1927,6 @@ impl Runtime {
             }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod reply_json_tests {
-    use super::*;
-
-    #[test]
-    fn plain_text_fallback() {
-        let (t, m) = parse_reply_json("你好呀");
-        assert_eq!(t, "你好呀");
-        assert!(m.is_empty());
-    }
-
-    #[test]
-    fn json_with_media() {
-        let s = r#"{"text":"报告在这","media":["sandbox/报告.pdf","https://x/a.png"]}"#;
-        let (t, m) = parse_reply_json(s);
-        assert_eq!(t, "报告在这");
-        assert_eq!(
-            m,
-            vec![
-                "sandbox/报告.pdf".to_string(),
-                "https://x/a.png".to_string()
-            ]
-        );
-    }
-
-    #[test]
-    fn json_fence_tolerated() {
-        let (t, m) = parse_reply_json("```json\n{\"text\":\"ok\",\"media\":[]}\n```");
-        assert_eq!(t, "ok");
-        assert!(m.is_empty());
-    }
-
-    #[test]
-    fn malformed_json_is_literal_text() {
-        let s = "{\"text\":\"断掉的";
-        let (t, m) = parse_reply_json(s);
-        assert_eq!(t, s);
-        assert!(m.is_empty());
-    }
-
-    #[test]
-    fn sniff_file_types() {
-        assert_eq!(sniff_file_type("a.PNG"), 1);
-        assert_eq!(sniff_file_type("b.mp4"), 2);
-        assert_eq!(sniff_file_type("c.silk"), 3);
-        assert_eq!(sniff_file_type("d.pdf"), 4);
-    }
-}
-
-#[cfg(test)]
-mod outbound_flag_tests {
-    use super::*;
-
-    /// `[qq] msg_format` 的判定是纯函数，所有出站文本共用它。
-    #[test]
-    fn markdown_flag_follows_config() {
-        let mut cfg = crate::config::Config::default();
-        cfg.qq.msg_format = "plain".into();
-        assert!(!markdown_enabled(&cfg));
-        cfg.qq.msg_format = "MarkDown".into();
-        assert!(markdown_enabled(&cfg), "大小写不敏感");
-        cfg.qq.msg_format = String::new();
-        assert!(!markdown_enabled(&cfg), "空值=纯文本");
     }
 }
 
