@@ -232,7 +232,8 @@ impl LlmClient {
     }
 
     pub fn available(&self) -> bool {
-        !self.cfg.api_base.is_empty() && !self.cfg.api_key.is_empty()
+        let has_endpoint = !self.cfg.api_base.is_empty() || self.provider.default_base().is_some();
+        has_endpoint && !self.cfg.api_key.is_empty()
     }
 
     /// 路由决策树（含 bad 冷却 + 成本 cap + 降级链）
@@ -423,7 +424,7 @@ impl LlmClient {
     ) -> AppResult<String> {
         if !self.available() {
             return Err(AppError::LlmHttp(
-                "LLM 未配置（api_base/api_key 为空）".into(),
+                "LLM 未配置：缺 api_key，或该供应商必须给 api_base".into(),
             ));
         }
         let tier = self.pick_tier(kind);

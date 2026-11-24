@@ -58,7 +58,19 @@ fn spawn_mock() -> (String, Captured) {
             let body = String::from_utf8_lossy(&body).to_string();
             sink.lock().unwrap().push(format!("{head}--BODY--{body}"));
 
-            let payload = if head.contains("/messages") {
+            let payload = if head.contains("/responses") {
+                // OpenAI Responses API 形态（output 条目数组）
+                serde_json::json!({
+                    "id": "resp_mock", "object": "response", "status": "completed",
+                    "model": "gpt-mock",
+                    "output": [
+                        {"type": "message", "role": "assistant",
+                         "content": [{"type": "output_text", "text": "Responses 说：收到"}]}
+                    ],
+                    "usage": {"input_tokens": 8, "output_tokens": 5}
+                })
+                .to_string()
+            } else if head.contains("/messages") {
                 // Claude Messages API 形态
                 serde_json::json!({
                     "id": "msg_mock", "type": "message", "role": "assistant",
@@ -185,6 +197,25 @@ async fn gemini_puts_model_in_url_and_uses_generation_config() {
     assert!(body.contains("\"systemInstruction\""), "{body}");
     assert!(body.contains("\"generationConfig\""), "{body}");
     assert!(body.contains("\"role\":\"user\""), "{body}");
+}
+
+#[tokio::test]
+async fn responses_api_uses_instructions_and_output_items() {
+    let (base, cap) = spawn_mock();
+    let got = ask(&client("responses", &base), "responses").await;
+    assert_eq!(got, "Responses 说：收到");
+    let req = cap.lock().unwrap().last().unwrap().clone();
+    assert!(req.contains("POST /v1/responses"), "{req}");
+    assert!(
+        req.to_lowercase()
+            .contains("authorization: bearer test-key"),
+        "{req}"
+    );
+    let body = req.split("--BODY--").nth(1).unwrap();
+    assert!(body.contains("\"instructions\":\"你是助手\""), "{body}");
+    assert!(body.contains("\"max_output_tokens\""), "{body}");
+    assert!(!body.contains("\"messages\""), "{body}");
+    assert!(!body.contains("\"temperature\""), "推理模型会 400：{body}");
 }
 
 #[tokio::test]

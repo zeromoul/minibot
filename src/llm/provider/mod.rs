@@ -14,6 +14,7 @@ use crate::llm::client::ChatResp;
 pub mod anthropic;
 pub mod gemini;
 pub mod openai;
+pub mod responses;
 
 /// 未配置 `[llm].provider` 时的默认供应商（OpenAI 兼容族，覆盖 DeepSeek / Moonshot /
 /// 智谱 / 通义 / OpenRouter / Ollama / vLLM / LM Studio 等绝大多数网关）。
@@ -56,14 +57,19 @@ pub(crate) trait Provider: Send + Sync {
     /// 供应商标识（配置里写的就是它）。
     fn name(&self) -> &'static str;
     fn caps(&self) -> Caps;
-    /// 构造出站请求。`cfg.api_base` 为空时实现方应回落到该供应商的官方默认地址。
+    /// 该供应商的官方默认端点（None = 必须由 `[llm].api_base` 显式指定，如 OpenAI 兼容族）。
+    /// `available()` 与 `config check` 都据此判断「api_base 留空是否可接受」。
+    fn default_base(&self) -> Option<&'static str> {
+        None
+    }
+    /// 构造出站请求。`cfg.api_base` 为空时实现方应回落到 `default_base()`。
     fn prepare(&self, cfg: &LlmCfg, req: &ChannelRequest) -> AppResult<Prepared>;
     /// 把供应商响应体解析成内部 `ChatResp`（choices[0] 必须存在，content 可为空串）。
     fn parse(&self, raw: &str) -> AppResult<ChatResp>;
 }
 
 /// 支持的供应商名（`config check` 与 CLI 提示共用）。
-pub const NAMES: &[&str] = &["openai", "anthropic", "gemini"];
+pub const NAMES: &[&str] = &["openai", "responses", "anthropic", "gemini"];
 
 /// 按名字取适配器；别名已在内部归一（大小写不敏感）。
 pub(crate) fn for_name(name: &str) -> Option<Box<dyn Provider>> {
@@ -73,6 +79,9 @@ pub(crate) fn for_name(name: &str) -> Option<Box<dyn Provider>> {
         | "qwen" | "dashscope" | "zhipu" | "glm" | "openrouter" | "ollama" | "vllm"
         | "lmstudio" | "xai" | "groq" | "together" | "fireworks" | "siliconflow" => {
             Some(Box::new(openai::OpenAi))
+        }
+        "responses" | "openai-responses" | "oai-responses" | "responses-api" => {
+            Some(Box::new(responses::Responses))
         }
         "anthropic" | "claude" => Some(Box::new(anthropic::Anthropic)),
         "gemini" | "google" | "vertex" => Some(Box::new(gemini::Gemini)),
@@ -217,6 +226,8 @@ mod tests {
         assert_eq!(for_name("openai-compatible").unwrap().name(), "openai");
         assert_eq!(for_name("Claude").unwrap().name(), "anthropic");
         assert_eq!(for_name("gemini").unwrap().name(), "gemini");
+        assert_eq!(for_name("openai-responses").unwrap().name(), "responses");
+        assert_eq!(for_name("responses").unwrap().name(), "responses");
         assert!(for_name("nope").is_none());
     }
 
@@ -259,6 +270,6 @@ mod tests {
             Ok(_) => panic!("bogus 不该解析成功"),
             Err(e) => e.to_string(),
         };
-        assert!(e.contains("openai / anthropic / gemini"), "{e}");
+        assert!(e.contains("openai / responses / anthropic / gemini"), "{e}");
     }
 }

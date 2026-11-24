@@ -279,6 +279,7 @@ requires:
 | provider | 协议 | 端点 | 鉴权 | 图片 | json_mode | 工具 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `openai`（默认） | OpenAI Chat Completions | `{api_base}/chat/completions` | `Authorization: Bearer` | ✅ | ✅ `response_format` | ✅ |
+| `responses` | OpenAI Responses | `{api_base\|官方}/responses` | `Authorization: Bearer` | ✅ `input_image` | ✅ `text.format` | ✅ `function_call` + `function_call_output` |
 | `anthropic` | Claude Messages | `{api_base\|官方}/messages` | `x-api-key` + `anthropic-version` | ✅ | ⚠️ 走 system 指令 | ✅ `input_schema` |
 | `gemini` | Google generateContent | `{api_base\|官方}/models/{model}:generateContent` | `x-goog-api-key` | ✅ `inlineData` | ✅ `responseMimeType` | ✅ `functionDeclarations` |
 
@@ -287,7 +288,7 @@ requires:
 ```toml
 [llm]
 provider = "anthropic"        # 留空或 "openai" = OpenAI 兼容族
-api_base = ""                 # anthropic/gemini 留空即官方地址；openai 族必填
+api_base = ""                 # responses/anthropic/gemini 留空即官方地址；openai 族必填
 api_key  = "${ANTHROPIC_API_KEY}"
 api_version = ""              # 仅 anthropic：留空 = 2023-06-01
 model = "claude-sonnet-4-6"

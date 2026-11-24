@@ -27,6 +27,10 @@ impl Provider for Gemini {
         "gemini"
     }
 
+    fn default_base(&self) -> Option<&'static str> {
+        Some(DEFAULT_BASE)
+    }
+
     fn caps(&self) -> Caps {
         Caps {
             images: true,

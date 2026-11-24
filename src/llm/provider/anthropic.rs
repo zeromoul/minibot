@@ -31,6 +31,10 @@ impl Provider for Anthropic {
         "anthropic"
     }
 
+    fn default_base(&self) -> Option<&'static str> {
+        Some(DEFAULT_BASE)
+    }
+
     fn caps(&self) -> Caps {
         Caps {
             images: true,

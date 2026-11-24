@@ -991,13 +991,13 @@ impl Config {
                 ),
             ));
         }
-        // 只有 OpenAI 兼容族必须显式给网关地址；anthropic / gemini 留空即官方默认地址
-        let needs_base = family.map(|p| p.name() == "openai").unwrap_or(true);
+        // 有官方默认端点的供应商（responses / anthropic / gemini）可留空 api_base
+        let needs_base = family.map(|p| p.default_base().is_none()).unwrap_or(true);
         if self.llm.api_base.trim().is_empty() {
             if needs_base {
                 issues.push(ConfigIssue::error(
                     "llm.api_base",
-                    "为空；openai 兼容族必须给网关地址（如 https://api.deepseek.com/v1），或改用 provider = \"anthropic\" / \"gemini\"",
+                    "为空；该供应商无默认端点，必须给地址（openai 兼容族填 https://api.deepseek.com/v1）；provider = \"responses\" / \"anthropic\" / \"gemini\" 可留空",
                 ));
             }
         } else if !(self.llm.api_base.starts_with("http://")
