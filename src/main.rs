@@ -674,7 +674,7 @@ async fn run_foreground(cfg_path: String) {
 
     // 5) 维护循环（孤儿任务回收 + 遗忘扫描）
     let sup = Supervisor::new(db.clone(), "supervisor");
-    tokio::spawn(minibot::runtime::maintenance_loop(
+    tokio::spawn(minibot::dream::maintenance_loop(
         db.clone(),
         hot.clone(),
         sup,
