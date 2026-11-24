@@ -129,6 +129,93 @@ pub fn vendor_default_protocol(vendor: &str) -> &'static str {
     }
 }
 
+/// 协议别名 → 规范名（`PROTOCOLS` 里的静态串）；不认识返回 None。
+pub fn canonical_protocol(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "" | "chat" | "openai" | "openai-chat" | "completions" | "chat-completions" => Some("chat"),
+        "responses" | "openai-responses" | "oai-responses" | "responses-api" => Some("responses"),
+        "anthropic" | "messages" | "claude" => Some("anthropic"),
+        "gemini" | "generatecontent" | "google" | "vertex" => Some("gemini"),
+        _ => None,
+    }
+}
+
+/// 每模型自动协议：推理模型（gpt-5 / gpt-6 / o1 / o3 / o4）在 OpenAI 系供应商上
+/// 优先走 Responses 协议——Chat Completions 对这类模型缺 reasoning 回放，
+/// 工具调用也更容易被拒。别家供应商模型名可能重名，故只对 OpenAI 系生效。
+pub fn model_preferred_protocol(vendor: &str, model: &str) -> Option<&'static str> {
+    let v = vendor.trim().to_ascii_lowercase();
+    let openai_family = matches!(
+        v.as_str(),
+        "" | "openai"
+            | "openai-compatible"
+            | "compatible"
+            | "responses"
+            | "openai-responses"
+            | "oai-responses"
+            | "responses-api"
+            | "openrouter"
+    );
+    if !openai_family {
+        return None;
+    }
+    let m = model.trim().to_ascii_lowercase();
+    // 段级匹配：OpenRouter 之类写 `openai/gpt-6`，只匹配首段会漏
+    let hit = ["gpt-5", "gpt-6", "o1", "o3", "o4"]
+        .iter()
+        .any(|p| m.split(['/', ':']).any(|seg| seg.starts_with(p)));
+    hit.then_some("responses")
+}
+
+/// 协议链：主协议 → `[llm].protocol_fallback` →（Responses 主协议时自动补 chat 兜底）。
+///
+/// 返回顺序即重试顺序；已去重、已剔除不认识的协议名。
+pub fn protocols_for(
+    vendor: &str,
+    protocol: &str,
+    fallback: &[String],
+    model: &str,
+) -> Vec<&'static str> {
+    let primary = if protocol.trim().is_empty() {
+        model_preferred_protocol(vendor, model).unwrap_or_else(|| vendor_default_protocol(vendor))
+    } else {
+        canonical_protocol(protocol).unwrap_or(DEFAULT_PROTOCOL)
+    };
+    let mut out: Vec<&'static str> = vec![primary];
+    for f in fallback {
+        if let Some(p) = canonical_protocol(f)
+            && !out.contains(&p)
+        {
+            out.push(p);
+        }
+    }
+    // OpenAI 系：Responses 失败时 Chat Completions 几乎总能接住（nanobot 的 allows_chat_fallback）
+    if primary == "responses" && !out.contains(&"chat") {
+        out.push("chat");
+    }
+    out
+}
+
+/// 按协议链造适配器（保证至少主协议一个；不认识的 fallback 已在 `protocols_for` 剔除）。
+pub(crate) fn resolve_chain(
+    vendor: &str,
+    protocol: &str,
+    fallback: &[String],
+    model: &str,
+) -> Vec<Box<dyn Provider>> {
+    let names = protocols_for(vendor, protocol, fallback, model);
+    let mut out: Vec<Box<dyn Provider>> = Vec::with_capacity(names.len());
+    for n in names {
+        if let Some(p) = for_protocol(n) {
+            out.push(p);
+        }
+    }
+    if out.is_empty() {
+        out.push(Box::new(openai::OpenAi));
+    }
+    out
+}
+
 /// 按协议名取适配器；别名已归一（大小写不敏感）。空串 = chat。
 pub(crate) fn for_protocol(name: &str) -> Option<Box<dyn Provider>> {
     match name.trim().to_ascii_lowercase().as_str() {
@@ -345,5 +432,55 @@ mod tests {
             Err(e) => e.to_string(),
         };
         assert!(e.contains("chat / responses / anthropic / gemini"), "{e}");
+    }
+
+    #[test]
+    fn reasoning_models_prefer_responses_on_openai_family() {
+        assert_eq!(
+            model_preferred_protocol("openai", "gpt-5"),
+            Some("responses")
+        );
+        assert_eq!(model_preferred_protocol("", "o3-mini"), Some("responses"));
+        assert_eq!(
+            model_preferred_protocol("openrouter", "openai/gpt-6"),
+            Some("responses")
+        );
+        assert_eq!(model_preferred_protocol("openai", "gpt-4o"), None);
+        // 别家供应商重名的模型不做推断
+        assert_eq!(model_preferred_protocol("deepseek", "o1-preview"), None);
+        assert_eq!(model_preferred_protocol("anthropic", "claude-o3"), None);
+    }
+
+    #[test]
+    fn protocol_chain_adds_fallbacks_deduped_and_automatic_chat() {
+        let fb = vec!["chat".to_string(), "bogus".to_string()];
+        assert_eq!(
+            protocols_for("my-vendor", "responses", &fb, "m1"),
+            vec!["responses", "chat"]
+        );
+        // 已有 chat 就不再重复追加
+        assert_eq!(
+            protocols_for("my-vendor", "responses", &["chat".into()], "m1"),
+            vec!["responses", "chat"]
+        );
+        // 显式主协议优先于模型推断
+        assert_eq!(protocols_for("openai", "chat", &[], "gpt-5"), vec!["chat"]);
+        // 留空主协议时按 model 推断
+        assert_eq!(
+            protocols_for("openai", "", &[], "gpt-5"),
+            vec!["responses", "chat"]
+        );
+        // 非 OpenAI 系不自动补 chat
+        assert_eq!(
+            protocols_for("anthropic", "", &[], "claude-sonnet-4"),
+            vec!["anthropic"]
+        );
+    }
+
+    #[test]
+    fn resolve_chain_always_returns_at_least_one_provider() {
+        let chain = resolve_chain("my-vendor", "responses", &["bogus".into()], "m");
+        let names: Vec<&str> = chain.iter().map(|p| p.name()).collect();
+        assert_eq!(names, vec!["responses", "chat"]);
     }
 }

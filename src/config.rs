@@ -100,9 +100,13 @@ pub struct LlmCfg {
     #[serde(default = "d_provider")]
     pub provider: String,
     /// 线协议：chat（OpenAI Chat Completions）/ responses / anthropic / gemini。
-    /// 留空 = 按 provider 推断（anthropic/gemini/responses 三家特判，其余 chat）。
+    /// 留空 = 按 provider + model 推断（推理模型走 responses，其余 chat）。
     #[serde(default)]
     pub protocol: String,
+    /// 主协议失败时依次尝试的备用协议（HTTP 400/404/405/415/422 视为「协议不匹配」）。
+    /// 例：["chat"]；留空 = 只用主协议（Responses 主协议会自动补 chat 兜底）。
+    #[serde(default)]
+    pub protocol_fallback: Vec<String>,
     /// Anthropic `anthropic-version` 头；留空用内置默认（2023-06-01）
     #[serde(default)]
     pub api_version: String,
@@ -133,7 +137,8 @@ pub struct LlmCfg {
 /// 实际生效的协议名（`[llm].protocol` 留空时按供应商推断）。
 pub fn resolved_protocol(cfg: &LlmCfg) -> &'static str {
     if cfg.protocol.trim().is_empty() {
-        crate::llm::provider::vendor_default_protocol(&cfg.provider)
+        crate::llm::provider::model_preferred_protocol(&cfg.provider, &cfg.model)
+            .unwrap_or_else(|| crate::llm::provider::vendor_default_protocol(&cfg.provider))
     } else {
         // 显式配置：与 PROTOCOLS 里同名的那一项（未知值原样返回其静态占位）
         let p = cfg.protocol.trim().to_ascii_lowercase();
@@ -152,6 +157,7 @@ impl Default for LlmCfg {
             api_key: String::new(),
             provider: d_provider(),
             protocol: String::new(),
+            protocol_fallback: Vec::new(),
             api_version: String::new(),
             model: d_model(),
             small_model: d_small_model(),
@@ -809,6 +815,10 @@ fn apply_env_overrides(cfg: &mut Config, issues: &mut Vec<ConfigIssue>) {
     set_str(&mut cfg.llm.api_key, "MINIBOT_LLM_API_KEY");
     set_str(&mut cfg.llm.provider, "MINIBOT_LLM_PROVIDER");
     set_str(&mut cfg.llm.protocol, "MINIBOT_LLM_PROTOCOL");
+    set_list(
+        &mut cfg.llm.protocol_fallback,
+        "MINIBOT_LLM_PROTOCOL_FALLBACK",
+    );
     set_str(&mut cfg.llm.api_version, "MINIBOT_LLM_API_VERSION");
     set_str(&mut cfg.llm.model, "MINIBOT_LLM_MODEL");
     set_str(&mut cfg.llm.small_model, "MINIBOT_LLM_SMALL_MODEL");
@@ -1003,7 +1013,10 @@ impl Config {
 
         // LLM：运行必需。协议是硬约束（决定请求/响应形态），供应商名只是标签。
         let protocol = if self.llm.protocol.trim().is_empty() {
-            crate::llm::provider::vendor_default_protocol(&self.llm.provider)
+            crate::llm::provider::model_preferred_protocol(&self.llm.provider, &self.llm.model)
+                .unwrap_or_else(|| {
+                    crate::llm::provider::vendor_default_protocol(&self.llm.provider)
+                })
         } else {
             self.llm.protocol.trim()
         };
@@ -1027,6 +1040,35 @@ impl Config {
                     self.llm.provider, protocol
                 ),
             ));
+        }
+        // 协议回退链：每一项必须是认识的协议名，且与主协议不同、不超过 2 个
+        if self.llm.protocol_fallback.len() > 2 {
+            issues.push(ConfigIssue::warn(
+                "llm.protocol_fallback",
+                format!(
+                    "配了 {} 个备用协议，只取前两个（回退太多次会让一次发言等很久）",
+                    self.llm.protocol_fallback.len()
+                ),
+            ));
+        }
+        let primary = crate::llm::provider::canonical_protocol(protocol).unwrap_or("chat");
+        let mut seen: Vec<&'static str> = vec![primary];
+        for (idx, f) in self.llm.protocol_fallback.iter().enumerate().take(2) {
+            match crate::llm::provider::canonical_protocol(f) {
+                None => issues.push(ConfigIssue::error(
+                    format!("llm.protocol_fallback[{idx}]"),
+                    format!(
+                        "不认识：{}（可选 {}）",
+                        f,
+                        crate::llm::provider::PROTOCOLS.join(" / ")
+                    ),
+                )),
+                Some(p) if seen.contains(&p) => issues.push(ConfigIssue::warn(
+                    format!("llm.protocol_fallback[{idx}]"),
+                    format!("与主协议或前面的备用项重复（{p}），会被跳过"),
+                )),
+                Some(p) => seen.push(p),
+            }
         }
         // 有官方默认端点的协议（responses / anthropic / gemini）可留空 api_base
         let needs_base = family.map(|p| p.default_base().is_none()).unwrap_or(true);
@@ -1547,6 +1589,46 @@ mod tests {
                 .iter()
                 .any(|i| i.path == "log.streams" && !i.is_error()),
             "split=false 应提示按流级别不生效"
+        );
+    }
+
+    #[test]
+    fn protocol_fallback_is_validated_and_deduped() {
+        let mut cfg = Config::default();
+        cfg.llm.api_key = "k".into();
+        cfg.llm.api_base = "https://x/v1".into();
+        cfg.llm.protocol = "responses".into();
+        cfg.llm.protocol_fallback = vec!["chat".into()];
+        assert!(
+            cfg.check().iter().all(|i| !i.is_error() || !i.path.contains("protocol")),
+            "合法组合不该报 protocol 错误"
+        );
+
+        cfg.llm.protocol_fallback = vec!["bogus".into()];
+        let issues = cfg.check();
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.is_error() && i.path == "llm.protocol_fallback[0]"),
+            "不认识的备用协议应报错：{issues:?}"
+        );
+
+        cfg.llm.protocol_fallback = vec!["responses".into()];
+        let issues = cfg.check();
+        assert!(
+            issues
+                .iter()
+                .any(|i| !i.is_error() && i.path == "llm.protocol_fallback[0]"),
+            "与主协议重复应只提示：{issues:?}"
+        );
+
+        cfg.llm.protocol_fallback = vec!["chat".into(), "gemini".into(), "anthropic".into()];
+        let issues = cfg.check();
+        assert!(
+            issues
+                .iter()
+                .any(|i| !i.is_error() && i.path == "llm.protocol_fallback"),
+            "超过 2 个备用协议应提示只取前两个"
         );
     }
 

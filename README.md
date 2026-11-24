@@ -275,7 +275,7 @@ requires:
 ## 供应商与协议（两个字段，别混）
 
 - `[llm].provider` = **供应商名**，自由文本（`openai` / `deepseek` / `qwen` / `anthropic` / `gemini` / 自建名…）。只用于显示与「推断默认协议」；写错不影响运行，未知名字按 chat 处理。
-- `[llm].protocol` = **线协议**，决定请求体和响应长什么样：`chat`（OpenAI Chat Completions）/ `responses` / `anthropic` / `gemini`。留空 = 按 `provider` 推断。
+- `[llm].protocol` = **线协议**，决定请求体和响应长什么样：`chat`（OpenAI Chat Completions）/ `responses` / `anthropic` / `gemini`。留空 = 按 `provider` + `model` 推断。
 
 所以「另一家供应商但也支持 Responses」= 直接写供应商名 + `protocol = "responses"`，**不需要写新适配器**：
 
@@ -300,6 +300,23 @@ model    = "my-model"
 协议与供应商的对应关系（`protocol` 留空时的推断规则）：`anthropic`/`claude` → `anthropic`；`gemini`/`google`/`vertex` → `gemini`；`responses`/`openai-responses` → `responses`；**其余全部 → `chat`**（DeepSeek / Moonshot / 智谱 / 通义 / OpenRouter / Ollama / vLLM / LM Studio / xAI / Groq / Together / Fireworks / SiliconFlow 都是这个口径）。
 
 `chat` 协议的别名：`openai` / `chat-completions` / `completions` / `openai-chat`。`protocol` 留空与写 `chat` 等价。
+
+### 协议选不准怎么办：自动推断 + 回退 + 熔断
+
+三层兜底，全部自动，不需要人工踩一遍坑：
+
+1. **按模型推断**（`protocol` 留空时）：OpenAI 系供应商 + 模型名是 `gpt-5` / `gpt-6` / `o1` / `o3` / `o4` 段 → 走 `responses`。这类推理模型在 Chat Completions 上缺 reasoning 回放，工具调用也更容易被拒。别家供应商（DeepSeek 等）同名模型不做推断。
+2. **按回退换协议**：请求被判「形态不对」——HTTP **400 / 404 / 405 / 415 / 422**——就按 `[llm].protocol_fallback` 顺序换下一个协议重试；主协议是 `responses` 时自动补 `chat` 兜底。网络故障、401/403、429、5xx 不换协议（换也没用，直接上抛）。
+3. **按协议熔断**：同一「供应商 + api_base + 协议」连续失败 2 次，该协议跳过 300s（`src/llm/circuit.rs`），下一次发言不再先撞一遍已知不通的端点；一次成功即清零。
+
+```toml
+[llm]
+provider = "my-vendor"
+protocol = "responses"
+protocol_fallback = ["chat"]   # 网关只认 Chat Completions 时的逃生门
+```
+
+看日志确认走了哪条：`minibot logs --stream llm -n 50`，`LLM 供应商适配器就绪 … protocols = responses → chat` 是启动时的链，`协议被拒，换下一个协议重试 … protocol=responses status=404` 是运行期降级。
 
 新增一种**协议**才需要动代码：在 `src/llm/provider/` 加一个文件实现 `Provider`（`name` / `caps` / `default_base` / `prepare` / `parse`），在 `mod.rs` 的 `PROTOCOLS` 与 `for_protocol` 各加一行。新增一家**供应商**只填配置。
 

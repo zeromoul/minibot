@@ -5,13 +5,14 @@
 //! - 回复分段：≤1200 字符切成 2~3 段，配合 msg_seq 递增（QQ 侧发送节流 ≥1s 由 session 层执行）
 use crate::config::LlmCfg;
 use crate::error::{AppError, AppResult};
+use crate::llm::circuit::Circuit;
 use crate::llm::provider::{self, ChannelRequest};
 use crate::store::db::Db;
 use reqwest::Client;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,9 +63,10 @@ struct RouterState {
 
 pub struct LlmClient {
     http: Client,
-    /// 协议适配器（chat / responses / anthropic / gemini），由
-    /// `[llm].protocol` 决定，留空则按 `[llm].provider` 推断
-    provider: Box<dyn crate::llm::provider::Provider>,
+    /// 协议适配器链：首个是主协议，其后是回退协议（`[llm].protocol_fallback`）
+    providers: Vec<Box<dyn crate::llm::provider::Provider>>,
+    /// 协议级熔断：同一「供应商+端点+协议」连续失败则短期跳过
+    circuit: Arc<Circuit>,
     cfg: LlmCfg,
     router: Mutex<RouterState>,
     cost_today_usd: AtomicU64, // f64 * 1e6 存整数
@@ -205,23 +207,28 @@ impl LlmClient {
                 Err(e) => tracing::warn!(proxy = %cfg.proxy, "代理地址无效（{e}），直连"),
             }
         }
-        let provider = match provider::resolve(&cfg.provider, &cfg.protocol) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(
-                    provider = %cfg.provider, protocol = %cfg.protocol, err = %e,
-                    "协议名无效，回落 chat（请修 [llm].protocol）"
-                );
-                Box::new(provider::openai::OpenAi)
-            }
-        };
+        if provider::resolve(&cfg.provider, &cfg.protocol).is_err() {
+            tracing::warn!(
+                vendor = %cfg.provider, protocol = %cfg.protocol,
+                "协议名无效，回落 chat（请修 [llm].protocol）"
+            );
+        }
+        let providers = provider::resolve_chain(
+            &cfg.provider,
+            &cfg.protocol,
+            &cfg.protocol_fallback,
+            &cfg.model,
+        );
+        let chain: Vec<&str> = providers.iter().map(|p| p.name()).collect();
         tracing::info!(
-            provider = provider.name(), model = %cfg.model, small_model = %cfg.small_model,
+            vendor = %cfg.provider, protocols = %chain.join(" → "),
+            model = %cfg.model, small_model = %cfg.small_model,
             "LLM 供应商适配器就绪"
         );
         Self {
             http: b.build().expect("reqwest"),
-            provider,
+            providers,
+            circuit: Arc::new(Circuit::new()),
             cfg: cfg.clone(),
             router: Mutex::new(RouterState {
                 bad_until: None,
@@ -232,8 +239,13 @@ impl LlmClient {
         }
     }
 
+    /// 主协议适配器（日志、能力位判断、以及不需要 failover 的调用）
+    fn primary(&self) -> &dyn crate::llm::provider::Provider {
+        self.providers[0].as_ref()
+    }
+
     pub fn available(&self) -> bool {
-        let has_endpoint = !self.cfg.api_base.is_empty() || self.provider.default_base().is_some();
+        let has_endpoint = !self.cfg.api_base.is_empty() || self.primary().default_base().is_some();
         has_endpoint && !self.cfg.api_key.is_empty()
     }
 
@@ -284,6 +296,8 @@ impl LlmClient {
     /// 发送 chat/completions：网络失败重试 1 次（连接抖动/IPv6 假死常见）；
     /// 非 2xx 记录「请求指纹 + 响应 body」便于定位 400；400 且请求含图片时剥图重试一次
     /// （部分模型/网关不支持多模态，是 400 最常见原因之一）；返回响应体与原始文本。
+    /// 发一次请求；协议被拒（HTTP 400/404/405/415/422）时按
+    /// `[llm].protocol_fallback` 顺序换协议再试，并给失败的协议开熔断。
     async fn post_chat(
         &self,
         req: &ChannelRequest,
@@ -292,19 +306,77 @@ impl LlmClient {
         trace_id: &str,
         model: &str,
     ) -> AppResult<(ChatResp, String)> {
+        let base = self.cfg.api_base.trim().to_string();
+        let mut last: Option<AppError> = None;
+        let mut tried = 0usize;
+        for prov in &self.providers {
+            let proto = prov.name();
+            if let Some(secs) = self.circuit.open_for(&self.cfg.provider, &base, proto) {
+                tracing::debug!(
+                    protocol = proto,
+                    cooldown_secs = secs,
+                    conv_id,
+                    trace_id,
+                    "协议熔断中，跳过"
+                );
+                continue;
+            }
+            tried += 1;
+            match self
+                .post_chat_one(prov.as_ref(), req, kind, conv_id, trace_id, model)
+                .await
+            {
+                Ok(v) => {
+                    self.circuit
+                        .record_success(&self.cfg.provider, &base, proto);
+                    return Ok(v);
+                }
+                Err(AppError::LlmStatus(code, msg)) => {
+                    let opened = self
+                        .circuit
+                        .record_failure(&self.cfg.provider, &base, proto);
+                    tracing::warn!(
+                        model, kind = ?kind, conv_id, trace_id, protocol = proto, status = code,
+                        circuit_opened = opened, body = %msg,
+                        "协议被拒，换下一个协议重试"
+                    );
+                    last = Some(AppError::LlmHttp(format!("{proto} HTTP {code}")));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if tried == 0 {
+            return Err(AppError::LlmHttp(format!(
+                "所有协议都在熔断冷却中（{}s），稍后重试或检查 [llm].protocol",
+                crate::llm::circuit::COOLDOWN_SECS
+            )));
+        }
+        Err(last.unwrap_or_else(|| AppError::LlmHttp("LLM 请求失败：没有可用协议".into())))
+    }
+
+    /// 用指定协议发一次请求（网络重试 2 次；400 且带图则剥图重试一次）。
+    async fn post_chat_one(
+        &self,
+        prov: &dyn crate::llm::provider::Provider,
+        req: &ChannelRequest,
+        kind: RouteKind,
+        conv_id: &str,
+        trace_id: &str,
+        model: &str,
+    ) -> AppResult<(ChatResp, String)> {
         let mut req = req.clone();
         // 供应商不支持图片时先摘图，避免明知会 400 还发一次
-        if !self.provider.caps().images && provider::messages_have_images(&req.messages) {
+        if !prov.caps().images && provider::messages_have_images(&req.messages) {
             provider::strip_images_on_messages(&mut req.messages);
             tracing::warn!(
                 model,
-                provider = self.provider.name(),
+                provider = prov.name(),
                 "供应商不支持图片，已剥离后发送"
             );
         }
         let mut stripped_images = false;
         loop {
-            let prepared = self.provider.prepare(&self.cfg, &req)?;
+            let prepared = prov.prepare(&self.cfg, &req)?;
             let payload = prepared.body;
             let mut resp = None;
             for attempt in 1..=2u32 {
@@ -342,7 +414,7 @@ impl LlmClient {
             let status = resp.status();
             let raw = resp.text().await.unwrap_or_default();
             if status.is_success() {
-                let body: ChatResp = self.provider.parse(&raw).map_err(|e| {
+                let body: ChatResp = prov.parse(&raw).map_err(|e| {
                     tracing::error!(model, conv_id, trace_id, error = %e, "LLM 响应解析失败");
                     self.mark_bad();
                     AppError::LlmBadResponse(format!("{e}"))
@@ -356,22 +428,28 @@ impl LlmClient {
                 stripped_images = true;
                 provider::strip_images_on_messages(&mut req.messages);
                 tracing::warn!(
-                    model, kind = ?kind, conv_id, trace_id, provider = self.provider.name(),
+                    model, kind = ?kind, conv_id, trace_id, provider = prov.name(),
                     "HTTP 400 且请求含图片，剥离图片后重试一次"
                 );
                 continue;
             }
+            let code = status.as_u16();
             tracing::error!(
                 model, kind = ?kind, conv_id, trace_id, %status,
                 shape = %request_shape(&payload),
                 body = %crate::logging::truncate(&raw, 600),
                 "LLM HTTP 失败"
             );
+            // 400/404/405/415/422 = 「这个形态不被接受」，值得换协议再试；
+            // 401/403/429/5xx 与协议无关，换协议无用，直接上抛。
+            if matches!(code, 400 | 404 | 405 | 415 | 422) {
+                return Err(AppError::LlmStatus(
+                    code,
+                    crate::logging::truncate(&raw, 300),
+                ));
+            }
             self.mark_bad();
-            return Err(AppError::LlmHttp(format!(
-                "{} HTTP {status}",
-                self.provider.name()
-            )));
+            return Err(AppError::LlmHttp(format!("{} HTTP {status}", prov.name())));
         }
     }
 
@@ -439,7 +517,7 @@ impl LlmClient {
             tools: Vec::new(),
         };
         let mut req = req;
-        if req.json_mode && !self.provider.caps().json_mode {
+        if req.json_mode && !self.primary().caps().json_mode {
             // 供应商没有 response_format：在最后一条 user 消息尾部补一句硬要求
             if let Some(last) = req.messages.last_mut() {
                 let hint = "\n\n（只输出一个 JSON 对象，不要解释文字，不要代码块围栏。）";
@@ -451,7 +529,7 @@ impl LlmClient {
         }
         let start = Instant::now();
         tracing::debug!(
-            provider = self.provider.name(),
+            provider = self.primary().name(),
             model, kind = ?kind, tier = ?tier, msgs = messages.len(),
             prompt_chars = messages.iter().map(|m| m.to_string().len()).sum::<usize>(),
             json_mode, conv_id, trace_id, "LLM 请求发出"
@@ -520,10 +598,10 @@ impl LlmClient {
         }
         let tier = self.pick_tier(kind);
         let model = tier.model(&self.cfg).to_string();
-        if !tools.is_empty() && !self.provider.caps().tools {
+        if !tools.is_empty() && !self.primary().caps().tools {
             return Err(AppError::ParamError(format!(
                 "供应商 {} 不支持工具调用，但本轮请求带 {} 个工具",
-                self.provider.name(),
+                self.primary().name(),
                 tools.len()
             )));
         }
@@ -537,7 +615,7 @@ impl LlmClient {
         };
         let start = Instant::now();
         tracing::debug!(
-            provider = self.provider.name(),
+            provider = self.primary().name(),
             model, kind = ?kind, tier = ?tier, msgs = messages.len(), tools = tools.len(),
             conv_id, trace_id, "LLM 工具循环请求"
         );
@@ -637,7 +715,7 @@ impl LlmClient {
             tools: Vec::new(),
         };
         let prepared = self
-            .provider
+            .primary()
             .prepare(&self.cfg, &req)
             .map_err(|e| e.to_string())?;
         let mut rb = self.http.post(&prepared.url);
@@ -650,10 +728,10 @@ impl LlmClient {
             .await
             .map_err(|e| format!("{e}"))?;
         if !resp.status().is_success() {
-            return Err(format!("{} HTTP {}", self.provider.name(), resp.status()));
+            return Err(format!("{} HTTP {}", self.primary().name(), resp.status()));
         }
         let raw = resp.text().await.map_err(|e| format!("{e}"))?;
-        let body = self.provider.parse(&raw).map_err(|e| e.to_string())?;
+        let body = self.primary().parse(&raw).map_err(|e| e.to_string())?;
         Ok(body
             .choices
             .first()

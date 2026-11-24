@@ -22,6 +22,9 @@ pub enum AppError {
     RateLimited(String),
     #[error("llm http: {0}")]
     LlmHttp(String),
+    /// HTTP 状态码 + 说明（协议不匹配时用它决定是否换协议重试）
+    #[error("llm http {0}: {1}")]
+    LlmStatus(u16, String),
     #[error("llm bad response: {0}")]
     LlmBadResponse(String),
     #[error("llm json parse: {0}")]

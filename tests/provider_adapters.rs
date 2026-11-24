@@ -263,3 +263,138 @@ fn unknown_vendor_still_runs_on_the_default_chat_protocol() {
     let c = client("no-such-provider", "http://127.0.0.1:1/v1");
     assert!(c.available());
 }
+
+/// 只认 Chat Completions 的网关：`/responses` 一律 404，其余 200。
+/// 用来验证「主协议被拒 → 换备用协议」。
+fn spawn_chat_only_mock() -> (String, Captured) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let captured: Captured = Arc::new(Mutex::new(Vec::new()));
+    let sink = captured.clone();
+    std::thread::spawn(move || {
+        for stream in l.incoming() {
+            let mut s = match stream {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let head_end = loop {
+                let n = match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break 0,
+                    Ok(n) => n,
+                };
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            if head_end == 0 {
+                continue;
+            }
+            let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+            let lower = head.to_lowercase();
+            let len: usize = lower
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            let mut body = raw[head_end..].to_vec();
+            while body.len() < len {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => body.extend_from_slice(&buf[..n]),
+                }
+            }
+            sink.lock()
+                .unwrap()
+                .push(format!("{head}--BODY--{}", String::from_utf8_lossy(&body)));
+
+            let out = if head.contains("/responses") {
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"no such route}}"
+                    .to_string()
+            } else {
+                let payload = serde_json::json!({
+                    "id": "mock", "object": "chat.completion", "model": "mock",
+                    "choices": [{"index": 0, "finish_reason": "stop",
+                                 "message": {"role": "assistant", "content": "退到 chat 成功"}}],
+                    "usage": {"prompt_tokens": 2, "completion_tokens": 2, "total_tokens": 4}
+                })
+                .to_string();
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                )
+            };
+            let _ = s.write_all(out.as_bytes());
+        }
+    });
+    (format!("http://127.0.0.1:{port}/v1"), captured)
+}
+
+fn client_with_fallback(
+    provider: &str,
+    protocol: &str,
+    fallback: &[&str],
+    base: &str,
+) -> LlmClient {
+    let cfg = LlmCfg {
+        provider: provider.into(),
+        protocol: protocol.into(),
+        protocol_fallback: fallback.iter().map(|s| s.to_string()).collect(),
+        api_base: base.to_string(),
+        api_key: "test-key".into(),
+        model: "mock-model".into(),
+        small_model: "mock-model".into(),
+        ..LlmCfg::default()
+    };
+    LlmClient::new(&cfg)
+}
+
+#[tokio::test]
+async fn rejected_protocol_falls_back_to_the_next_one() {
+    let (base, cap) = spawn_chat_only_mock();
+    let c = client_with_fallback("my-vendor", "responses", &["chat"], &base);
+    let got = ask(&c, "fallback").await;
+    assert_eq!(got, "退到 chat 成功");
+    let reqs = cap.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2, "应先打 responses 再退 chat：{reqs:#?}");
+    assert!(reqs[0].contains("POST /v1/responses"), "{:?}", reqs[0]);
+    assert!(
+        reqs[1].contains("POST /v1/chat/completions"),
+        "{:?}",
+        reqs[1]
+    );
+}
+
+#[tokio::test]
+async fn responses_alone_still_gets_an_automatic_chat_fallback() {
+    // 没显式配 protocol_fallback：Responses 主协议失败后自动试 chat
+    let (base, cap) = spawn_chat_only_mock();
+    let c = client_with("openai", "responses", &base);
+    let got = ask(&c, "auto-fallback").await;
+    assert_eq!(got, "退到 chat 成功");
+    assert_eq!(cap.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn failing_protocol_opens_the_circuit_so_later_calls_skip_it() {
+    let (base, cap) = spawn_chat_only_mock();
+    let c = client_with_fallback("my-vendor", "responses", &["chat"], &base);
+    // 第一次：responses 404 → chat 成功（熔断计数 1）
+    assert_eq!(ask(&c, "circuit-1").await, "退到 chat 成功");
+    // 第二次：再 404 一次就把 responses 熔断（计数 2）
+    assert_eq!(ask(&c, "circuit-2").await, "退到 chat 成功");
+    let before = cap.lock().unwrap().len();
+    // 第三次：responses 已在冷却中，只应该有 chat 一次请求
+    assert_eq!(ask(&c, "circuit-3").await, "退到 chat 成功");
+    let reqs = cap.lock().unwrap().clone();
+    let last = &reqs[before..];
+    assert_eq!(last.len(), 1, "熔断后不该再打 responses：{last:#?}");
+    assert!(
+        last[0].contains("POST /v1/chat/completions"),
+        "{:?}",
+        last[0]
+    );
+}

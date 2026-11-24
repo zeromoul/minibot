@@ -41,7 +41,8 @@ ack_message = "⏳ 处理中…"
 # provider 是「供应商名」（自由文本，只用于显示与推断协议）；
 # protocol 是「线协议」（决定请求/响应形态）。两者解耦：
 #   某家供应商也支持 Responses，就写 provider = "这家" + protocol = "responses"，无需新适配器。
-#   protocol 留空 = 按 provider 推断（anthropic / gemini / responses 三家特判，其余 chat）
+#   protocol 留空 = 按 provider + model 推断（gpt-5 / o1 / o3 / o4 这类推理模型走 responses，
+#   anthropic / gemini 特判，其余 chat）
 #   openai    → 覆盖 DeepSeek、Moonshot、智谱、通义、OpenRouter、Ollama、vLLM、LM Studio、xAI、Groq…
 #   responses → OpenAI Responses API（api_base 留空即官方地址；不发 temperature，推理模型友好）
 #   anthropic → Claude Messages API（api_base 留空即官方地址；api_version 留空即 2023-06-01）
@@ -49,6 +50,10 @@ ack_message = "⏳ 处理中…"
 provider = "openai"
 # 线协议：chat（OpenAI Chat Completions，默认）/ responses / anthropic / gemini；留空 = 按 provider 推断
 protocol = ""
+# 主协议被拒（HTTP 400/404/405/415/422）后依次尝试的备用协议；留空 = 只用主协议
+# （主协议是 responses 时，会自动补 chat 兜底）。连续失败 2 次的协议会熔断 300s。
+# 例：protocol_fallback = ["chat"]   覆盖「网关只认 Chat Completions」这类情况
+protocol_fallback = []
 # Anthropic 专用：anthropic-version 头；其他供应商忽略
 api_version = ""
 # OpenAI 兼容接口（DeepSeek / 通义 / 本地 Ollama / 自建网关均可）
@@ -189,6 +194,8 @@ cron = "info"
 #           MINIBOT_QQ_MEDIA_DIR
 # LLM：     MINIBOT_LLM_API_BASE / MINIBOT_LLM_API_KEY / MINIBOT_LLM_MODEL
 #           MINIBOT_LLM_SMALL_MODEL / MINIBOT_LLM_EMBED_MODEL / MINIBOT_LLM_PROXY
+#           MINIBOT_LLM_PROVIDER / MINIBOT_LLM_PROTOCOL / MINIBOT_LLM_API_VERSION
+#           MINIBOT_LLM_PROTOCOL_FALLBACK（逗号分隔，如 chat,responses）
 # 记忆：    MINIBOT_DB_PATH
 # Agent：   MINIBOT_MAX_SUBAGENTS / MINIBOT_MAX_PARALLEL_NODES / MINIBOT_MAX_DIRECT_ROUNDS
 #           MINIBOT_HEARTBEAT_MINUTES
