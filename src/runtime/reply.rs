@@ -143,12 +143,23 @@ impl Runtime {
     }
 
     /// 纯文本发送：单聊长文本流式优先（带按钮时跳过流式），失败回退分段重试。
+    /// 出站前清洗模型泄漏的 `<tool_call>` 文本标记（两种实测形态见 sanitize_tool_markup）。
     pub(super) async fn send_text(&self, conv_id: &str, msg_id: &str, seg: &str) -> AppResult<()> {
+        let seg = {
+            let cleaned = crate::llm::reply::sanitize_tool_markup(seg);
+            if cleaned != seg {
+                tracing::warn!(conv = %conv_id, msg_id, "回复正文含泄漏的工具调用标记，已清洗出站");
+            }
+            cleaned
+        };
+        if seg.is_empty() {
+            return Ok(());
+        }
         if let Some(target) = conv_id.strip_prefix("c2c:")
             && !msg_id.is_empty()
             && seg.chars().count() > 600
         {
-            match self.api.stream_c2c_text(target, msg_id, seg).await {
+            match self.api.stream_c2c_text(target, msg_id, &seg).await {
                 Ok(_) => {
                     tracing::debug!(chars = seg.chars().count(), "单聊流式发送完成");
                     return Ok(());
@@ -158,7 +169,7 @@ impl Runtime {
         }
         for attempt in 0..2 {
             let use_md = crate::qq::send::markdown_enabled(&self.cfg());
-            match crate::qq::send::send_once(&self.api, conv_id, msg_id, seg, use_md).await {
+            match crate::qq::send::send_once(&self.api, conv_id, msg_id, &seg, use_md).await {
                 Ok(_) => return Ok(()),
                 Err(e) if attempt == 0 => {
                     warn!("发送失败（{e}），500ms 后重试一次");

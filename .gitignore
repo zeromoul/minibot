@@ -6,7 +6,6 @@
 /.kb-verify
 /test_out.txt
 config.toml
-config..toml
 /minibot.db*
 *.db-shm
 *.db-wal
@@ -18,7 +17,23 @@ config..toml
 dist/minibot-linux-*
 dist/minibot-win*
 
-# 运行期日志：正常写 <home>/logs；这里兜住历史遗留与手工重定向产物
-/*.log
-/*.log.*
+# 运行期日志：正常写 <home>/logs；这里兜住历史遗留与手工重定向产物。
+# 不要加前导斜杠，否则子目录漏网（如 MINIBOT_HOME=24 时产生的 24/agent.log）。
+*.log
+*.log.*
+*.log-*
+
+# 编辑器 / 系统残留
+.*.swp
+*.kate-swp
+*~
+.DS_Store
+Thumbs.db
+
+# 本地环境与依赖
+.minibot/
+.env
+.env.*
+node_modules/
+
 config.toml.bak-*

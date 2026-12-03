@@ -86,16 +86,28 @@ pub async fn maintenance_loop(db: Arc<Db>, hot: Arc<HotCfg>, supervisor: Supervi
             }
             _ = idle_tick.tick() => {
                 // AutoCompact 空闲自动压缩：空闲会话后台压，不等下一条消息。
+                // LLM 客户端按 tick 惰性建一个复用（原来每会话每 tick 新建一个，
+                // 「空闲但压不动」的会话会把就绪日志刷成每分钟一条）。
                 if idle_secs > 0 {
                     match Compression::new(&db).idle_conv_ids(
                         cfg.memory.idle_compress_minutes,
                         cfg.memory.idle_compress_min_msgs,
                     ) {
                         Ok(convs) => {
+                            let short_max = cfg.memory.short_max_msgs;
+                            let mut llm: Option<LlmClient> = None;
                             for conv in convs {
-                                let llm = llm_for_maintenance(&cfg, &db);
+                                if !Compression::new(&db)
+                                    .has_compressible(&conv, short_max)
+                                    .unwrap_or(false)
+                                {
+                                    continue;
+                                }
+                                if llm.is_none() {
+                                    llm = llm_for_maintenance(&cfg, &db);
+                                }
                                 if Compression::new(&db)
-                                    .maybe_compress(&conv, cfg.memory.short_max_msgs, llm.as_ref())
+                                    .maybe_compress(&conv, short_max, llm.as_ref())
                                     .await
                                     .unwrap_or(false)
                                 {

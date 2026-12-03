@@ -108,6 +108,10 @@ pub(crate) struct Message {
     pub(crate) content: String,
     #[serde(default)]
     pub(crate) tool_calls: Option<Vec<RawToolCall>>,
+    /// 推理模型的思考正文（DeepSeek-R1 / 星火 X 系 `reasoning_content`）。
+    /// 空回复诊断用：thinking 烧满输出预算时 content 为空、这里非空、finish_reason=length。
+    #[serde(default)]
+    pub(crate) reasoning_content: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -255,11 +259,20 @@ impl LlmClient {
                 );
             }
         }
-        tracing::info!(
+        tracing::debug!(
             vendor = %cfg.provider, protocols = %chain.join(" → "),
             model = %cfg.model, small_model = %cfg.small_model,
             "LLM 供应商适配器就绪"
         );
+        // 思考开启但输出预算太小的预警：思考正文会先烧满 max_tokens，content 拿不到字
+        // （实测星火 chat：finish_reason=length、content=""、reasoning_content 占满 4096）。
+        if reasoning.is_some_and(|r| r.is_on()) && cfg.max_tokens > 0 && cfg.max_tokens < 8192 {
+            tracing::warn!(
+                max_tokens = cfg.max_tokens,
+                "思考已开启但 max_tokens 偏小：思考正文可能烧满输出预算导致空回复；\
+                 建议调大 [llm].max_tokens（≥8192）或降低 [llm].reasoning"
+            );
+        }
         Self {
             http: b.build().expect("reqwest"),
             providers,
@@ -493,6 +506,11 @@ impl LlmClient {
     /// 请求一次；若响应为「空」（由调用方谓词判定）则自动重试 1 次；
     /// 重试仍空则把响应原文留痕进 llm 流 ERROR 并报错。上游偶发 200+空 content
     /// （上下文过长/内部截断），重试通常能拿到正常回复。
+    ///
+    /// 空回复 + `finish_reason=length` 是「思考烧满输出预算」的指纹：推理正文吃光
+    /// max_tokens，content 一个字都拿不到——原样重试只会再烧一遍。此时重试请求
+    /// 显式关闭思考（`Reasoning::Off`：星火/Kimi 折成 `thinking.type=disabled`，
+    /// effort 族不发 `reasoning_effort`），把输出预算全让给正文。
     async fn chat_with_empty_retry(
         &self,
         req: &ChannelRequest,
@@ -503,19 +521,43 @@ impl LlmClient {
         is_empty: impl Fn(&ChatResp) -> bool,
     ) -> AppResult<ChatResp> {
         let mut retried = false;
+        let mut retry_req = req.clone();
         loop {
-            let (b, raw) = self.post_chat(req, kind, conv_id, trace_id, model).await?;
+            let (b, raw) = self
+                .post_chat(&retry_req, kind, conv_id, trace_id, model)
+                .await?;
             if !is_empty(&b) {
                 return Ok(b);
             }
+            let finish = b
+                .choices
+                .first()
+                .and_then(|c| c.finish_reason.clone())
+                .unwrap_or_default();
+            let reasoning_burned = b
+                .choices
+                .first()
+                .and_then(|c| c.message.reasoning_content.as_deref())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
             if !retried {
                 retried = true;
-                tracing::error!(
-                    model, kind = ?kind, conv_id, trace_id,
-                    usage = ?b.usage,
-                    finish_reason = ?b.choices.first().and_then(|c| c.finish_reason.clone()),
-                    "LLM 空回复，自动重试 1 次"
-                );
+                if finish == "length" {
+                    retry_req.reasoning = Some(Reasoning::Off);
+                    tracing::error!(
+                        model, kind = ?kind, conv_id, trace_id,
+                        usage = ?b.usage,
+                        finish_reason = ?finish, reasoning_burned,
+                        "LLM 空回复且输出被截断（思考烧满预算），重试时关闭思考"
+                    );
+                } else {
+                    tracing::error!(
+                        model, kind = ?kind, conv_id, trace_id,
+                        usage = ?b.usage,
+                        finish_reason = ?finish,
+                        "LLM 空回复，自动重试 1 次"
+                    );
+                }
                 continue;
             }
             tracing::error!(

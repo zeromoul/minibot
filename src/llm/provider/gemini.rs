@@ -49,9 +49,12 @@ impl Provider for Gemini {
             ));
         }
         let mut generation = json!({
-            "maxOutputTokens": req.max_tokens.max(1),
             "temperature": req.temperature,
         });
+        // max_tokens = 0（默认）= 不发 maxOutputTokens，输出上限交给模型
+        if req.max_tokens > 0 {
+            generation["maxOutputTokens"] = json!(req.max_tokens);
+        }
         if req.json_mode {
             generation["responseMimeType"] = json!("application/json");
         }
@@ -133,6 +136,7 @@ impl Provider for Gemini {
                 message: Message {
                     content: text,
                     tool_calls: if calls.is_empty() { None } else { Some(calls) },
+                    reasoning_content: None,
                 },
                 finish_reason: Some(finish),
             }],

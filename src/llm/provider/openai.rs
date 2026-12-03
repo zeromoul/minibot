@@ -112,7 +112,10 @@ impl Provider for OpenAi {
         } else {
             cfg.token_field.trim()
         };
-        body[token_field] = json!(req.max_tokens);
+        // max_tokens = 0（默认）= 不发预算字段，输出上限交给模型自身最大预算
+        if req.max_tokens > 0 {
+            body[token_field] = json!(req.max_tokens);
+        }
         let send_temp = if cfg.temperature_policy.eq_ignore_ascii_case("off") {
             false
         } else if cfg.temperature_policy.eq_ignore_ascii_case("on") {

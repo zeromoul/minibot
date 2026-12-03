@@ -136,6 +136,8 @@ pub struct LlmCfg {
     /// 出站代理（如 http://127.0.0.1:7890）；空 = 直连（不读系统代理）
     #[serde(default)]
     pub proxy: String,
+    /// 单次回复输出预算；0（默认）= 不发预算字段，输出上限交给模型自身最大预算。
+    /// 推理模型的思考正文也吃这个预算，默认不设上限是空回复的最稳解。
     #[serde(default = "d_max_tokens")]
     pub max_tokens: u32,
     #[serde(default = "d_temp")]
@@ -495,7 +497,7 @@ fn d_small_model() -> String {
     "deepseek-chat".into()
 }
 fn d_max_tokens() -> u32 {
-    4096
+    0
 }
 
 fn d_temp() -> f32 {
@@ -1057,12 +1059,22 @@ impl Config {
         };
         let family = crate::llm::provider::for_protocol(protocol, &self.llm.provider);
         if family.is_none() {
+            // 拼写提示：单复数差一位（实测 "response" 少个 s，运行时静默回落 chat）
+            let hint = crate::llm::provider::PROTOCOLS
+                .iter()
+                .find(|c| {
+                    let c = **c;
+                    c.starts_with(protocol) || protocol.starts_with(c.trim_end_matches('s'))
+                })
+                .map(|c| format!("；是不是想写 {c}？"))
+                .unwrap_or_default();
             issues.push(ConfigIssue::error(
                 "llm.protocol",
                 format!(
-                    "不认识：{}（可选 {}）",
+                    "不认识：{}（可选 {}）{}",
                     protocol,
-                    crate::llm::provider::PROTOCOLS.join(" / ")
+                    crate::llm::provider::PROTOCOLS.join(" / "),
+                    hint
                 ),
             ));
         } else if self.llm.protocol.trim().is_empty()
@@ -1185,12 +1197,7 @@ impl Config {
                 format!("{} 超出常规范围 0..2", self.llm.temperature),
             ));
         }
-        if self.llm.max_tokens == 0 {
-            issues.push(ConfigIssue::warn(
-                "llm.max_tokens",
-                "为 0（将使用服务端默认）",
-            ));
-        }
+        // max_tokens=0 是推荐默认（不发预算字段，输出上限交给模型），不再告警
         if !self.llm.embed_model.trim().is_empty()
             && self.llm.embed_api_base.trim().is_empty()
             && self.llm.api_base.trim().is_empty()
@@ -1770,6 +1777,26 @@ mod tests {
         assert!(paths.contains(&"agent.max_react_steps"));
         assert!(paths.contains(&"memory.summarize_at_ratio"));
         assert!(issues.iter().any(|i| i.is_error()));
+    }
+
+    /// 协议拼写错误必须报错，且对单复数差一位给「是不是想写」提示
+    /// （实测 "response" 少个 s 曾静默回落 chat 跑了一整天）。
+    #[test]
+    fn check_flags_protocol_typo_with_hint() {
+        let mut cfg = Config::default();
+        cfg.llm.api_base = "https://maas-api.cn-huabei-1.xf-yun.com/v1".into();
+        cfg.llm.api_key = "ak-test".into();
+        cfg.llm.protocol = "response".into();
+        let issues = cfg.check();
+        let p = issues
+            .iter()
+            .find(|i| i.path == "llm.protocol")
+            .expect("拼写错误的协议必须报错");
+        assert!(p.is_error());
+        assert!(p.msg.contains("是不是想写 responses？"), "{}", p.msg);
+        // 正确值不再报
+        cfg.llm.protocol = "responses".into();
+        assert!(cfg.check().iter().all(|i| i.path != "llm.protocol"));
     }
 
     #[test]

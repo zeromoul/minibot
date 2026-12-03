@@ -91,8 +91,11 @@ impl Provider for Responses {
         let mut body = json!({
             "model": req.model,
             "input": to_input(&rest),
-            "max_output_tokens": req.max_tokens,
         });
+        // max_tokens = 0（默认）= 不发 max_output_tokens，输出上限交给模型
+        if req.max_tokens > 0 {
+            body["max_output_tokens"] = json!(req.max_tokens);
+        }
         if !sys.is_empty() {
             body["instructions"] = json!(sys);
         }
@@ -216,6 +219,7 @@ impl Provider for Responses {
                 message: Message {
                     content,
                     tool_calls: if calls.is_empty() { None } else { Some(calls) },
+                    reasoning_content: None,
                 },
                 finish_reason: Some(finish),
             }],

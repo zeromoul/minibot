@@ -78,6 +78,19 @@ impl<'a> Compression<'a> {
         Ok(true)
     }
 
+    /// 该会话当前是否真的压得动：未压缩条数 > short_max。
+    /// `idle_conv_ids` 的门槛（n ≥ min_msgs）比这里宽（min_msgs 可小于 short_max），
+    /// 不先查这一步会让维护循环每 tick 为压不动的会话白建一次 LLM 客户端。
+    pub fn has_compressible(&self, conv_id: &str, short_max: usize) -> rusqlite::Result<bool> {
+        let conn = self.db.lock();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM short_term_log WHERE conv_id=?1 AND compressed=0",
+            params![conv_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > short_max as i64)
+    }
+
     /// 空闲会话列表（AutoCompact 同款）：最近一条消息 ts 距 now 超过
     /// idle_minutes、且未压缩条数 ≥ min_msgs 的 conv_id。nanobot 语义：
     /// 空闲时后台压，而不是等下一条消息进来才压。

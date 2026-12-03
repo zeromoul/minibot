@@ -30,9 +30,12 @@ impl Runtime {
         let skill_set = self.skill_set();
         let skill_sections = skill_set.system_sections();
         // 硬规则（身份/回复协议/工具观/技能清单）在 base，人格只能追加。
+        // 当前时间随轮注入（time_now 工具之外的兜底）：报告/巡检类输出不再靠模型猜年份。
+        let now_line = chrono::Local::now().format("%Y-%m-%d %H:%M（%A，本地时区）");
         let base = format!(
             "你是 minibot，一个跑在 QQ 上的助手。回答简洁、口语化、直接给结论；\
              <memory> 与 <recent> 是内部上下文，不要复述标签本身。\
+             当前时间：{now_line}（以它为准，不要自行推算日期）。\
              {REPLY_PROTOCOL}\n\
              已提供若干工具（function calling）：需要查时间/读文件/执行命令/搜索网页等实际操作时，\
              先调用工具拿到结果，最终回复仍按上面的纯文本规则输出。{}",
@@ -272,11 +275,14 @@ impl Runtime {
         // 技能段（nanobot 渐进式加载，无关键词匹配）：随任务目标注入，
         // 规划器与节点内的 LLM 均可按摘要 read_file 读取技能全文。
         let skill_ctx = self.skill_set().system_sections();
+        let now_line = chrono::Local::now().format("%Y-%m-%d %H:%M（本地时区）");
         let mut goal_owned = if skill_ctx.is_empty() {
             goal.to_string()
         } else {
             format!("{skill_ctx}\n\n【任务目标】\n{goal}")
         };
+        // 规划路径同样带当前时间（报告/巡检输出不猜年份）
+        goal_owned = format!("【当前时间】{now_line}\n\n{goal_owned}");
         // 角色人格（P3）：命名人格 > persona/worker.md > SOUL；只影响语气与做法。
         if let Some(role) = role.filter(|r| !r.is_empty()) {
             goal_owned = format!("【角色设定】\n{role}\n\n{goal_owned}");

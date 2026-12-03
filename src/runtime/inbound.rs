@@ -1,11 +1,56 @@
 //! 入站事件处理：去重 → 确认/授权短路 → 附件/图片 → 直答或 planner。
 use super::*;
 
+/// 失败通知的每会话限频（网络故障/模型超时会连着来一串失败，别刷屏）。
+static LAST_FAIL_NOTICE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+const FAIL_NOTICE_COOLDOWN: Duration = Duration::from_secs(120);
+
 impl Runtime {
     /// 单事件入口（main 侧并发控制在 EVENT_CONCURRENCY）。
+    /// 处理失败时给用户一条简短回执（限频），不再只有日志没有下文——
+    /// 实测模型超时/DNS 故障窗口里用户连发多条全部石沉大海。
     pub async fn handle_event(&self, ev: QqEvent) {
         if let Err(e) = self.handle_event_inner(&ev).await {
             error!("事件处理失败: {e}（event={}）", ev.id);
+            self.notify_turn_failure(&ev, &e.to_string()).await;
+        }
+    }
+
+    /// 失败回执：解析出会话就发一条「这轮没答上来」，每会话 120s 最多一条；
+    /// 发送本身失败则静默（故障窗口里再发也是失败）。
+    async fn notify_turn_failure(&self, ev: &QqEvent, why: &str) {
+        let conv_id = match ev.t.as_str() {
+            "GROUP_AT_MESSAGE_CREATE" | "GROUP_MESSAGE_CREATE" => ev
+                .d
+                .get("group_openid")
+                .and_then(|v| v.as_str())
+                .map(|g| format!("group:{g}")),
+            "C2C_MESSAGE_CREATE" => ev
+                .d
+                .get("user_openid")
+                .and_then(|v| v.as_str())
+                .or_else(|| ev.d.pointer("/author/id").and_then(|v| v.as_str()))
+                .map(|u| format!("c2c:{u}")),
+            _ => None,
+        };
+        let Some(conv_id) = conv_id else { return };
+        {
+            let mut m = LAST_FAIL_NOTICE.lock().unwrap();
+            if let Some(t) = m.get(&conv_id)
+                && t.elapsed() < FAIL_NOTICE_COOLDOWN
+            {
+                return;
+            }
+            m.insert(conv_id.clone(), std::time::Instant::now());
+        }
+        let text = format!(
+            "⌛ 这轮处理失败了：{}\n模型或网络暂时不可用，稍后重发这条消息即可。",
+            crate::logging::truncate(why, 120)
+        );
+        if let Err(e) = self.deliver(&conv_id, "", &text).await {
+            tracing::debug!(conv = %conv_id, err = %e, "失败通知发送失败（静默）");
         }
     }
 

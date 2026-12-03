@@ -63,9 +63,16 @@ impl Provider for Anthropic {
                 "anthropic 请求没有任何非 system 消息".into(),
             ));
         }
+        // anthropic 必填 max_tokens；0（默认=模型最大预算的语义）折成安全默认 8192，
+        // 思考开启时下方仍会抬到 budget + 4096
+        let max_tokens = if req.max_tokens == 0 {
+            8192
+        } else {
+            req.max_tokens
+        };
         let mut body = json!({
             "model": req.model,
-            "max_tokens": req.max_tokens.max(1),
+            "max_tokens": max_tokens,
             "temperature": req.temperature,
             "messages": messages,
         });
@@ -97,12 +104,12 @@ impl Provider for Anthropic {
             } else if matches!(r, Reasoning::Adaptive) {
                 // 老模型不认 adaptive，折成 medium 预算
                 body["thinking"] = json!({"type": "enabled", "budget_tokens": 4096});
-                body["max_tokens"] = json!(req.max_tokens.max(4096 + 4096));
+                body["max_tokens"] = json!(max_tokens.max(4096 + 4096));
                 body["temperature"] = json!(1.0);
             } else if r.is_on() {
                 // 开思考时 anthropic 要求 temperature = 1，且 max_tokens 必须大于 budget
                 body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
-                body["max_tokens"] = json!(req.max_tokens.max(budget + 4096));
+                body["max_tokens"] = json!(max_tokens.max(budget + 4096));
                 body["temperature"] = json!(1.0);
             }
             if adaptive_only || claude_sampling_deprecated(&req.model) {
@@ -173,6 +180,7 @@ impl Provider for Anthropic {
                 message: Message {
                     content: text,
                     tool_calls: if calls.is_empty() { None } else { Some(calls) },
+                    reasoning_content: None,
                 },
                 finish_reason: Some(finish),
             }],

@@ -120,7 +120,8 @@ impl Runtime {
 
         // heartbeat：受保护的常驻 cron 任务（nanobot gateway.heartbeat 同款）。
         // heartbeat_minutes>0 时 upsert（重启不重复建，间隔可热调）；
-        // 0=禁用且若之前存在则停用。
+        // 0=禁用且若之前存在则停用。遗留的重复 heartbeat（旧版按生成 id 建）
+        // 一次性回收——同名的只留 id='heartbeat' 这一条。
         {
             let store = crate::cron::CronStore::new(db.clone());
             let hb_minutes = cfg.agent.heartbeat_minutes;
@@ -142,6 +143,10 @@ impl Runtime {
                         );
                     }
                 }
+            }
+            let purged = store.purge_duplicate_heartbeat();
+            if purged > 0 {
+                tracing::info!(removed = purged, "已清除遗留的重复 heartbeat 任务");
             }
         }
 

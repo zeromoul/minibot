@@ -22,7 +22,9 @@ impl Runtime {
         }
     }
 
-    /// 推进水位 → 执行（heartbeat 特殊路由）→ 落下次运行时间。
+    /// 占位 → 执行（heartbeat 特殊路由）。水位在派发前推进（claim_due CAS），
+    /// 同一到点不会被下一个 30s tick 重复派发；执行失败不回滚水位（与
+    /// 「跑完 mark_run」时代一致的失败语义：错过等下次）。
     pub(super) async fn run_cron_job(&self, job: crate::cron::CronJob) -> AppResult<()> {
         let now = Db::now_ms();
         let next = crate::cron::compute_next_run(
@@ -32,13 +34,16 @@ impl Runtime {
             job.cron_expr.as_deref(),
             now,
         )?;
-        let res = if crate::cron::CronStore::is_protected(&job.name) {
+        let store = crate::cron::CronStore::new(self.db.clone());
+        if !store.claim_due(&job.id, now, next) {
+            tracing::debug!(job = %job.name, id = %job.id, "cron 已被并发占位，跳过本次派发");
+            return Ok(());
+        }
+        if crate::cron::CronStore::is_protected(&job.name) {
             self.run_heartbeat().await
         } else {
             self.run_cron_turn(&job).await
-        };
-        crate::cron::CronStore::new(self.db.clone()).mark_run(&job.id, now, next);
-        res
+        }
     }
 
     /// 普通定时任务：message 作为一轮 agent 任务执行，结果主动回投创建会话。

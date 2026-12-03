@@ -194,6 +194,36 @@ impl CronStore {
             params![id, now_ms, next_run_ms],
         );
     }
+
+    /// 派发前原子占位：把该任务从「到点」摘走（推进 next_run / 一次性停用 / run_count+1）。
+    /// 与 `due()` 组成 CAS——执行一轮要几分钟，若等跑完才推进水位，30s 调度 tick 会
+    /// 把同一到点反复派发（实测一次巡检计划跑出 8 个 trace、7 份重复报告）。
+    /// 返回 false = 已被并发 tick 占走，本次跳过。
+    pub fn claim_due(&self, id: &str, now_ms: i64, next_run_ms: Option<i64>) -> bool {
+        let conn = self.db.lock();
+        conn.execute(
+            "UPDATE cron_jobs SET last_run_ms=?2, run_count=run_count+1,
+             next_run_ms=COALESCE(?3,next_run_ms),
+             enabled=CASE WHEN ?3 IS NULL THEN 0 ELSE enabled END
+             WHERE id=?1 AND enabled=1 AND next_run_ms<=?2",
+            params![id, now_ms, next_run_ms],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    /// 清除遗留的重复 heartbeat 任务（name=heartbeat 但 id≠'heartbeat'）。
+    /// 早期版本按生成 id 建 heartbeat，重启会堆积（实测 10 条并存、run_count 90/46）；
+    /// 现行装配按 id='heartbeat' upsert，这里只做旧数据一次性回收。
+    pub fn purge_duplicate_heartbeat(&self) -> usize {
+        self.db
+            .lock()
+            .execute(
+                "DELETE FROM cron_jobs WHERE name='heartbeat' AND id<>'heartbeat'",
+                [],
+            )
+            .unwrap_or(0)
+    }
 }
 
 /// 请求级随机后缀（无 rand 依赖：进程内 AtomicU64 + 时间戳已足够唯一）。
@@ -458,5 +488,107 @@ mod cron_tests {
         store.delete(&job.id).unwrap();
         assert!(store.get(&job.id).is_none());
         assert!(store.delete(&job.id).is_err());
+    }
+
+    #[test]
+    fn claim_due_is_one_shot_per_due_point() {
+        let (_p, db) = tmp_db("cron_claim");
+        let store = CronStore::new(db);
+        let now = Db::now_ms();
+        // every 60s：next_run = now+60s，模拟「到点时水位推进一整天」的 cron 行为
+        let job = store
+            .create(
+                "巡检",
+                "c2c:u1",
+                "u1",
+                "every",
+                None,
+                Some(60_000),
+                None,
+                "跑巡检",
+            )
+            .unwrap();
+        let due_at = job.next_run_ms;
+        // 到点：占位成功一次，并把水位推进到下一次
+        assert!(store.claim_due(&job.id, due_at, Some(due_at + 86_400_000)));
+        let j = store.get(&job.id).unwrap();
+        assert_eq!(j.run_count, 1);
+        assert_eq!(j.next_run_ms, due_at + 86_400_000);
+        // 同一到点再占位失败（30s tick 的重复派发被挡住）
+        assert!(!store.claim_due(&job.id, due_at, Some(due_at + 86_400_000)));
+        assert_eq!(store.get(&job.id).unwrap().run_count, 1);
+        // 未到点也不占
+        assert!(!store.claim_due(&job.id, due_at + 1_000, Some(due_at + 86_400_000)));
+        // 新到点可以再占
+        assert!(store.claim_due(
+            &job.id,
+            due_at + 86_400_000,
+            Some(due_at + 2 * 86_400_000)
+        ));
+        assert_eq!(store.get(&job.id).unwrap().run_count, 2);
+        // 一次性任务占位即停用
+        let at = store
+            .create(
+                "一次性",
+                "c2c:u1",
+                "u1",
+                "at",
+                Some(now + 5_000),
+                None,
+                None,
+                "hi",
+            )
+            .unwrap();
+        assert!(store.claim_due(&at.id, now + 5_000, None));
+        assert!(!store.get(&at.id).unwrap().enabled);
+        assert!(!store.claim_due(&at.id, now + 5_000, None), "停用后不再占位");
+    }
+
+    #[test]
+    fn purge_duplicate_heartbeat_keeps_canonical_only() {
+        let (_p, db) = tmp_db("cron_hb");
+        let store = CronStore::new(db);
+        // 遗留重复（旧版按生成 id 建，name 都是 heartbeat）
+        for _ in 0..3 {
+            store
+                .create(
+                    "heartbeat",
+                    "",
+                    "system",
+                    "every",
+                    None,
+                    Some(1_800_000),
+                    None,
+                    "",
+                )
+                .unwrap();
+        }
+        // 现行规范条目（id=heartbeat）
+        let canon = store
+            .create(
+                "heartbeat",
+                "",
+                "system",
+                "every",
+                None,
+                Some(1_800_000),
+                None,
+                "",
+            )
+            .unwrap();
+        // 手工把规范条目的 id 挪成 'heartbeat'（create 用生成 id，装配层用 get("heartbeat")）
+        store
+            .db
+            .lock()
+            .execute(
+                "UPDATE cron_jobs SET id='heartbeat' WHERE id=?1",
+                params![canon.id],
+            )
+            .unwrap();
+        assert_eq!(store.purge_duplicate_heartbeat(), 3);
+        let left = store.list(None);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, "heartbeat");
+        assert_eq!(store.purge_duplicate_heartbeat(), 0, "幂等");
     }
 }

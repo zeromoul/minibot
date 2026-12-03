@@ -320,6 +320,7 @@ reasoning = "medium"                # 星火只认 thinking.type，档位自动�
 | --- | --- |
 | `temperature` 只认固定值 `1` | 星火模型**不发** temperature |
 | `max_tokens` 已废弃 | 星火模型自动改发 `max_completion_tokens` |
+| 输出预算 `[llm].max_tokens` 默认 0 | **不发预算字段**，输出上限交给模型自身最大预算（思考正文也吃这份预算；要限成本再显式给值。anthropic 因 API 必填，0 时折成安全默认 8192） |
 | 思考开关是 `{"thinking":{"type":"enabled\|disabled\|auto"}}` | 识别为原生开关，**不发** `reasoning_effort` |
 | chat 的 `content` 只支持 text 分片（不收图片） | `caps.images=false`，图片自动剥成文字占位 |
 | chat 没有 `response_format` | `caps.json_mode=false`，JSON 靠提示词约束 |
@@ -429,8 +430,8 @@ reasoning_small = ""      # 小模型档（摘要 / 蒸馏 / 分类）；留空 
 
 ## 定时任务与 Heartbeat
 
-- **cron**：对 bot 说「每天早上 9 点提醒我…」→ 模型调 `cron_create`（支持 `at` 一次性 / `every` 间隔 / `cron` 表达式），到点自动执行并把结果回投原会话。管理：`cron_list` / `cron_pause` / `cron_resume` / `cron_delete` / `cron_run`（跨会话操作需 admin，`heartbeat` 任务受保护）。停机错过的任务不补跑。
-- **heartbeat**：编辑工作目录下 `HEARTBEAT.md` 的 `## Active Tasks` 段写下巡检任务（间隔 `[agent] heartbeat_minutes`，默认 30 分钟）。bot 定期读取并执行，结果先经「值得通知」评估（fail-closed），只有值得打扰你的才推送到最近活跃会话——监控类用 heartbeat（只报异常），提醒类用 cron（到点必发）。
+- **cron**：对 bot 说「每天早上 9 点提醒我…」→ 模型调 `cron_create`（支持 `at` 一次性 / `every` 间隔 / `cron` 表达式），到点自动执行并把结果回投原会话。管理：`cron_list` / `cron_pause` / `cron_resume` / `cron_delete` / `cron_run`（跨会话操作需 admin，`heartbeat` 任务受保护；装配时按 id upsert 并回收旧版遗留的同名重复任务）。停机错过的任务不补跑。到点任务**派发前先原子占位**（推进水位 / 一次性停用），一轮执行再久也不会被 30s 调度 tick 重复派发。
+- **heartbeat**：编辑工作目录下 `HEARTBEAT.md` 的 `## Active Tasks` 段写下巡检任务（间隔 `[agent] heartbeat_minutes`，默认 30 分钟）。bot 定期读取并执行，结果先经「值得通知」评估（fail-closed），只有值得打扰你的才推送到最近活跃会话——监控类用 heartbeat（只报异常），提醒类用 cron（到点必发）。 另：一轮处理失败（模型超时 / DNS 故障等）会给用户发一条**限频失败回执**（每会话 2 分钟最多一条），不再只有日志没有下文。
 
 ## 断电与崩溃恢复
 
@@ -460,7 +461,7 @@ grep -E "reap_orphans|RESUMED|从未收到心跳 ACK" "$HOME/.minibot/logs/$(dat
 | --- | --- |
 | `minibot.log` | 主日志：未归类模块 + 第三方 crate（`service`/`hotcfg`/`store`/`skills`…） |
 | `qq.log` | `minibot::qq::*`：token / api / gateway / bind |
-| `llm.log` | `minibot::llm::*`：请求、回复、HTTP 失败全文、空回复重试与响应原文留痕；HTTP 4xx 附请求指纹（角色序列/字符数/图片数） |
+| `llm.log` | `minibot::llm::*`：请求、回复、HTTP 失败全文、空回复重试与响应原文留痕（`finish_reason=length` 的空回复重试时自动关闭思考，防推理正文烧满输出预算）；HTTP 4xx 附请求指纹（角色序列/字符数/图片数） |
 | `llm.max_prompt_chars` | 工具循环提示词字符预算（默认 80000），超限自动成组丢弃最旧工具轮，防上游 400 |
 | `agent.log` | `runtime` / `agent` / `tools` / `planner` / `memory`：路由决策、工具耗时、子 Agent |
 | `cron.log` | `cron` / `heartbeat` |

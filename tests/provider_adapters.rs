@@ -207,7 +207,18 @@ async fn gemini_puts_model_in_url_and_uses_generation_config() {
 #[tokio::test]
 async fn responses_api_uses_instructions_and_output_items() {
     let (base, cap) = spawn_mock();
-    let got = ask(&client("responses", &base), "responses").await;
+    // 显式预算（0 = 不发 max_output_tokens，见 default_max_tokens_zero_omits_budget_field）
+    let cfg = LlmCfg {
+        provider: "responses".into(),
+        api_base: base.clone(),
+        api_key: "test-key".into(),
+        model: "mock-model".into(),
+        small_model: "mock-model".into(),
+        max_tokens: 512,
+        ..LlmCfg::default()
+    };
+    let c = LlmClient::new(&cfg);
+    let got = ask(&c, "responses").await;
     assert_eq!(got, "Responses 说：收到");
     let req = cap.lock().unwrap().last().unwrap().clone();
     assert!(req.contains("POST /v1/responses"), "{req}");
@@ -413,6 +424,7 @@ async fn xfyun_chat_uses_its_quirks_end_to_end() {
         ..LlmCfg::default()
     };
     cfg.temperature = 0.3;
+    cfg.max_tokens = 512; // 显式预算才发键；0（默认）= 不发，见下一测试
     let c = LlmClient::new(&cfg);
     let got = ask(&c, "xfyun-chat").await;
     assert_eq!(got, "OpenAI 说：收到");
@@ -431,5 +443,28 @@ async fn xfyun_chat_uses_its_quirks_end_to_end() {
     assert!(
         last.contains("\"thinking\""),
         "思考走 thinking.type：{last}"
+    );
+}
+
+/// max_tokens = 0（默认）= 不发任何预算字段，输出上限交给模型自身最大预算。
+#[tokio::test]
+async fn default_max_tokens_zero_omits_budget_field() {
+    let (base, cap) = spawn_mock();
+    let cfg = LlmCfg {
+        provider: "xfyun".into(),
+        api_base: base.clone(),
+        api_key: "ak-test".into(),
+        model: "spark-x2.6".into(),
+        small_model: "spark-x2.6".into(),
+        ..LlmCfg::default()
+    };
+    assert_eq!(cfg.max_tokens, 0, "默认值就是 0（不发预算字段）");
+    let c = LlmClient::new(&cfg);
+    let got = ask(&c, "xfyun-chat-zero").await;
+    assert_eq!(got, "OpenAI 说：收到");
+    let last = cap.lock().unwrap().last().unwrap().clone();
+    assert!(
+        !last.contains("max_completion_tokens") && !last.contains("\"max_tokens\""),
+        "默认不发预算字段：{last}"
     );
 }
